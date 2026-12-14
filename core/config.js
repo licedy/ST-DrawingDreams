@@ -90,40 +90,52 @@ export function createDefaultConfig() {
       convertToJpeg: false,
       serverStorage: {}, // { [md5]: { images: [...], index: 0, rawTag: '' } }
     },
-    // 预留积木 4：场景提示词触发器
+    // 场景自动换画风（提示词触发器）
     triggers: {
       enabled: false,
-      activeProfileId: '默认',
-      profiles: { '默认': { rules: [] } },
+      rules: [], // { id, enabled, keyword, action, value, removeKeyword }
     },
-    // 预留积木 4：参考图工坊（Vibe / 角色参考 / 精准参考）
+    // 参考图工坊（画风参考 Vibe + 人物长相参考 NAI v4.5/v5）
     references: {
       vibeEnabled: false,
-      randomVibeGroup: false,
       normalizeStrength: false,
+      vibes: [], // { id, name, imageId, enabled, strength, infoExtracted, encodings: {} }
       charRefEnabled: false,
-      preciseCharRefEnabled: false,
-      activeVibeGroupId: '',
-      vibeGroups: {},
-      charRefGroups: {},
+      charRefs: [], // { id, name, imageId, enabled, strength, type, preferSameOutfit }
     },
-    // 预留积木 2：角色与换装
+    // 角色与换装（角色卡片 + 衣柜 + 三重触发）
     characters: {
       enabled: false,
+      autoMatchNames: true,
+      autoSenseFromText: false,
       items: [],
-      bindings: {},
     },
-    // 预留积木 3/5：副 AI 与正文清洗
+    // 正文清洗引擎
+    cleaner: {
+      enabled: true,
+      stripTags: ['think', 'thinking', 'thought', 'status'],
+      stripHtml: true,
+      stripCodeBlocks: true,
+      ignoreExistingImageTags: true,
+      preWordMap: [], // { from, to, enabled }
+      postWordMap: [], // { from, to, enabled }
+      regexEnabled: false,
+      regexRules: [], // { pattern, flags, replacement, enabled }
+    },
+    // 副 AI 非同层出图与世界书
     assistant: {
       enabled: false,
-      autoWritePrompt: false,
-      activeProfileId: '默认',
-      profiles: {
-        '默认': { apiUrl: '', apiKey: '', model: '', temperature: 0.8 },
-      },
-      regexEnabled: false,
-      regexProfiles: {
-        '默认': { beforeAfterRegex: '', textRegex: '', wordMap: [] },
+      autoWriteOnMessage: false,
+      contextFloors: 3,
+      apiUrl: '',
+      apiKey: '',
+      model: '',
+      temperature: 0.7,
+      systemPrompt: '',
+      worldBooks: {
+        enabled: false,
+        selectedWorlds: {},
+        selectedEntries: {},
       },
     },
     logs: [],
@@ -141,7 +153,13 @@ function deepMergeDefaults(defaults, saved) {
   for (const key of Object.keys(saved)) {
     const sv = saved[key];
     const dv = defaults[key];
-    if (key === 'profiles' || key === 'presets' || key === 'serverStorage' || key === 'vibeGroups' || key === 'charRefGroups' || key === 'bindings') {
+    if (
+      key === 'profiles' ||
+      key === 'presets' ||
+      key === 'serverStorage' ||
+      key === 'selectedWorlds' ||
+      key === 'selectedEntries'
+    ) {
       out[key] = isPlainObject(sv) ? { ...sv } : (isPlainObject(dv) ? { ...dv } : {});
     } else if (isPlainObject(dv) && isPlainObject(sv)) {
       out[key] = deepMergeDefaults(dv, sv);
@@ -272,6 +290,7 @@ export function appendGenLog(entry) {
     size: entry.size || '',
     durationSec: entry.durationSec ?? null,
     styleName: entry.styleName || '',
+    notes: entry.notes || '',
     rawTag: entry.rawTag || '',
     finalPrompt: entry.finalPrompt || '',
     negativePrompt: entry.negativePrompt || '',
@@ -514,6 +533,73 @@ export function importFromLegacyChatu8() {
   // 6. 存储偏好
   cfg.storage.target = toBool(legacy.jiuguanchucun, false) ? 'server' : 'browser';
   cfg.storage.convertToJpeg = toBool(legacy.convertToJpegStorage, false);
+
+  // 7. 尝试导入旧版角色预设（如有）
+  let legacyCharCount = 0;
+  const legacyCharContainers = [
+    legacy.characters,
+    legacy.characterPresets,
+    legacy.character_presets,
+    legacy.rolePresets,
+    legacy.characterProfiles,
+  ];
+  const existingCharNames = new Set((cfg.characters.items || []).map((c) => String(c.name || '').trim().toLowerCase()));
+  for (const container of legacyCharContainers) {
+    const entries = Array.isArray(container)
+      ? container.map((v) => [v?.name, v])
+      : isPlainObject(container)
+        ? Object.entries(container)
+        : [];
+    for (const [k, v] of entries) {
+      if (!isPlainObject(v)) continue;
+      const cName = String(v.name || k || '').trim();
+      if (!cName || existingCharNames.has(cName.toLowerCase())) continue;
+      const outfits = [];
+      const rawOutfits = v.outfits || v.clothes || v.costumes;
+      if (Array.isArray(rawOutfits)) {
+        rawOutfits.forEach((o, i) =>
+          outfits.push({
+            id: `outfit_${Date.now()}_${legacyCharCount}_${i}`,
+            name: String(o?.name || `服装 ${i + 1}`),
+            prompt: String(o?.prompt || o?.tags || ''),
+          })
+        );
+      } else if (isPlainObject(rawOutfits)) {
+        Object.entries(rawOutfits).forEach(([oName, oVal], i) =>
+          outfits.push({
+            id: `outfit_${Date.now()}_${legacyCharCount}_${i}`,
+            name: oName,
+            prompt: typeof oVal === 'string' ? oVal : String(oVal?.prompt || oVal?.tags || ''),
+          })
+        );
+      }
+      if (outfits.length === 0) {
+        outfits.push({
+          id: `outfit_${Date.now()}_${legacyCharCount}_0`,
+          name: '默认服装',
+          prompt: String(v.clothing || ''),
+        });
+      }
+      cfg.characters.items.push({
+        id: `char_${Date.now()}_${legacyCharCount}`,
+        name: cName,
+        aliases: Array.isArray(v.aliases) ? v.aliases.join('|') : String(v.aliases || v.triggers || ''),
+        enabled: v.enabled !== false,
+        appearance: String(v.appearance || v.prompt || v.positivePrompt || v.features || ''),
+        negativePrompt: String(v.negativePrompt || v.uc || ''),
+        refImageId: String(v.imageId || v.avatarImageId || ''),
+        bindToCharRef: false,
+        activeOutfitId: outfits[0].id,
+        outfits,
+      });
+      existingCharNames.add(cName.toLowerCase());
+      legacyCharCount++;
+    }
+  }
+  if (legacyCharCount > 0) {
+    cfg.characters.enabled = true;
+    summary.push(`${legacyCharCount} 个角色预设`);
+  }
 
   saveConfig('legacy-import', true);
   return {

@@ -1,8 +1,10 @@
 /**
- * 「绘梦」聊天消息与同源 iframe 扫描渲染引擎
- * - 参考原版 /index.js L57307-57890：扫描 .mes_text 与同源 iframe 中的 startTag ... endTag
- * - 支持流式预生成、缓存秒出、多图历史版本切换、自动/手动生成
- * - 支持对齐（左/中/右）、比例（100%/75%/50%/25%）、默认折叠展开、单击全屏预览、双击直接重画
+ * 「绘梦」聊天消息与同源 iframe 扫描渲染引擎（第 2 阶段重构）
+ * - 默认展开：画面只保留干净图片本体 + 右上角半透明悬浮 ⋮ 按钮，零多余外框与底栏
+ * - 点击 ⋮ 弹出防裁切紧凑菜单：历史版本切换、下载无元数据纯净 PNG、编辑 Tag、局部重绘、重新生成、折叠图片
+ * - 折叠态渲染精巧小条「已折叠图片 · 点击展开」，点击恢复图片
+ * - 同层防误抓：自动跳过 <think>/<thinking>/<thought>/<status> 等受保护区块内的标记
+ * - 支持「副 AI 非同层出图」：楼层底部轻量「副 AI 配图」按钮 + 可选自动配图
  */
 
 import { getStContext } from './stBridge.js';
@@ -14,6 +16,9 @@ import {
   setActiveImageIndex,
 } from './storage.js';
 import { generateImageWithNovelAI, isTagGenerating } from './novelai.js';
+import { findProtectedTagRanges, stripProtectedTagBlocks } from './cleaner.js';
+import { downloadCleanImage } from './sanitizer.js';
+import { generateTagWithAssistant } from './assistant.js';
 
 const CODE_TAGS = new Set([
   'SCRIPT',
@@ -34,7 +39,7 @@ const SLOT_INLINE_CSS = `
 .hm-slot-wrap {
   display: flex;
   flex-direction: column;
-  margin: 10px 0;
+  margin: 8px 0;
   width: 100%;
   box-sizing: border-box;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -58,44 +63,42 @@ const SLOT_INLINE_CSS = `
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 40px;
-  padding: 8px 16px;
+  min-height: 38px;
+  padding: 7px 14px;
   border-radius: 10px;
-  border: 1px solid rgba(255,255,255,0.14);
-  background: #23262d;
-  color: #f3f4f6;
+  border: 1px solid rgba(255,255,255,0.16);
+  background: #232632;
+  color: #f3f4f8;
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+  width: fit-content;
 }
-.hm-gen-btn:hover { background: #2c303a; border-color: rgba(224,108,78,0.65); }
-.hm-gen-btn:active { transform: scale(0.98); }
 .hm-gen-btn[disabled] { opacity: 0.65; cursor: wait; }
-.hm-collapse-bar {
+.hm-collapse-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 36px;
-  padding: 6px 12px;
+  min-height: 34px;
+  padding: 5px 12px;
   border-radius: 9px;
-  border: 1px solid rgba(255,255,255,0.1);
-  background: rgba(27,29,34,0.88);
-  color: #d1d5db;
-  font-size: 12px;
+  border: 1px solid rgba(255,255,255,0.16);
+  background: #1e212b;
+  color: #d1d5df;
+  font-size: 12.5px;
   cursor: pointer;
   white-space: nowrap;
   width: fit-content;
 }
-.hm-collapse-bar:hover { border-color: rgba(224,108,78,0.55); color: #f9fafb; }
 .hm-img-frame {
   position: relative;
+  display: inline-block;
+  width: 100%;
   border-radius: 12px;
   overflow: hidden;
-  border: 1px solid rgba(255,255,255,0.08);
-  background: #141519;
   line-height: 0;
+  background: transparent;
 }
 .hm-img-frame img {
   display: block;
@@ -103,43 +106,41 @@ const SLOT_INLINE_CSS = `
   height: auto;
   max-height: 78vh;
   object-fit: contain;
+  border-radius: 12px;
   cursor: zoom-in;
   user-select: none;
   -webkit-user-drag: none;
 }
-.hm-img-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  background: #1b1d22;
-  border-top: 1px solid rgba(255,255,255,0.06);
-  font-size: 12px;
-  color: #9ca3af;
-}
-.hm-img-actions {
+.hm-img-kebab {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 4;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.22);
+  background: rgba(16,18,26,0.56);
+  color: #ffffff;
+  font-size: 18px;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-}
-.hm-mini-btn {
-  min-height: 30px;
-  min-width: 30px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid rgba(255,255,255,0.08);
-  background: #23262d;
-  color: #e5e7eb;
-  font-size: 12px;
+  justify-content: center;
   cursor: pointer;
-  white-space: nowrap;
+  padding: 0;
 }
-.hm-mini-btn:hover { background: #2e323c; border-color: rgba(224,108,78,0.55); }
-.hm-img-ver {
-  font-variant-numeric: tabular-nums;
-  padding: 0 4px;
-  color: #d1d5db;
+.hm-img-kebab:hover { background: rgba(16,18,26,0.82); }
+.hm-img-loading-badge {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: rgba(16,18,26,0.78);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1.2;
 }
 .hm-slot-err {
   font-size: 12px;
@@ -148,14 +149,28 @@ const SLOT_INLINE_CSS = `
   max-width: 100%;
   word-break: break-word;
 }
+.hm-ext-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
 `;
 
 let scanIntervalId = null;
 let mutationObserver = null;
 let onPreviewRequest = null;
 let onNotifyRequest = null;
+let onEditTagRequest = null;
+let onInpaintRequest = null;
+
 const pregenTriggeredMd5 = new Set();
 const autoGenTriggeredSlots = new WeakSet();
+const autoExtProcessedMessages = new WeakSet();
+
+// 顶层共享浮动菜单实例
+let activePopMenu = null;
+let activePopCleanup = null;
 
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -163,6 +178,9 @@ function escapeRegExp(s) {
 
 function injectSlotStyleToDoc(doc) {
   if (!doc || !doc.head) return;
+  if (doc === document && doc.querySelector('link[href*="style.css"]')) {
+    return;
+  }
   if (doc.getElementById(IFRAME_STYLE_ID)) return;
   const style = doc.createElement('style');
   style.id = IFRAME_STYLE_ID;
@@ -176,9 +194,11 @@ function notify(msg, type = 'info') {
   }
 }
 
-export function setChatRunnerCallbacks({ onPreview, onNotify } = {}) {
+export function setChatRunnerCallbacks({ onPreview, onNotify, onEditTag, onInpaint } = {}) {
   onPreviewRequest = onPreview || null;
   onNotifyRequest = onNotify || null;
+  onEditTagRequest = onEditTag || null;
+  onInpaintRequest = onInpaint || null;
 }
 
 function buildTagPattern(cfg) {
@@ -196,6 +216,18 @@ function applyDisplayPrefsToSlot(wrapEl, cfg = getConfig()) {
   }
 }
 
+function getMessageContextText(wrapEl) {
+  try {
+    const mes = wrapEl.closest('.mes_text');
+    if (mes) {
+      return (mes.innerText || mes.textContent || '').trim();
+    }
+  } catch {
+    // 忽略异常
+  }
+  return '';
+}
+
 export function refreshAllRenderedSlotsDisplay() {
   const cfg = getConfig();
   document.querySelectorAll('.hm-slot-wrap').forEach((el) => applyDisplayPrefsToSlot(el, cfg));
@@ -211,6 +243,216 @@ export function refreshAllRenderedSlotsDisplay() {
   });
 }
 
+export function closeActiveImageMenu() {
+  if (activePopCleanup) {
+    try {
+      activePopCleanup();
+    } catch {
+      // 忽略清理异常
+    }
+    activePopCleanup = null;
+  }
+  if (activePopMenu && activePopMenu.parentNode) {
+    activePopMenu.parentNode.removeChild(activePopMenu);
+  }
+  activePopMenu = null;
+}
+
+/**
+ * 计算按钮在顶层视口中的坐标（自动兼容同源 iframe 偏移）
+ */
+function getTopViewportAnchorRect(btnEl) {
+  const rect = btnEl.getBoundingClientRect();
+  let offsetX = 0;
+  let offsetY = 0;
+  const doc = btnEl.ownerDocument;
+  if (doc && doc !== document) {
+    const iframes = document.querySelectorAll('iframe');
+    for (const iframe of iframes) {
+      try {
+        if (iframe.contentDocument === doc) {
+          const iRect = iframe.getBoundingClientRect();
+          offsetX = iRect.left;
+          offsetY = iRect.top;
+          break;
+        }
+      } catch {
+        // 忽略跨域
+      }
+    }
+  }
+  return {
+    top: rect.top + offsetY,
+    bottom: rect.bottom + offsetY,
+    left: rect.left + offsetX,
+    right: rect.right + offsetX,
+  };
+}
+
+function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
+  closeActiveImageMenu();
+
+  let currentCached = cached;
+  const menu = document.createElement('div');
+  menu.className = 'hm-pop-menu';
+  menu.setAttribute('role', 'menu');
+
+  const rebuildMenuContent = () => {
+    menu.innerHTML = '';
+
+    // 多张历史图切换行
+    if (currentCached && currentCached.total > 1) {
+      const histRow = document.createElement('div');
+      histRow.className = 'hm-pop-history';
+
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'hm-pop-nav-btn';
+      prevBtn.textContent = '◀ 上一张';
+      prevBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const next = await setActiveImageIndex(md5Key, currentCached.index - 1);
+        if (next) {
+          currentCached = next;
+          renderSlotContent(wrapEl, tag, md5Key, next);
+          rebuildMenuContent();
+        }
+      });
+
+      const counter = document.createElement('span');
+      counter.textContent = `${currentCached.index + 1}/${currentCached.total}`;
+
+      const nextBtn = document.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'hm-pop-nav-btn';
+      nextBtn.textContent = '下一张 ▶';
+      nextBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const next = await setActiveImageIndex(md5Key, currentCached.index + 1);
+        if (next) {
+          currentCached = next;
+          renderSlotContent(wrapEl, tag, md5Key, next);
+          rebuildMenuContent();
+        }
+      });
+
+      histRow.append(prevBtn, counter, nextBtn);
+      menu.appendChild(histRow);
+    }
+
+    const addAction = (label, onClick, { accent = false } = {}) => {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = `hm-pop-item${accent ? ' is-accent' : ''}`;
+      item.textContent = label;
+      item.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        closeActiveImageMenu();
+        await onClick();
+      });
+      menu.appendChild(item);
+    };
+
+    addAction('下载图片（已去元数据）', async () => {
+      try {
+        await downloadCleanImage(currentCached.src, `huimeng_${md5Key.slice(0, 8)}_${Date.now()}.png`);
+        notify('已保存纯净图片（元数据与隐写信息已清除）', 'success');
+      } catch (err) {
+        notify(`下载失败：${err?.message || err}`, 'error');
+      }
+    });
+
+    addAction('编辑 Tag', () => {
+      if (typeof onEditTagRequest === 'function') {
+        onEditTagRequest({
+          rawTag: tag,
+          md5: md5Key,
+          entry: currentCached.entry,
+          slotEl: wrapEl,
+          messageText: getMessageContextText(wrapEl),
+          onUpdated: () => refreshSlotByElement(wrapEl),
+        });
+      }
+    });
+
+    addAction('局部重绘', () => {
+      if (typeof onInpaintRequest === 'function') {
+        onInpaintRequest({
+          rawTag: tag,
+          md5: md5Key,
+          src: currentCached.src,
+          entry: currentCached.entry,
+          slotEl: wrapEl,
+          messageText: getMessageContextText(wrapEl),
+          onUpdated: () => refreshSlotByElement(wrapEl),
+        });
+      }
+    });
+
+    addAction(
+      '重新生成',
+      () => {
+        triggerSlotGenerate(wrapEl, tag, md5Key);
+      },
+      { accent: true }
+    );
+
+    addAction('折叠图片', () => {
+      wrapEl.dataset.hmCollapsed = 'true';
+      renderSlotContent(wrapEl, tag, md5Key, currentCached);
+    });
+  };
+
+  rebuildMenuContent();
+  document.body.appendChild(menu);
+  activePopMenu = menu;
+
+  // 智能防裁切定位（适配 360px 窄屏）
+  const anchor = getTopViewportAnchorRect(anchorBtn);
+  const menuRect = menu.getBoundingClientRect();
+  const margin = 8;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+
+  let left = anchor.right - menuRect.width;
+  if (left < margin) left = margin;
+  if (left + menuRect.width > vw - margin) {
+    left = Math.max(margin, vw - menuRect.width - margin);
+  }
+
+  let top = anchor.bottom + 6;
+  if (top + menuRect.height > vh - margin) {
+    top = Math.max(margin, anchor.top - menuRect.height - 6);
+  }
+
+  menu.style.left = `${Math.round(left)}px`;
+  menu.style.top = `${Math.round(top)}px`;
+
+  const onOutsideClick = (e) => {
+    if (!menu.contains(e.target) && e.target !== anchorBtn) {
+      closeActiveImageMenu();
+    }
+  };
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') closeActiveImageMenu();
+  };
+  const onScrollOrResize = () => closeActiveImageMenu();
+
+  setTimeout(() => {
+    document.addEventListener('pointerdown', onOutsideClick, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
+  }, 0);
+
+  activePopCleanup = () => {
+    document.removeEventListener('pointerdown', onOutsideClick, true);
+    document.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('resize', onScrollOrResize);
+    window.removeEventListener('scroll', onScrollOrResize, true);
+  };
+}
+
 function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   const doc = wrapEl.ownerDocument || document;
   const cfg = getConfig();
@@ -223,7 +465,7 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   const isLoading = Boolean(options.loading) || isTagGenerating(tag);
   const errorText = options.error || '';
 
-  // 尚未出图：显示按钮
+  // 尚未出图：显示极简生成按钮
   if (!cached || !cached.src) {
     const btn = doc.createElement('button');
     btn.type = 'button';
@@ -242,25 +484,23 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     return;
   }
 
-  // 已有缓存图：支持折叠/展开
+  // 折叠态：仅显示一条精致的折叠小条，点击即展开
   const collapsed = wrapEl.dataset.hmCollapsed === 'true';
-
-  if (cfg.general.collapseByDefault || wrapEl.dataset.hmCollapsed !== undefined) {
-    const toggleBtn = doc.createElement('button');
-    toggleBtn.type = 'button';
-    toggleBtn.className = 'hm-collapse-bar';
-    toggleBtn.textContent = collapsed
-      ? `展开插图（共 ${cached.total} 张）`
-      : '收起插图';
-    toggleBtn.addEventListener('click', () => {
-      wrapEl.dataset.hmCollapsed = collapsed ? 'false' : 'true';
+  if (collapsed) {
+    const pill = doc.createElement('button');
+    pill.type = 'button';
+    pill.className = 'hm-collapse-pill';
+    pill.textContent =
+      cached.total > 1 ? `已折叠图片（${cached.total} 张）· 点击展开` : '已折叠图片 · 点击展开';
+    pill.addEventListener('click', () => {
+      wrapEl.dataset.hmCollapsed = 'false';
       renderSlotContent(wrapEl, tag, md5Key, cached, options);
     });
-    card.appendChild(toggleBtn);
+    card.appendChild(pill);
+    return;
   }
 
-  if (collapsed) return;
-
+  // 展开态：只保留干净图片本体 + 右上角半透明悬浮 ⋮ 按钮
   const frame = doc.createElement('div');
   frame.className = 'hm-img-frame';
 
@@ -273,6 +513,7 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   // 单击全屏预览 & 双击直接重画（防冲突）
   let clickTimer = null;
   img.addEventListener('click', () => {
+    closeActiveImageMenu();
     const latestCfg = getConfig();
     if (!latestCfg.general.clickToPreview) return;
     if (clickTimer) clearTimeout(clickTimer);
@@ -303,60 +544,26 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     triggerSlotGenerate(wrapEl, tag, md5Key);
   });
 
-  frame.appendChild(img);
+  const kebabBtn = doc.createElement('button');
+  kebabBtn.type = 'button';
+  kebabBtn.className = 'hm-img-kebab';
+  kebabBtn.title = '图片操作';
+  kebabBtn.setAttribute('aria-label', '图片操作菜单');
+  kebabBtn.textContent = '⋮';
+  kebabBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openImageActionMenu(kebabBtn, { wrapEl, tag, md5Key, cached });
+  });
 
-  // 底部工具条（多版本切换 + 重画按钮）
-  const toolbar = doc.createElement('div');
-  toolbar.className = 'hm-img-toolbar';
+  frame.append(img, kebabBtn);
 
-  const leftBox = doc.createElement('div');
-  leftBox.className = 'hm-img-actions';
-
-  if (cached.total > 1) {
-    const prevBtn = doc.createElement('button');
-    prevBtn.type = 'button';
-    prevBtn.className = 'hm-mini-btn';
-    prevBtn.textContent = '‹';
-    prevBtn.title = '上一张历史图';
-    prevBtn.addEventListener('click', async () => {
-      const next = await setActiveImageIndex(md5Key, cached.index - 1);
-      if (next) renderSlotContent(wrapEl, tag, md5Key, next);
-    });
-
-    const ver = doc.createElement('span');
-    ver.className = 'hm-img-ver';
-    ver.textContent = `${cached.index + 1}/${cached.total}`;
-
-    const nextBtn = doc.createElement('button');
-    nextBtn.type = 'button';
-    nextBtn.className = 'hm-mini-btn';
-    nextBtn.textContent = '›';
-    nextBtn.title = '下一张历史图';
-    nextBtn.addEventListener('click', async () => {
-      const next = await setActiveImageIndex(md5Key, cached.index + 1);
-      if (next) renderSlotContent(wrapEl, tag, md5Key, next);
-    });
-
-    leftBox.append(prevBtn, ver, nextBtn);
-  } else {
-    const hint = doc.createElement('span');
-    hint.textContent = cached.entry?.source === 'legacy-server' ? '旧版缓存' : '已缓存';
-    leftBox.appendChild(hint);
+  if (isLoading) {
+    const badge = doc.createElement('div');
+    badge.className = 'hm-img-loading-badge';
+    badge.textContent = '正在重绘...';
+    frame.appendChild(badge);
   }
 
-  const rightBox = doc.createElement('div');
-  rightBox.className = 'hm-img-actions';
-
-  const regenBtn = doc.createElement('button');
-  regenBtn.type = 'button';
-  regenBtn.className = 'hm-mini-btn';
-  regenBtn.disabled = isLoading;
-  regenBtn.textContent = isLoading ? '绘制中...' : '重画';
-  regenBtn.addEventListener('click', () => triggerSlotGenerate(wrapEl, tag, md5Key));
-  rightBox.appendChild(regenBtn);
-
-  toolbar.append(leftBox, rightBox);
-  frame.appendChild(toolbar);
   card.appendChild(frame);
 
   if (errorText) {
@@ -372,8 +579,8 @@ async function triggerSlotGenerate(wrapEl, tag, md5Key) {
   renderSlotContent(wrapEl, tag, md5Key, existing, { loading: true });
 
   try {
-    const res = await generateImageWithNovelAI(tag);
-    // 生成完成后自动展开展示最新图
+    const messageText = getMessageContextText(wrapEl);
+    const res = await generateImageWithNovelAI(tag, { messageText });
     if (!getConfig().general.collapseByDefault) {
       wrapEl.dataset.hmCollapsed = 'false';
     }
@@ -388,6 +595,15 @@ async function triggerSlotGenerate(wrapEl, tag, md5Key) {
   }
 }
 
+export async function refreshSlotByElement(wrapEl) {
+  if (!wrapEl) return;
+  const tag = wrapEl.dataset.hmTag || '';
+  const md5Key = wrapEl.dataset.hmMd5 || computeTagMd5(tag);
+  const cached = await getCachedImageByTag(md5Key);
+  wrapEl.dataset.hmCollapsed = 'false';
+  renderSlotContent(wrapEl, tag, md5Key, cached);
+}
+
 async function hydrateSlot(wrapEl) {
   const tag = wrapEl.dataset.hmTag || '';
   const md5Key = wrapEl.dataset.hmMd5 || computeTagMd5(tag);
@@ -395,8 +611,8 @@ async function hydrateSlot(wrapEl) {
 
   const cached = await getCachedImageByTag(md5Key);
   if (cached) {
-    if (wrapEl.dataset.hmCollapsed === undefined && cfg.general.collapseByDefault) {
-      wrapEl.dataset.hmCollapsed = 'true';
+    if (wrapEl.dataset.hmCollapsed === undefined) {
+      wrapEl.dataset.hmCollapsed = cfg.general.collapseByDefault ? 'true' : 'false';
     }
     renderSlotContent(wrapEl, tag, md5Key, cached);
     return;
@@ -411,7 +627,7 @@ async function hydrateSlot(wrapEl) {
 }
 
 /**
- * 扫描单个容器元素内的 startTag ... endTag 并替换为插图槽位
+ * 扫描单个容器元素内的 startTag ... endTag 并替换为插图槽位（自动跳过 <think>/<status> 等受保护区块）
  */
 export async function scanElementForImageTags(rootElement) {
   const cfg = getConfig();
@@ -422,7 +638,6 @@ export async function scanElementForImageTags(rootElement) {
   const doc = rootElement.ownerDocument || document;
   injectSlotStyleToDoc(doc);
 
-  // 已有未出图槽位尝试再次挂载（例如流式预生成刚完成）
   const existingSlots = rootElement.querySelectorAll('.hm-slot-wrap');
   for (const slot of existingSlots) {
     if (!slot.querySelector('img') && !slot.dataset.hmRefreshing) {
@@ -441,7 +656,7 @@ export async function scanElementForImageTags(rootElement) {
       }
       if (!parent) return NodeFilter.FILTER_REJECT;
       if (CODE_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
-      if (parent.closest('.hm-slot-wrap, .image-tag-button, .st-chatu8-image-span')) {
+      if (parent.closest('.hm-slot-wrap, .hm-ext-bar, .image-tag-button, .st-chatu8-image-span')) {
         return NodeFilter.FILTER_REJECT;
       }
       const cls = typeof parent.className === 'string' ? parent.className : '';
@@ -464,20 +679,27 @@ export async function scanElementForImageTags(rootElement) {
 
   if (!logicalText.includes(cfg.general.startTag)) return 0;
 
+  // 同层防误抓：跳过思考链与状态栏等受保护区块区间
+  const protectedRanges = findProtectedTagRanges(logicalText, cfg);
+  const isInsideProtected = (startIdx, endIdx) =>
+    protectedRanges.some((r) => startIdx >= r.start && endIdx <= r.end);
+
   const matches = [];
   let m;
   while ((m = pattern.exec(logicalText)) !== null) {
+    const startIndex = m.index;
+    const endIndex = m.index + m[0].length;
+    if (isInsideProtected(startIndex, endIndex)) continue;
     matches.push({
       content: m[1],
-      startIndex: m.index,
-      endIndex: m.index + m[0].length,
+      startIndex,
+      endIndex,
     });
   }
   if (matches.length === 0) return 0;
 
   let replacedCount = 0;
 
-  // 倒序替换，避免偏移失效
   for (let i = matches.length - 1; i >= 0; i--) {
     const info = matches[i];
     const touched = nodeInfos.filter((n) => info.startIndex < n.end && info.endIndex > n.start);
@@ -533,19 +755,100 @@ export async function scanElementForImageTags(rootElement) {
 }
 
 /**
+ * 副 AI 非同层配图：为某一条楼层运行「清洗 → 副 AI 写词 → NAI 生图」
+ */
+async function runExternalAssistantForMessage(mesEl, triggerBtn) {
+  const doc = mesEl.ownerDocument || document;
+  const rawText = (mesEl.innerText || mesEl.textContent || '').trim();
+  if (!rawText) {
+    notify('这条消息没有可供配图的文字内容', 'error');
+    return;
+  }
+
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = '副 AI 正在构思画面...';
+  }
+
+  try {
+    const res = await generateTagWithAssistant(rawText);
+    const normalizedTag = normalizeTagForKey(res.tag);
+    const md5Key = computeTagMd5(normalizedTag);
+
+    const wrap = doc.createElement('div');
+    wrap.className = 'hm-slot-wrap';
+    wrap.dataset.hmTag = normalizedTag;
+    wrap.dataset.hmMd5 = md5Key;
+    applyDisplayPrefsToSlot(wrap, getConfig());
+
+    const card = doc.createElement('div');
+    card.className = 'hm-slot-card';
+    card.dataset.scale = String(getConfig().general.imageScale || '100');
+    wrap.appendChild(card);
+
+    const bar = mesEl.querySelector('.hm-ext-bar');
+    if (bar) {
+      mesEl.insertBefore(wrap, bar);
+    } else {
+      mesEl.appendChild(wrap);
+    }
+
+    if (triggerBtn) {
+      triggerBtn.textContent = '再配一张';
+      triggerBtn.disabled = false;
+    }
+
+    await triggerSlotGenerate(wrap, normalizedTag, md5Key);
+  } catch (err) {
+    notify(err?.message || '副 AI 写词失败', 'error');
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = '副 AI 配图';
+    }
+  }
+}
+
+function mountExternalBarIfNeeded(mesEl) {
+  const cfg = getConfig();
+  if (cfg.general.insertMode !== 'external') {
+    const existing = mesEl.querySelector('.hm-ext-bar');
+    if (existing) existing.remove();
+    return;
+  }
+
+  // 跳过玩家自己的消息气泡（若酒馆标了 is_user="true"）
+  const mesRoot = mesEl.closest('.mes');
+  if (mesRoot && mesRoot.getAttribute('is_user') === 'true') return;
+
+  if (mesEl.querySelector('.hm-ext-bar')) return;
+
+  const doc = mesEl.ownerDocument || document;
+  const bar = doc.createElement('div');
+  bar.className = 'hm-ext-bar';
+
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = 'hm-gen-btn';
+  btn.textContent = '副 AI 配图';
+  btn.addEventListener('click', () => runExternalAssistantForMessage(mesEl, btn));
+  bar.appendChild(btn);
+
+  mesEl.appendChild(bar);
+}
+
+/**
  * 扫描页面所有 .mes_text 与同源 iframe
  */
 export async function scanAllMessages() {
   const cfg = getConfig();
   if (!cfg.general.enabled) return;
 
-  // 1) 主文档中的酒馆消息节点与本地预览消息节点
   const mesList = document.querySelectorAll('.mes_text');
   for (const el of mesList) {
     await scanElementForImageTags(el);
+    mountExternalBarIfNeeded(el);
   }
 
-  // 2) 同源 iframe（例如角色前端卡）
   const iframes = document.querySelectorAll('iframe');
   for (const iframe of iframes) {
     try {
@@ -561,18 +864,19 @@ export async function scanAllMessages() {
 }
 
 /**
- * 流式预生成：收到新流式文本时检查是否已有闭合标记，有则提前排队生图
+ * 流式预生成：自动先剥离受保护区块，避免思考链内误触发
  */
 async function handleStreamingText(streamText) {
   const cfg = getConfig();
   if (!cfg.general.enabled || !cfg.general.pregenEnabled) return;
   if (typeof streamText !== 'string' || !streamText.includes(cfg.general.startTag)) return;
 
+  const safeText = stripProtectedTagBlocks(streamText, cfg);
   const pattern = buildTagPattern(cfg);
   if (!pattern) return;
 
   let m;
-  while ((m = pattern.exec(streamText)) !== null) {
+  while ((m = pattern.exec(safeText)) !== null) {
     const tag = normalizeTagForKey(m[1]);
     if (!tag) continue;
     const md5Key = computeTagMd5(tag);
@@ -583,12 +887,29 @@ async function handleStreamingText(streamText) {
     if (cached) continue;
     if (isTagGenerating(tag)) continue;
 
-    generateImageWithNovelAI(tag)
+    generateImageWithNovelAI(tag, { messageText: safeText })
       .then(() => scanAllMessages())
       .catch(() => {
         pregenTriggeredMd5.delete(md5Key);
       });
   }
+}
+
+async function handleExternalAutoOnMessageReceived() {
+  const cfg = getConfig();
+  if (!cfg.general.enabled || cfg.general.insertMode !== 'external' || !cfg.assistant?.autoWriteOnMessage) {
+    return;
+  }
+  const mesList = Array.from(document.querySelectorAll('.mes_text')).filter((el) => {
+    const mesRoot = el.closest('.mes');
+    return !mesRoot || mesRoot.getAttribute('is_user') !== 'true';
+  });
+  const latest = mesList[mesList.length - 1];
+  if (!latest || autoExtProcessedMessages.has(latest)) return;
+  if (latest.querySelector('.hm-slot-wrap')) return;
+  autoExtProcessedMessages.add(latest);
+  const btn = latest.querySelector('.hm-ext-bar .hm-gen-btn');
+  await runExternalAssistantForMessage(latest, btn);
 }
 
 export function startChatRunner() {
@@ -602,12 +923,18 @@ export function startChatRunner() {
   };
 
   if (eventSource && typeof eventSource.on === 'function') {
-    eventSource.on(eventTypes.MESSAGE_RECEIVED, scheduleScan);
+    eventSource.on(eventTypes.MESSAGE_RECEIVED, () => {
+      scheduleScan();
+      setTimeout(() => {
+        handleExternalAutoOnMessageReceived().catch(() => {});
+      }, 360);
+    });
     eventSource.on(eventTypes.MESSAGE_RENDERED, scheduleScan);
     eventSource.on(eventTypes.MESSAGE_EDITED, scheduleScan);
     eventSource.on(eventTypes.MESSAGE_SWIPED, scheduleScan);
     eventSource.on(eventTypes.CHAT_CHANGED, () => {
       pregenTriggeredMd5.clear();
+      closeActiveImageMenu();
       scheduleScan();
     });
     if (eventTypes.STREAM_TOKEN_RECEIVED) {
@@ -617,17 +944,15 @@ export function startChatRunner() {
     }
   }
 
-  // 监听配置变化实时刷新已渲染图片样式
   onConfigChange((_cfg, reason) => {
     if (reason === 'display' || reason === 'import' || reason === 'legacy-import') {
       refreshAllRenderedSlotsDisplay();
     }
-    if (reason === 'tags' || reason === 'toggle') {
+    if (reason === 'tags' || reason === 'toggle' || reason === 'insert-mode' || reason === 'cleaner') {
       scheduleScan();
     }
   });
 
-  // 兜底轻量轮询（应对酒馆非标准前端动态渲染）
   if (!scanIntervalId) {
     scanIntervalId = setInterval(() => {
       if (getConfig().general.enabled) {
@@ -636,7 +961,6 @@ export function startChatRunner() {
     }, 3500);
   }
 
-  // 监听 #chat 容器 DOM 新增
   const chatRoot = document.querySelector('#chat') || document.querySelector('#hm-preview-chat');
   if (chatRoot && typeof MutationObserver !== 'undefined' && !mutationObserver) {
     mutationObserver = new MutationObserver(() => {

@@ -1,0 +1,400 @@
+/**
+ * 「绘梦」极简手机友好局部重绘弹窗（NAI infill）
+ * - 360px 触屏手指防滚动涂抹画板（touch-action: none + passive: false preventDefault）
+ * - 极简工具栏：画笔 / 橡皮 / 清空 + 画笔粗细滑块 + 重绘强度 Strength（默认 0.65）
+ * - 单行选填「想怎么改」：留空复用原图提示词，填中文且配置了副 AI 自动改词，填英文直接生效
+ * - 严格按原版 /_legacy/index.js L44798-44836 对蒙版执行 8px 网格对齐并调用 NovelAI infill
+ */
+
+import { getConfig } from '../core/config.js';
+import { inpaintImageWithNovelAI } from '../core/novelai.js';
+import { rewritePromptWithAssistant } from '../core/assistant.js';
+import { syncHuimengTheme } from './themeSync.js';
+
+let activeInpaintModal = null;
+let activeInpaintCleanup = null;
+
+export function closeInpaintModal() {
+  if (activeInpaintCleanup) {
+    try {
+      activeInpaintCleanup();
+    } catch {
+      // 忽略清理异常
+    }
+    activeInpaintCleanup = null;
+  }
+  if (activeInpaintModal && activeInpaintModal.parentNode) {
+    activeInpaintModal.parentNode.removeChild(activeInpaintModal);
+  }
+  activeInpaintModal = null;
+}
+
+/**
+ * 8px 潜空间网格对齐（严格对齐原版 /_legacy/index.js L44798-44836）
+ */
+export function applyMaskGridAlignment(dataCanvas) {
+  const width = dataCanvas.width;
+  const height = dataCanvas.height;
+  const srcCtx = dataCanvas.getContext('2d');
+  const srcData = srcCtx.getImageData(0, 0, width, height).data;
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = width;
+  outCanvas.height = height;
+  const outCtx = outCanvas.getContext('2d');
+  outCtx.fillStyle = '#000000';
+  outCtx.fillRect(0, 0, width, height);
+
+  const gridSize = 8;
+  const cols = Math.ceil(width / gridSize);
+  const rows = Math.ceil(height / gridSize);
+  let paintedCells = 0;
+
+  outCtx.fillStyle = '#ffffff';
+  for (let gy = 0; gy < rows; gy++) {
+    for (let gx = 0; gx < cols; gx++) {
+      let hasMask = false;
+      const startY = gy * gridSize;
+      const endY = Math.min(startY + gridSize, height);
+      const startX = gx * gridSize;
+      const endX = Math.min(startX + gridSize, width);
+
+      for (let y = startY; y < endY && !hasMask; y++) {
+        for (let x = startX; x < endX; x++) {
+          const idx = (y * width + x) * 4;
+          if (srcData[idx] > 127) {
+            hasMask = true;
+            break;
+          }
+        }
+      }
+      if (hasMask) {
+        outCtx.fillRect(startX, startY, endX - startX, endY - startY);
+        paintedCells++;
+      }
+    }
+  }
+
+  return {
+    paintedCells,
+    maskBase64: outCanvas.toDataURL('image/png').split(',')[1],
+  };
+}
+
+function loadImageElement(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('无法加载原图进行涂抹'));
+    img.src = src;
+  });
+}
+
+export async function openInpaintModal({
+  rawTag = '',
+  src = '',
+  entry = null,
+  messageText = '',
+  onUpdated,
+  showToast = () => {},
+} = {}) {
+  closeInpaintModal();
+
+  if (!src) {
+    showToast('当前没有可重绘的图片', 'error');
+    return;
+  }
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'hm-modal-backdrop';
+  backdrop.innerHTML = `
+    <div class="hm-modal-card" role="dialog" aria-modal="true" aria-label="局部重绘">
+      <div class="hm-modal-head">
+        <h3 class="hm-modal-title">局部重绘（手指涂抹要改的区域）</h3>
+        <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
+      </div>
+      <div class="hm-modal-body">
+        <div class="hm-inpaint-stage" id="hm-ip-stage">
+          <div class="hm-inpaint-stack" id="hm-ip-stack">
+            <canvas id="hm-ip-base"></canvas>
+            <canvas id="hm-ip-display" class="hm-inpaint-mask-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="hm-inpaint-tools">
+          <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-ip-brush">画笔涂抹</button>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-ip-eraser">橡皮擦</button>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-ip-clear">清空涂抹</button>
+        </div>
+
+        <div class="hm-slider-row">
+          <span>画笔粗细</span>
+          <input type="range" id="hm-ip-size" min="8" max="96" step="2" value="36" />
+          <span id="hm-ip-size-val">36px</span>
+        </div>
+
+        <div class="hm-slider-row">
+          <span>重绘强度</span>
+          <input type="range" id="hm-ip-strength" min="0.1" max="0.99" step="0.01" value="0.65" />
+          <span id="hm-ip-strength-val">0.65</span>
+        </div>
+
+        <div class="hm-field">
+          <div class="hm-label">想怎么改（选填）</div>
+          <input type="text" class="hm-input" id="hm-ip-prompt" placeholder="留空则重画涂抹区；可填中文（副 AI 自动改）或英文词" />
+        </div>
+      </div>
+      <div class="hm-modal-foot">
+        <button type="button" class="hm-btn" data-act="close">取消</button>
+        <button type="button" class="hm-btn hm-btn-primary" id="hm-ip-submit">开始重绘</button>
+      </div>
+    </div>
+  `;
+
+  document.body.appendChild(backdrop);
+  syncHuimengTheme(backdrop);
+  activeInpaintModal = backdrop;
+
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop || e.target.closest('[data-act="close"]')) {
+      closeInpaintModal();
+    }
+  });
+
+  const baseCanvas = backdrop.querySelector('#hm-ip-base');
+  const displayCanvas = backdrop.querySelector('#hm-ip-display');
+  const brushBtn = backdrop.querySelector('#hm-ip-brush');
+  const eraserBtn = backdrop.querySelector('#hm-ip-eraser');
+  const clearBtn = backdrop.querySelector('#hm-ip-clear');
+  const sizeInput = backdrop.querySelector('#hm-ip-size');
+  const sizeVal = backdrop.querySelector('#hm-ip-size-val');
+  const strengthInput = backdrop.querySelector('#hm-ip-strength');
+  const strengthVal = backdrop.querySelector('#hm-ip-strength-val');
+  const promptInput = backdrop.querySelector('#hm-ip-prompt');
+  const submitBtn = backdrop.querySelector('#hm-ip-submit');
+
+  let img;
+  try {
+    img = await loadImageElement(src);
+  } catch (err) {
+    showToast(err?.message || '原图加载失败', 'error');
+    closeInpaintModal();
+    return;
+  }
+
+  const origW = img.naturalWidth || img.width;
+  const origH = img.naturalHeight || img.height;
+
+  baseCanvas.width = origW;
+  baseCanvas.height = origH;
+  displayCanvas.width = origW;
+  displayCanvas.height = origH;
+
+  const baseCtx = baseCanvas.getContext('2d');
+  baseCtx.drawImage(img, 0, 0, origW, origH);
+
+  // 离屏黑白蒙版（黑底 + 白笔）
+  const dataCanvas = document.createElement('canvas');
+  dataCanvas.width = origW;
+  dataCanvas.height = origH;
+  const dataCtx = dataCanvas.getContext('2d');
+  dataCtx.fillStyle = '#000000';
+  dataCtx.fillRect(0, 0, origW, origH);
+
+  const dispCtx = displayCanvas.getContext('2d');
+
+  let tool = 'brush'; // brush | eraser
+  let brushRadius = Number(sizeInput.value) || 36;
+  let isDrawing = false;
+  let lastPt = null;
+
+  const setTool = (next) => {
+    tool = next;
+    brushBtn.classList.toggle('hm-btn-primary', tool === 'brush');
+    eraserBtn.classList.toggle('hm-btn-primary', tool === 'eraser');
+  };
+
+  brushBtn.addEventListener('click', () => setTool('brush'));
+  eraserBtn.addEventListener('click', () => setTool('eraser'));
+  clearBtn.addEventListener('click', () => {
+    dispCtx.clearRect(0, 0, origW, origH);
+    dataCtx.fillStyle = '#000000';
+    dataCtx.fillRect(0, 0, origW, origH);
+  });
+
+  sizeInput.addEventListener('input', () => {
+    brushRadius = Number(sizeInput.value) || 36;
+    sizeVal.textContent = `${brushRadius}px`;
+  });
+
+  strengthInput.addEventListener('input', () => {
+    strengthVal.textContent = Number(strengthInput.value).toFixed(2);
+  });
+
+  const getCanvasPoint = (clientX, clientY) => {
+    const rect = displayCanvas.getBoundingClientRect();
+    const scaleX = origW / Math.max(1, rect.width);
+    const scaleY = origH / Math.max(1, rect.height);
+    return {
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY,
+      scale: (scaleX + scaleY) / 2,
+    };
+  };
+
+  const paintStroke = (fromPt, toPt) => {
+    const radius = Math.max(4, brushRadius * (toPt.scale || 1));
+
+    // 数据蒙版（黑白二值）
+    dataCtx.save();
+    dataCtx.lineCap = 'round';
+    dataCtx.lineJoin = 'round';
+    dataCtx.lineWidth = radius;
+    dataCtx.strokeStyle = tool === 'brush' ? '#ffffff' : '#000000';
+    dataCtx.beginPath();
+    dataCtx.moveTo(fromPt.x, fromPt.y);
+    dataCtx.lineTo(toPt.x, toPt.y);
+    dataCtx.stroke();
+    dataCtx.restore();
+
+    // 可视半透明红层
+    dispCtx.save();
+    dispCtx.lineCap = 'round';
+    dispCtx.lineJoin = 'round';
+    dispCtx.lineWidth = radius;
+    if (tool === 'brush') {
+      dispCtx.globalCompositeOperation = 'source-over';
+      dispCtx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
+    } else {
+      dispCtx.globalCompositeOperation = 'destination-out';
+      dispCtx.strokeStyle = 'rgba(0, 0, 0, 1)';
+    }
+    dispCtx.beginPath();
+    dispCtx.moveTo(fromPt.x, fromPt.y);
+    dispCtx.lineTo(toPt.x, toPt.y);
+    dispCtx.stroke();
+    dispCtx.restore();
+  };
+
+  const onPointerDown = (clientX, clientY) => {
+    isDrawing = true;
+    const pt = getCanvasPoint(clientX, clientY);
+    lastPt = pt;
+    paintStroke(pt, { x: pt.x + 0.1, y: pt.y + 0.1, scale: pt.scale });
+  };
+
+  const onPointerMove = (clientX, clientY) => {
+    if (!isDrawing || !lastPt) return;
+    const pt = getCanvasPoint(clientX, clientY);
+    paintStroke(lastPt, pt);
+    lastPt = pt;
+  };
+
+  const onPointerUp = () => {
+    isDrawing = false;
+    lastPt = null;
+  };
+
+  // 鼠标事件
+  const onWinMouseMove = (e) => {
+    if (isDrawing) onPointerMove(e.clientX, e.clientY);
+  };
+  displayCanvas.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    onPointerDown(e.clientX, e.clientY);
+  });
+  window.addEventListener('mousemove', onWinMouseMove);
+  window.addEventListener('mouseup', onPointerUp);
+  activeInpaintCleanup = () => {
+    window.removeEventListener('mousemove', onWinMouseMove);
+    window.removeEventListener('mouseup', onPointerUp);
+  };
+
+  // 手机触摸事件（锁死页面滚动，单指流畅涂抹）
+  displayCanvas.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 0) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      onPointerDown(t.clientX, t.clientY);
+    },
+    { passive: false }
+  );
+  displayCanvas.addEventListener(
+    'touchmove',
+    (e) => {
+      if (!isDrawing || e.touches.length === 0) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      onPointerMove(t.clientX, t.clientY);
+    },
+    { passive: false }
+  );
+  displayCanvas.addEventListener(
+    'touchend',
+    (e) => {
+      if (isDrawing) e.preventDefault();
+      onPointerUp();
+    },
+    { passive: false }
+  );
+
+  submitBtn.addEventListener('click', async () => {
+    const aligned = applyMaskGridAlignment(dataCanvas);
+    if (aligned.paintedCells === 0) {
+      showToast('请先用手指或鼠标涂抹想要修改的区域', 'error');
+      return;
+    }
+
+    submitBtn.disabled = true;
+    submitBtn.textContent = '正在重绘...';
+
+    try {
+      const cfg = getConfig();
+      const originalPrompt = entry?.genParams?.editedTag || rawTag || '';
+      const userWant = promptInput.value.trim();
+      let promptOverride = null;
+
+      if (userWant) {
+        const hasChinese = /[\u4e00-\u9fa5]/.test(userWant);
+        const hasAssistant = Boolean(cfg.assistant?.apiUrl?.trim() && cfg.assistant?.model?.trim());
+        if (hasChinese && hasAssistant) {
+          submitBtn.textContent = '副 AI 改词中...';
+          promptOverride = await rewritePromptWithAssistant(originalPrompt, userWant);
+          submitBtn.textContent = '正在重绘...';
+        } else {
+          promptOverride = originalPrompt ? `${originalPrompt}, ${userWant}` : userWant;
+        }
+      } else if (entry?.genParams?.editedTag) {
+        promptOverride = entry.genParams.editedTag;
+      }
+
+      // 将原图转为标准 PNG dataURL（防止 URL 图源未内嵌 base64）
+      const cleanSourceDataUrl = baseCanvas.toDataURL('image/png');
+
+      const res = await inpaintImageWithNovelAI({
+        rawTag: rawTag || originalPrompt,
+        cacheKeyTag: rawTag || originalPrompt,
+        sourceDataUrl: cleanSourceDataUrl,
+        maskBase64: aligned.maskBase64,
+        promptOverride,
+        strength: Number(strengthInput.value) || 0.65,
+        width: origW,
+        height: origH,
+        messageText,
+      });
+
+      if (typeof onUpdated === 'function') {
+        await onUpdated(res);
+      }
+      showToast(`局部重绘完成（耗时 ${res.durationSec} 秒）`, 'success');
+      closeInpaintModal();
+    } catch (err) {
+      showToast(err?.message || '局部重绘失败', 'error');
+      submitBtn.disabled = false;
+      submitBtn.textContent = '开始重绘';
+    }
+  });
+}

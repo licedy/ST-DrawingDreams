@@ -10,6 +10,9 @@ import { getConfig, importFromLegacyChatu8 } from './core/config.js';
 import { startChatRunner, scanAllMessages, setChatRunnerCallbacks } from './core/chatRunner.js';
 import { createHuimengPanel, showToast } from './ui/panel.js';
 import { mountFab } from './ui/fab.js';
+import { syncHuimengTheme } from './ui/themeSync.js';
+import { openEditTagModal } from './ui/editModal.js';
+import { openInpaintModal } from './ui/inpaintModal.js';
 
 const STYLE_LINK_ID = 'huimeng-main-stylesheet';
 
@@ -63,6 +66,7 @@ export async function bootstrapHuimeng(options = {}) {
   await initStBridge();
   getConfig();
   ensureStylesheetLoaded();
+  syncHuimengTheme();
 
   let fabApi = null;
   const panelApi = createHuimengPanel({
@@ -86,6 +90,8 @@ export async function bootstrapHuimeng(options = {}) {
   setChatRunnerCallbacks({
     onPreview: (payload) => panelApi.openLightbox(payload),
     onNotify: (msg, type) => showToast(msg, type),
+    onEditTag: (payload) => openEditTagModal({ ...payload, showToast }),
+    onInpaint: (payload) => openInpaintModal({ ...payload, showToast }),
   });
 
   startChatRunner();
@@ -95,11 +101,12 @@ export async function bootstrapHuimeng(options = {}) {
   setTimeout(() => registerSillyTavernMenuButtons(() => panelApi.openPanel()), 1800);
 
   const api = {
-    version: '0.1.0',
+    version: '0.2.0',
     openPanel: (tab) => panelApi.openPanel(tab),
     closePanel: () => panelApi.closePanel(),
     togglePanel: () => panelApi.togglePanel(),
     refreshPanel: () => panelApi.refreshActivePage(),
+    syncTheme: () => syncHuimengTheme(),
     scanAllMessages,
     getConfig,
     importFromLegacyChatu8,

@@ -1,51 +1,51 @@
 # 「绘梦」(`huimeng`) 开发进度记录
 
-## 一、五个积木总进度
+## 一、五个积木总进度（全部完工）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **积木 1（实战 Demo / MVP）** | 总控与出图 + 画室（NAI v3/v4/v4.5/v5 全参数、多档案、画风预设、词替换、串行排队）+ 兼容旧版缓存图库 + 消息与同源 iframe 扫描渲染 + 记录与备份 + 一键导入旧版配置 + 360px 本地预览台 | **已完成** | 已自测通过 MD5 一致性、ZIP 解压（Stored/Deflate）、NAI v3/v4/v4.5/v5 请求体与语法构建检查，可直接装入 SillyTavern 真实出图 |
-| **积木 2（角色与换装）** | 角色外貌库、多套服装档案、别名匹配替换、分角色站位编辑 | 待开发 | 6 页导航入口与配置 Schema `characters` 字段已就绪 |
-| **积木 3（非同层与副 AI）** | 独立副 AI 写画图词、世界书联动、非同层正文定位插入 | 待开发 | 6 页导航入口与配置 Schema `assistant` 字段已就绪 |
-| **积木 4（参考图工坊与触发器）** | 场景关键词自动换画风触发器、Vibe 氛围转移、角色参考、局部重绘 Inpaint | 待开发 | 画室提示位与配置 Schema `triggers` / `references` 字段已就绪 |
-| **积木 5（正文清洗与进阶体验）** | 正文前后正则清洗、敏感词替换、云端排队防 429、长按编辑 Tag | 待开发 | 预留于副 AI 与清洗页及配置 Schema `assistant.regexProfiles` |
+| **积木 1（实战 Demo / MVP）** | 总控与出图 + 画室（NAI v3/v4/v4.5/v5 全参数、多档案、画风预设、词替换、串行排队）+ 兼容旧版缓存图库 + 消息与同源 iframe 扫描渲染 + 记录与备份 + 一键导入旧版配置 + 360px 本地预览台 | **已完成** | 100% 兼容 `image###...###`、MD5、`chatu8_gallery` 与 `jiuguanStorage` |
+| **积木 2（角色与换装）** | 角色外貌卡片 + 专属衣柜 + 三重触发（`$角色$` / `$角色:服装$` / 自动匹配名字 / 正文自动感应）+ 一键复制同层提示词规则 + NAI v4/v4.5/v5 分角色防串色（含 `A1..E5` 坐标）+ 旧版角色导入 | **已完成** | 已完整集成进 `/core/characters.js`、`/core/novelai.js` 与 Page 5 `/ui/tabs/characters.js` |
+| **积木 3（非同层与副 AI）** | 独立 OpenAI 兼容副 AI 写词（拉取模型/测试连接/最近 N 楼上下文）+ 酒馆世界书联动（搜索/关闭/关键词/常开）+ 非同层楼层配图按钮与自动配图 | **已完成** | 已完整集成进 `/core/assistant.js`、`/core/chatRunner.js` 与 Page 6 `/ui/tabs/assistant.js` |
+| **积木 4（参考图工坊、触发器与局部重绘）** | 场景关键词自动换画风触发器 + Vibe Transfer 编码缓存（兼容 `chatu8_config_images` v2）+ NAI v4.5/v5 人物长相参考 + 手机触屏局部重绘（8px 网格对齐 + `infill`） | **已完成** | 已完整集成进 `/core/triggers.js`、`/core/references.js`、`/core/novelai.js`、`/ui/tabs/studioExtras.js`、`/ui/inpaintModal.js` |
+| **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ---
 
-## 二、第 1 阶段实战 Demo 文件清单与主要导出（已扶正至仓库根目录）
+## 二、全套文件清单与主要导出（位于仓库根目录）
 
-- `/README.md`：插件简介与 SillyTavern 通过 GitHub 链接一键安装/更新说明。
-- `/SPEC.md`：总规范、6 页蓝图、统一配置 Schema 与原版 `/_legacy/index.js` 参考行号对照表。
-- `/PROGRESS.md`：本进度与交付清单文档。
-- `/manifest.json`：SillyTavern 扩展清单（`display_name: "绘梦"`、`js: "index.js"`、`css: "style.css"`）。
-- `/index.js`：扩展主入口；导出 `bootstrapHuimeng`，并在 `window.Huimeng` 暴露控制接口；自动注册酒馆扩展菜单与选项菜单按钮「打开绘梦」、挂载悬浮球并启动消息扫描（样式加载已通过 `import.meta.url` 自动适配任意仓库目录名）。
-- `/style.css`：全作用域隔离的 360px 手机优先 + ≥768px 电脑宽屏自适应样式。
-- `/core/stBridge.js`：SillyTavern 环境桥接层；导出 `initStBridge`、`isSillyTavernEnv`、`getStContext`（已修正 `core/` 子目录的酒馆原生模块回退导入路径）。
-- `/core/md5.js`：无依赖纯 JS UTF-8 小写 32 位 MD5；导出 `md5`（已验证与原版 `CryptoJS.MD5(str).toString()` 100% 一致）。
-- `/core/zip.js`：无依赖 NovelAI 响应/ZIP 单图提取器；导出 `extractImageBase64FromResponse`、`uint8ToBase64`、`base64ToUint8`。
-- `/core/config.js`：统一配置与迁移引擎；导出 `getConfig`、`saveConfig`、`onConfigChange`、`getActiveNaiProfile`、`getActiveStylePreset`、`pickEffectiveStylePreset`、`appendGenLog`、`clearGenLogs`、`exportConfigJson`、`importConfigJson`、`getLegacyChatu8Settings`、`importFromLegacyChatu8`。
-- `/core/storage.js`：双端图库缓存层（100% 兼容 `chatu8_gallery` v6 `tupianhuancun` 与酒馆 `jiuguanStorage` / `/api/images/upload`）；导出 `openGalleryDB`、`normalizeTagForKey`、`computeTagMd5`、`getMergedImagesByMd5`、`getCachedImageByTag`、`setActiveImageIndex`、`saveImageToCache`、`listAllCachedImages`、`getStorageStats`、`deleteCachedImage`、`pruneCacheOlderThanDays`、`convertDataUrlToJpeg`。
-- `/core/novelai.js`：NovelAI 真实生图引擎；导出 `buildNovelAIRequest`、`cleanAndValidateNaiParameters`、`calculateSkipCfgAboveSigma`、`extractAndStripPromptSize`、`applyWordReplacements`、`testNovelAIConnection`、`generateImageWithNovelAI`、`isTagGenerating`。
-- `/core/chatRunner.js`：消息与同源 `iframe` 扫描渲染引擎；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`refreshAllRenderedSlotsDisplay`、`setChatRunnerCallbacks`。
-- `/ui/panel.js`：6 页紧凑自适应主面板、全屏灯箱与 Toast；导出 `createHuimengPanel`、`showToast`。
+### 核心引擎 (`/core/`)
+- `/core/stBridge.js`：SillyTavern 桥接层；导出 `initStBridge`、`isSillyTavernEnv`、`getStContext`。
+- `/core/md5.js`：纯 JS UTF-8 小写 32 位 MD5；导出 `md5`。
+- `/core/zip.js`：无依赖 NovelAI 响应/ZIP 单图提取；导出 `extractImageBase64FromResponse`、`uint8ToBase64`、`base64ToUint8`。
+- `/core/config.js`：统一配置 Schema 与旧版迁移；导出 `getConfig`、`saveConfig`、`onConfigChange`、`createDefaultNaiProfile`、`getActiveNaiProfile`、`getActiveStylePreset`、`pickEffectiveStylePreset`、`appendGenLog`、`clearGenLogs`、`exportConfigJson`、`importConfigJson`、`getLegacyChatu8Settings`、`importFromLegacyChatu8`。
+- `/core/storage.js`：双端图库缓存（兼容 `chatu8_gallery` v6 `tupianhuancun` 与酒馆 `jiuguanStorage`）；导出 `openGalleryDB`、`normalizeTagForKey`、`computeTagMd5`、`getMergedImagesByMd5`、`getCachedImageByTag`、`setActiveImageIndex`、`saveImageToCache`、`listAllCachedImages`、`getStorageStats`、`deleteCachedImage`、`pruneCacheOlderThanDays`、`convertDataUrlToJpeg`、`formatBytes`。
+- `/core/sanitizer.js`：单图纯净下载防扒引擎（Canvas 白底重绘 + Alpha=255 销毁 PNG 元数据与 NovelAI LSB 隐写）；导出 `sanitizeImageToCleanPngBlob`、`downloadCleanImage`。
+- `/core/cleaner.js`：双模式正文清洗与同层受保护区块防误抓引擎；导出 `DEFAULT_STRIP_TAGS`、`getConfiguredStripTags`、`stripProtectedTagBlocks`、`findProtectedTagRanges`、`cleanTextForAssistant`、`cleanAssistantOutput`。
+- `/core/characters.js`：角色与衣柜、三重触发、分角色防串色（含 `A1~E5` 坐标）与旧版角色导入；导出 `createCharacterItem`、`getCharacterAliasList`、`getActiveOutfit`、`expandCharacterPrompts`、`buildInlinePromptRulesCopy`、`parseCoordinateCenter`、`parseMultiCharacterPrompt`、`importLegacyCharacters`。
+- `/core/triggers.js`：场景自动换画风触发器引擎；导出 `createTriggerRule`、`applyPromptTriggers`。
+- `/core/references.js`：参考图工坊引擎（直连 `chatu8_config_images` v2 `config_images`，支持 Vibe 编码缓存与 NAI v4.5/v5 人物参考）；导出 `openConfigImagesDB`、`saveConfigImage`、`getConfigImage`、`saveConfigText`、`getConfigText`、`deleteConfigImage`、`processReferenceImageForNai`、`getVibeEncodingKeyForModel`、`encodeVibeWithNovelAI`、`resolveVibePayloadForModel`、`resolveDirectorRefPayloadForModel`。
+- `/core/assistant.js`：独立副 AI 写词/改词 + 酒馆世界书联动引擎；导出 `DEFAULT_ASSISTANT_PROMPT`、`fetchAssistantModels`、`testAssistantConnection`、`getAvailableWorldBooks`、`loadWorldBookEntries`、`collectTriggeredWorldBookText`、`getRecentChatMessages`、`generateTagWithAssistant`、`rewritePromptWithAssistant`。
+- `/core/novelai.js`：NovelAI 完整生图与局部重绘引擎（串联角色、触发器、Vibe、人物参考、`infill`）；导出 `buildNovelAIRequest`、`buildNovelAIInpaintRequest`、`resolveInpaintModel`、`cleanAndValidateNaiParameters`、`calculateSkipCfgAboveSigma`、`extractAndStripPromptSize`、`applyWordReplacements`、`testNovelAIConnection`、`generateImageWithNovelAI`、`inpaintImageWithNovelAI`、`isTagGenerating`。
+- `/core/chatRunner.js`：聊天消息与同源 `iframe` 扫描渲染引擎（极简图片 + 右上角 `⋮` 悬浮菜单 + 折叠小条 + 受保护区块防误抓 + 副 AI 非同层出图）；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`refreshAllRenderedSlotsDisplay`、`refreshSlotByElement`、`closeActiveImageMenu`、`setChatRunnerCallbacks`。
+
+### 界面与交互 (`/ui/` 与根目录)
+- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，v0.2.0）。
+- `/ui/themeSync.js`：自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 对比度校验；导出 `parseCssColor`、`getRelativeLuminance`、`getContrastRatio`、`syncHuimengTheme`、`applyPreviewThemePreset`、`getCurrentThemeInfo`。
+- `/style.css`：全作用域隔离的现代主题适配样式（360px 手机零溢出 + ≥768px 电脑宽屏）。
+- `/ui/panel.js`：6 页紧凑自适应主面板、全屏纯净下载灯箱与 Toast；导出 `createHuimengPanel`、`showToast`。
 - `/ui/fab.js`：极简纯图标可拖拽悬浮球；导出 `mountFab`。
-- `/server.js`（本地预览台）：访问 `/` 直接加载根目录「绘梦」面板、悬浮球、**「360px 手机模拟 / 电脑宽屏」**一键切换与模拟聊天测试区；`/api/download-huimeng` 仅打包「绘梦」核心文件。
-- `/_legacy/`：原版 `st-chatu8` 全部参考文件完整归档目录（原文件内容零修改，行号保持不变）。
+- `/ui/editModal.js`：编辑 Tag 弹窗（手改 + 副 AI 一句话改词 + 立即重画）；导出 `openEditTagModal`、`closeEditTagModal`。
+- `/ui/inpaintModal.js`：手机防滚动触屏涂抹局部重绘弹窗（8px 网格对齐）；导出 `openInpaintModal`、`closeInpaintModal`、`applyMaskGridAlignment`。
+- `/ui/tabs/characters.js`：Page 5「角色与换装」面板；导出 `renderCharactersTab`。
+- `/ui/tabs/assistant.js`：Page 6「副 AI 与清洗」面板；导出 `renderAssistantTab`。
+- `/ui/tabs/studioExtras.js`：画室页「场景自动换画风」与「参考图工坊」面板；导出 `renderStudioExtras`。
+- `/server.js`：本地预览台（360px/宽屏切换 + 模拟暗黑/浅白/透明玻璃粉酒馆主题切换 + 核心文件打包下载 `/api/download-huimeng`）。
+- `/_legacy/`：原版 `st-chatu8` 全部只读参考文件（零修改）。
 
 ---
 
 ## 三、实装 SillyTavern 方法
 
-### 方式一：通过 GitHub 仓库链接一键安装与更新（推荐）
-1. 打开 SillyTavern，点击顶部导航栏 **扩展（方块图标）→ 安装扩展（Install extension）**。
-2. 粘贴本 GitHub 仓库链接（`https://github.com/<你的用户名>/<仓库名>`），点击安装并刷新页面。
-3. 后续仓库更新时，只需在 SillyTavern 扩展管理中点击 **更新** 即可一键拉取最新版。
-
-### 方式二：离线 ZIP 手动安装
-1. 在本地预览台顶部点击 **「下载插件包」**（仅包含 `manifest.json`、`index.js`、`style.css`、`core/`、`ui/`）。
-2. 解压后将 `huimeng` 文件夹放入：`SillyTavern/public/scripts/extensions/third-party/huimeng/`，刷新 SillyTavern 页面即可。
-
-### 首次使用建议
-1. 点击酒馆扩展菜单（魔杖图标）或选项菜单里的 **「打开绘梦」**，或点击屏幕边缘的极简画板悬浮球打开面板。
-2. 若之前装过旧版 `st-chatu8`：打开 **「记录」→「从旧版 st-chatu8 一键导入设置」**，即可直接复用旧版 Key、模型参数与画风预设，且聊天里的老图会自动从 `chatu8_gallery` 或酒馆缓存秒出。
-3. 若全新使用：打开 **「画室」** 粘贴 NovelAI Persistent API Token，点 **「一键测试连接」** 验证后即可开始聊天出图。
+1. **GitHub 一键安装与更新（推荐）**：SillyTavern 顶部 **扩展 → 安装扩展** → 粘贴本仓库 GitHub 链接即可；后续点 **更新** 即可拉取最新版。
+2. **离线 ZIP 安装**：在本地预览台点击右上角 **「下载插件包」**，解压后将 `huimeng` 文件夹放入 `SillyTavern/public/scripts/extensions/third-party/huimeng/`，刷新即可。

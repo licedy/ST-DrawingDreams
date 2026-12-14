@@ -199,14 +199,21 @@ app.get('/', (_req, res) => {
       position: sticky;
       top: 0;
       z-index: 9000;
-      height: 52px;
-      padding: 0 16px;
+      min-height: 52px;
+      padding: 6px 14px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 8px;
       background: #17191e;
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .wb-controls {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
     }
     .wb-brand {
       font-size: 15px;
@@ -225,13 +232,13 @@ app.get('/', (_req, res) => {
       border: 1px solid rgba(255, 255, 255, 0.08);
     }
     .wb-mode-btn {
-      min-height: 34px;
-      padding: 0 12px;
+      min-height: 32px;
+      padding: 0 10px;
       border-radius: 7px;
       border: none;
       background: transparent;
       color: #b8bec9;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
@@ -239,6 +246,14 @@ app.get('/', (_req, res) => {
     .wb-mode-btn.is-active {
       background: #e06c4e;
       color: #ffffff;
+    }
+    body.wb-theme-light {
+      background: #eceff5;
+      color: #1f2430;
+    }
+    body.wb-theme-glass {
+      background: radial-gradient(circle at 20% 20%, #ffd1e6 0%, #c9b6ff 45%, #8ec5fc 100%);
+      color: #2c1e2a;
     }
     .wb-stage {
       padding: 18px 16px 88px;
@@ -349,11 +364,18 @@ app.get('/', (_req, res) => {
 <body>
   <header class="wb-topbar">
     <div class="wb-brand">绘梦预览台</div>
-    <div class="wb-modes" role="tablist" aria-label="视图宽度切换">
-      <button type="button" class="wb-mode-btn is-active" id="wb-btn-mobile" data-view="mobile">360px 手机</button>
-      <button type="button" class="wb-mode-btn" id="wb-btn-desktop" data-view="desktop">电脑宽屏</button>
+    <div class="wb-controls">
+      <div class="wb-modes" role="tablist" aria-label="视图宽度切换">
+        <button type="button" class="wb-mode-btn is-active" id="wb-btn-mobile" data-view="mobile">360px 手机</button>
+        <button type="button" class="wb-mode-btn" id="wb-btn-desktop" data-view="desktop">电脑宽屏</button>
+      </div>
+      <div class="wb-modes" role="tablist" aria-label="模拟酒馆主题">
+        <button type="button" class="wb-mode-btn is-active" data-theme="dark">暗黑酒馆</button>
+        <button type="button" class="wb-mode-btn" data-theme="light">浅白酒馆</button>
+        <button type="button" class="wb-mode-btn" data-theme="glass-pink">透明玻璃粉</button>
+      </div>
+      <a class="wb-btn" href="/api/download-huimeng" download="huimeng.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
     </div>
-    <a class="wb-btn" href="/api/download-huimeng" download="huimeng.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
   </header>
 
   <div class="wb-stage">
@@ -362,18 +384,18 @@ app.get('/', (_req, res) => {
 
       <section class="wb-chat-card" aria-label="模拟酒馆聊天消息测试区">
         <div class="wb-chat-head">
-          <span class="wb-chat-title">模拟酒馆聊天区（标记识别验证）</span>
+          <span class="wb-chat-title">模拟酒馆聊天区（标记与 ⋮ 菜单验证）</span>
           <span style="font-size:12px;color:#848b99;">.mes_text</span>
         </div>
         <div class="wb-chat-body" id="hm-preview-chat">
           <div class="wb-mes">
             <div class="wb-mes-name">角色对话示例</div>
-            <div class="mes_text" id="wb-sample-mes">雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216###</div>
+            <div class="mes_text" id="wb-sample-mes">&lt;thinking&gt;思考链防误抓演示：image###ignored_inside_thinking###&lt;/thinking&gt;<br/>雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216###</div>
           </div>
         </div>
         <div class="wb-chat-tools">
           <button type="button" class="wb-btn" id="wb-btn-rescan">扫描测试消息</button>
-          <button type="button" class="wb-btn" id="wb-seed-cache">写入一条演示缓存图（测秒出老图）</button>
+          <button type="button" class="wb-btn" id="wb-seed-cache">写入一张演示缓存图（可连点测多版本）</button>
           <button type="button" class="wb-btn" id="wb-reset-mes">重置示例消息</button>
           <button type="button" class="wb-btn" id="wb-seed-legacy">模拟旧版 st-chatu8 配置</button>
         </div>
@@ -388,14 +410,16 @@ app.get('/', (_req, res) => {
     import { bootstrapHuimeng } from '/index.js';
     import { saveImageToCache } from '/core/storage.js';
     import { getStContext } from '/core/stBridge.js';
+    import { applyPreviewThemePreset } from '/ui/themeSync.js';
 
     const SAMPLE_TAG = '1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216';
-    const SAMPLE_HTML = '雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###' + SAMPLE_TAG + '###';
+    const SAMPLE_HTML = '&lt;thinking&gt;思考链防误抓演示：image###ignored_inside_thinking###&lt;/thinking&gt;<br/>雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###' + SAMPLE_TAG + '###';
 
     const host = document.getElementById('wb-panel-host');
     const shell = document.getElementById('wb-shell');
     const btnMobile = document.getElementById('wb-btn-mobile');
     const btnDesktop = document.getElementById('wb-btn-desktop');
+    let demoSeedCount = 0;
 
     const api = await bootstrapHuimeng({
       mountTarget: host,
@@ -406,6 +430,8 @@ app.get('/', (_req, res) => {
         api.showToast('悬浮球已响应：装进酒馆后可一键展开/收起面板');
       },
     });
+
+    applyPreviewThemePreset('dark', api.panel.el);
 
     function setViewMode(mode) {
       const isMob = mode === 'mobile';
@@ -418,9 +444,26 @@ app.get('/', (_req, res) => {
     btnMobile.addEventListener('click', () => setViewMode('mobile'));
     btnDesktop.addEventListener('click', () => setViewMode('desktop'));
 
+    document.querySelectorAll('[data-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const theme = btn.dataset.theme;
+        document.querySelectorAll('[data-theme]').forEach((b) => b.classList.toggle('is-active', b === btn));
+        document.body.classList.toggle('wb-theme-light', theme === 'light');
+        document.body.classList.toggle('wb-theme-glass', theme === 'glass-pink');
+        applyPreviewThemePreset(theme, api.panel.el);
+        api.showToast(
+          theme === 'glass-pink'
+            ? '已切换透明玻璃粉酒馆主题（自动实底防透明）'
+            : theme === 'light'
+              ? '已切换浅白酒馆主题'
+              : '已切换暗黑酒馆主题'
+        );
+      });
+    });
+
     document.getElementById('wb-btn-rescan').addEventListener('click', async () => {
       await api.scanAllMessages();
-      api.showToast('已完成消息标记扫描', 'success');
+      api.showToast('已完成消息标记扫描（已自动跳过 <thinking> 内标记）', 'success');
     });
 
     document.getElementById('wb-reset-mes').addEventListener('click', async () => {
@@ -430,27 +473,34 @@ app.get('/', (_req, res) => {
     });
 
     document.getElementById('wb-seed-cache').addEventListener('click', async () => {
+      demoSeedCount += 1;
+      const palettes = [
+        ['#1d2433', '#3b2c35', '#e06c4e'],
+        ['#182848', '#4b6cb7', '#92fe9d'],
+        ['#2c1654', '#8e3b8e', '#f794a4'],
+      ];
+      const pal = palettes[(demoSeedCount - 1) % palettes.length];
       const canvas = document.createElement('canvas');
       canvas.width = 416;
       canvas.height = 608;
       const ctx = canvas.getContext('2d');
       const g = ctx.createLinearGradient(0, 0, 416, 608);
-      g.addColorStop(0, '#1d2433');
-      g.addColorStop(0.55, '#3b2c35');
-      g.addColorStop(1, '#e06c4e');
+      g.addColorStop(0, pal[0]);
+      g.addColorStop(0.55, pal[1]);
+      g.addColorStop(1, pal[2]);
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, 416, 608);
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
       ctx.beginPath();
       ctx.arc(208, 220, 96, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#f9fafb';
       ctx.font = '600 22px sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('绘梦 · 老缓存图演示', 208, 226);
-      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.fillText('绘梦 · 演示图 #' + demoSeedCount, 208, 226);
+      ctx.fillStyle = 'rgba(255,255,255,0.8)';
       ctx.font = '14px sans-serif';
-      ctx.fillText('chatu8_gallery / tupianhuancun', 208, 258);
+      ctx.fillText('点右上角 ⋮ 测历史切换/纯净下载/重绘', 208, 258);
       const dataUrl = canvas.toDataURL('image/png');
       await saveImageToCache(SAMPLE_TAG, dataUrl, {
         genParams: { engine: 'DemoCache', model: 'nai-diffusion-4-5-full', width: 832, height: 1216 },
@@ -459,7 +509,7 @@ app.get('/', (_req, res) => {
       mes.innerHTML = SAMPLE_HTML;
       await api.scanAllMessages();
       api.refreshPanel();
-      api.showToast('已写入 chatu8_gallery 缓存并秒出展示', 'success');
+      api.showToast('已写入第 ' + demoSeedCount + ' 张演示缓存图，可点右上角 ⋮ 测试菜单', 'success');
     });
 
     document.getElementById('wb-seed-legacy').addEventListener('click', () => {
@@ -484,11 +534,22 @@ app.get('/', (_req, res) => {
         yusheid_novelai: '旧版厚涂',
         prompt_replace: { '默认': { text: '黑发=替换|black hair\\n雨夜=替换|rainy night' } },
         prompt_replace_id: '默认',
+        characters: [
+          {
+            name: '林晚',
+            aliases: '晚晚|Lin Wan',
+            appearance: '1girl, silver hair, long hair, blue eyes',
+            outfits: [
+              { name: '日常风衣', prompt: 'beige trench coat, white sweater, pleated skirt' },
+              { name: '雨夜睡衣', prompt: 'white silk pajamas, cardigan' },
+            ],
+          },
+        ],
       };
       stCtx.extensionSettings['st-chatu8'] = mockLegacy;
       try { localStorage.setItem('huimeng_mock_legacy_st_chatu8', JSON.stringify(mockLegacy)); } catch {}
       api.openPanel('logs');
-      api.showToast('已注入模拟旧版 st-chatu8 配置，可点「一键导入」测试', 'success');
+      api.showToast('已注入模拟旧版 st-chatu8 配置（含角色与画风），可一键导入', 'success');
     });
   </script>
 </body>

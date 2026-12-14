@@ -15,6 +15,9 @@ import {
 } from './config.js';
 import { extractImageBase64FromResponse } from './zip.js';
 import { saveImageToCache, normalizeTagForKey } from './storage.js';
+import { expandCharacterPrompts, parseMultiCharacterPrompt } from './characters.js';
+import { applyPromptTriggers } from './triggers.js';
+import { resolveVibePayloadForModel, resolveDirectorRefPayloadForModel } from './references.js';
 
 export const NAI_MODELS = [
   { id: 'nai-diffusion-5-full', label: 'NAI V5 Full（最新主力）', family: 'v5' },
@@ -225,45 +228,7 @@ function joinParts(parts) {
     .join(', ');
 }
 
-function parseCoordinateCenter(raw) {
-  if (!raw) return { x: 0.5, y: 0.5 };
-  const s = String(raw).trim();
-  const m = s.match(/([0-9.]+)\s*,\s*([0-9.]+)/);
-  if (m) {
-    const x = Math.min(1, Math.max(0, parseFloat(m[1])));
-    const y = Math.min(1, Math.max(0, parseFloat(m[2])));
-    if (!Number.isNaN(x) && !Number.isNaN(y)) return { x, y };
-  }
-  return { x: 0.5, y: 0.5 };
-}
-
-function parseMultiCharacterPrompt(promptText, useAiDefaultCoords) {
-  const sceneMatch = promptText.match(/Scene Composition:([\s\S]*?);/i);
-  const baseScene = sceneMatch ? sceneMatch[1].trim() : promptText;
-  const chars = [];
-  const charRegex = /Character\s+(\d+)\s+Prompt:([\s\S]*?)(?:\|\s*centers\s*:\s*([^;]+?))?\s*;/gi;
-  let m;
-  while ((m = charRegex.exec(promptText)) !== null) {
-    const id = parseInt(m[1], 10);
-    const content = (m[2] || '').trim();
-    if (!content) continue;
-    chars.push({
-      id,
-      prompt: content,
-      uc: '',
-      center: useAiDefaultCoords ? { x: 0.5, y: 0.5 } : parseCoordinateCenter(m[3]),
-    });
-  }
-  const ucRegex = /Character\s+(\d+)\s+UC:([\s\S]*?);/gi;
-  let u;
-  while ((u = ucRegex.exec(promptText)) !== null) {
-    const id = parseInt(u[1], 10);
-    const target = chars.find((c) => c.id === id);
-    if (target) target.uc = (u[2] || '').trim();
-  }
-  chars.sort((a, b) => a.id - b.id);
-  return { baseScene, chars };
-}
+// parseMultiCharacterPrompt 已统一迁至 ./characters.js（支持 A1~E5 与 coordinates）
 
 function generateRandomSeed() {
   return Math.floor(Math.random() * 4294967295) + 1;
@@ -278,6 +243,15 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
   const isV4 = actualModel.includes('nai-diffusion-4');
   const isV5 = actualModel.includes('nai-diffusion-5');
 
+  const stripDirectorRefs = () => {
+    delete p.director_reference_images;
+    delete p.director_reference_images_cached;
+    delete p.director_reference_descriptions;
+    delete p.director_reference_information_extracted;
+    delete p.director_reference_strength_values;
+    delete p.director_reference_secondary_strength_values;
+  };
+
   if (isV3) {
     delete p.reference_image_multiple_cached;
     delete p.v4_prompt;
@@ -285,9 +259,13 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
     delete p.characterPrompts;
     delete p.autoSmea;
     delete p.inpaintImg2ImgStrength;
+    stripDirectorRefs();
   } else if (isV4) {
     delete p.reference_image_multiple;
     delete p.reference_information_extracted_multiple;
+    if (!actualModel.includes('4-5')) {
+      stripDirectorRefs();
+    }
   } else if (isV5) {
     delete p.reference_image_multiple;
     delete p.reference_information_extracted_multiple;
@@ -303,6 +281,12 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
     if (Array.isArray(p.reference_image_multiple_cached) && p.reference_image_multiple_cached.length === 0) {
       delete p.reference_image_multiple_cached;
     }
+    if (
+      Array.isArray(p.director_reference_images_cached) &&
+      p.director_reference_images_cached.length === 0
+    ) {
+      stripDirectorRefs();
+    }
     if (p.sampler === 'ddim_v3') {
       p.sampler = 'k_euler_ancestral';
     }
@@ -310,6 +294,7 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
       delete p.cfg_rescale;
       p.steps = 14;
       p.sampler = 'k_euler_ancestral';
+      stripDirectorRefs();
     }
   }
 
@@ -322,12 +307,19 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
 }
 
 /**
- * 构建完整 NovelAI 请求体（便于真实生图与自动化单测校验）
+ * 构建完整 NovelAI 请求体（串联角色展开、触发器、分角色防串色、画风与参数）
  */
-export function buildNovelAIRequest(rawTag, cfg = getConfig()) {
+export function buildNovelAIRequest(
+  rawTag,
+  cfg = getConfig(),
+  { messageText = '', promptOverride = null } = {}
+) {
   const profile = getActiveNaiProfile(cfg);
-  const normalized = normalizeTagForKey(rawTag);
-  const sizeInfo = extractAndStripPromptSize(normalized);
+  const sourcePrompt =
+    promptOverride !== null && promptOverride !== undefined
+      ? normalizeTagForKey(promptOverride)
+      : normalizeTagForKey(rawTag);
+  const sizeInfo = extractAndStripPromptSize(sourcePrompt);
   const cleanText = stripChineseAnnotations(sizeInfo.text);
 
   const width = cfg.general.aiAutoResolution && sizeInfo.matched ? sizeInfo.width : Number(profile.width) || 832;
@@ -339,29 +331,76 @@ export function buildNovelAIRequest(rawTag, cfg = getConfig()) {
   const isMediumEffort = baseModel === 'nai-diffusion-5-full' && profile.v5Effort === 'medium';
   const actualModel = isMediumEffort ? 'nai-diffusion-5-full-medium' : baseModel;
 
-  const stylePicked = pickEffectiveStylePreset(cfg);
+  const baseStylePicked = pickEffectiveStylePreset(cfg);
   const aqt = getAqtForModel(baseModel, profile.aqtEnabled);
   const ucp = getUcpForModel(baseModel, profile.ucpPreset);
 
   const isMultiChar = !isV3 && cleanText.includes('Scene Composition');
   let basePromptCore = cleanText;
   let parsedChars = [];
+  const matchedCharacters = [];
+  const characterNegatives = [];
+  const boundRefImageIds = [];
+  const seenCharNames = new Set();
+  const seenRefIds = new Set();
+
+  const collectCharMeta = (res) => {
+    for (const m of res.matchedCharacters || []) {
+      const k = `${m.name}:${m.outfit}`;
+      if (!seenCharNames.has(k)) {
+        seenCharNames.add(k);
+        matchedCharacters.push(m);
+      }
+    }
+    for (const r of res.boundRefImageIds || []) {
+      if (r.imageId && !seenRefIds.has(r.imageId)) {
+        seenRefIds.add(r.imageId);
+        boundRefImageIds.push(r);
+      }
+    }
+  };
 
   if (isMultiChar) {
     const mc = parseMultiCharacterPrompt(cleanText, profile.aiDefaultCoords);
-    basePromptCore = mc.baseScene;
-    parsedChars = mc.chars.map((c) => ({
-      ...c,
-      prompt: applyWordReplacements(c.prompt, cfg.styles.replacements)
-        .replace(/\b1boy\b/gi, 'boy')
-        .replace(/\b1girl\b/gi, 'girl'),
-    }));
+    const sceneCharRes = expandCharacterPrompts(mc.baseScene, { messageText: '', cfg });
+    basePromptCore = sceneCharRes.prompt;
+    collectCharMeta(sceneCharRes);
+    for (const neg of sceneCharRes.characterNegatives || []) {
+      characterNegatives.push(neg);
+    }
+
+    parsedChars = mc.chars.map((c) => {
+      const charRes = expandCharacterPrompts(c.prompt, { messageText: '', cfg });
+      collectCharMeta(charRes);
+      const mergedUc = joinParts([c.uc, ...(charRes.characterNegatives || [])]);
+      return {
+        ...c,
+        prompt: applyWordReplacements(charRes.prompt, cfg.styles.replacements)
+          .replace(/\b1boy\b/gi, 'boy')
+          .replace(/\b1girl\b/gi, 'girl'),
+        uc: mergedUc,
+      };
+    });
+  } else {
+    const charRes = expandCharacterPrompts(cleanText, { messageText, cfg });
+    basePromptCore = charRes.prompt;
+    collectCharMeta(charRes);
+    for (const neg of charRes.characterNegatives || []) {
+      characterNegatives.push(neg);
+    }
   }
+
+  // 触发器规则评估（可自动换画风预设、追加正/后/负词、删暗号词）
+  const trigRes = applyPromptTriggers(basePromptCore, baseStylePicked, cfg);
+  const stylePicked = trigRes.stylePicked;
+  basePromptCore = trigRes.cleanedPrompt;
 
   const replacedMain = applyWordReplacements(basePromptCore, cfg.styles.replacements);
   let finalPrompt = joinParts([
     stylePicked.preset.fixedPrompt,
+    ...(trigRes.extraPos || []),
     replacedMain,
+    ...(trigRes.extraEnd || []),
     stylePicked.preset.fixedPromptEnd,
     aqt,
   ]);
@@ -369,7 +408,12 @@ export function buildNovelAIRequest(rawTag, cfg = getConfig()) {
     finalPrompt = finalPrompt ? `fur dataset, ${finalPrompt}` : 'fur dataset';
   }
 
-  const negativePrompt = joinParts([stylePicked.preset.negativePrompt, ucp]);
+  const negativePrompt = joinParts([
+    stylePicked.preset.negativePrompt,
+    ...(trigRes.extraNeg || []),
+    ...(!isMultiChar ? characterNegatives : []),
+    ucp,
+  ]);
 
   const seed = !profile.seed || Number(profile.seed) <= 0 ? generateRandomSeed() : Number(profile.seed);
   const useCoords = !profile.aiDefaultCoords;
@@ -526,8 +570,17 @@ export function buildNovelAIRequest(rawTag, cfg = getConfig()) {
     if (!cleanedParameters.noise_schedule) delete tavernBody.scheduler;
   }
 
+  const notes = [];
+  if (matchedCharacters.length > 0) {
+    notes.push(`角色：${matchedCharacters.map((c) => (c.outfit ? `${c.name}(${c.outfit})` : c.name)).join('、')}`);
+  }
+  if ((trigRes.matchedRules || []).length > 0) {
+    notes.push(`触发器：${trigRes.matchedRules.join('；')}`);
+  }
+
   return {
     actualModel,
+    baseModel,
     finalPrompt,
     negativePrompt,
     width: cleanedParameters.width,
@@ -536,6 +589,10 @@ export function buildNovelAIRequest(rawTag, cfg = getConfig()) {
     steps: cleanedParameters.steps,
     styleName: stylePicked.id,
     styleIsRandom: stylePicked.isRandom,
+    matchedCharacters,
+    matchedRules: trigRes.matchedRules || [],
+    boundRefImageIds,
+    notes,
     directBody,
     tavernBody,
   };
@@ -658,17 +715,24 @@ async function syncTavernSecretKey(apiKey, cfg) {
 }
 
 /**
- * 串行排队调用 NovelAI 生成图片，自动解压 ZIP、写入缓存、记录日志
+ * 串行排队调用 NovelAI 生成图片，自动接入 Vibe / 角色参考图、解压 ZIP、写入缓存、记录日志
  */
-export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
+export function generateImageWithNovelAI(
+  rawTag,
+  { onQueueWait, messageText = '', promptOverride = null, cacheKeyTag = null } = {}
+) {
   const normalizedTag = normalizeTagForKey(rawTag);
-  if (!normalizedTag) {
+  const storageKeyTag = normalizeTagForKey(cacheKeyTag || rawTag);
+  const effectiveSource = promptOverride !== null ? normalizeTagForKey(promptOverride) : normalizedTag;
+  if (!effectiveSource) {
     return Promise.reject(new Error('提示词为空，无法生图'));
   }
 
+  const dedupeKey = promptOverride !== null ? `${storageKeyTag}::${effectiveSource}` : storageKeyTag;
+
   // 若同一条提示词已在排队或生成中，复用同一 Promise 防止重复扣费
-  if (inflightByTag.has(normalizedTag)) {
-    return inflightByTag.get(normalizedTag);
+  if (inflightByTag.has(dedupeKey)) {
+    return inflightByTag.get(dedupeKey);
   }
 
   const taskPromise = (serialChain = serialChain.then(async () => {
@@ -676,7 +740,7 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
     const apiKey = String(cfg.novelai.apiKey || '').trim();
     if (!apiKey || apiKey === '000000') {
       const err = new Error('还没填 NovelAI API Key，请先到「画室」页填写');
-      appendGenLog({ status: 'error', rawTag: normalizedTag, error: err.message });
+      appendGenLog({ status: 'error', rawTag: effectiveSource, error: err.message });
       throw err;
     }
 
@@ -688,13 +752,15 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
       await sleep(intervalMs - sinceLast);
     }
 
-    const req = buildNovelAIRequest(normalizedTag, cfg);
+    const profile = getActiveNaiProfile(cfg);
+    const req = buildNovelAIRequest(normalizedTag, cfg, { messageText, promptOverride });
     const startTs = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error('生图超时（180 秒无响应）')), REQUEST_TIMEOUT_MS);
 
     try {
       let base64Image = '';
+      const runtimeNotes = [...(req.notes || [])];
 
       if (cfg.novelai.client === 'jiuguan') {
         if (cfg.novelai.siteMode === 'custom') {
@@ -714,6 +780,28 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
         const rawText = await resp.text();
         base64Image = await extractImageBase64FromResponse(rawText);
       } else {
+        // 浏览器直连模式：装配画风参考（Vibe）与人物长相参考（Director Ref）
+        const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg);
+        if (vibePayload) {
+          const { count, ...vibeFields } = vibePayload;
+          Object.assign(req.directBody.parameters, vibeFields);
+          runtimeNotes.push(`画风参考 ${count} 张`);
+          saveConfig('vibe-cache');
+        }
+
+        const dirPayload = await resolveDirectorRefPayloadForModel(req.actualModel, req.boundRefImageIds, cfg);
+        if (dirPayload) {
+          const { count, ...dirFields } = dirPayload;
+          Object.assign(req.directBody.parameters, dirFields);
+          runtimeNotes.push(`人物参考 ${count} 张`);
+        }
+
+        req.directBody.parameters = cleanAndValidateNaiParameters(
+          req.directBody.parameters,
+          req.actualModel,
+          profile.v5Schedule
+        );
+
         const url = getEndpointUrl(cfg, '/ai/generate-image');
         const resp = await fetch(url, {
           method: 'POST',
@@ -748,7 +836,7 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
       const dataUrl = `data:image/png;base64,${base64Image}`;
       const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
 
-      const saved = await saveImageToCache(normalizedTag, dataUrl, {
+      const saved = await saveImageToCache(storageKeyTag, dataUrl, {
         genParams: {
           engine: 'NovelAI',
           model: req.actualModel,
@@ -759,7 +847,8 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
           styleName: req.styleName,
           resolvedPrompt: req.finalPrompt,
           negativePrompt: req.negativePrompt,
-          rawTag: normalizedTag,
+          rawTag: storageKeyTag,
+          editedTag: promptOverride !== null ? effectiveSource : undefined,
         },
       });
 
@@ -769,9 +858,10 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
         size: `${req.width}×${req.height}`,
         durationSec,
         styleName: req.styleIsRandom ? `${req.styleName}（随机）` : req.styleName,
-        rawTag: normalizedTag,
+        rawTag: effectiveSource,
         finalPrompt: req.finalPrompt,
         negativePrompt: req.negativePrompt,
+        notes: runtimeNotes.join(' | '),
       });
 
       return {
@@ -786,7 +876,7 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
         model: req.actualModel,
         size: `${req.width}×${req.height}`,
         styleName: req.styleName,
-        rawTag: normalizedTag,
+        rawTag: effectiveSource,
         finalPrompt: req.finalPrompt,
         negativePrompt: req.negativePrompt,
         error: msg,
@@ -801,10 +891,215 @@ export function generateImageWithNovelAI(rawTag, { onQueueWait } = {}) {
   // 避免链条被前一次失败阻断
   serialChain = serialChain.catch(() => {});
 
-  inflightByTag.set(normalizedTag, taskPromise);
+  inflightByTag.set(dedupeKey, taskPromise);
   taskPromise.finally(() => {
-    inflightByTag.delete(normalizedTag);
+    inflightByTag.delete(dedupeKey);
   });
 
+  return taskPromise;
+}
+
+/**
+ * 将基础模型名映射为 NovelAI 官方局部重绘模型名（对齐原版 /_legacy/index.js L91045-91075）
+ */
+export function resolveInpaintModel(baseModel, v5Effort = 'high') {
+  const m = String(baseModel || 'nai-diffusion-4-5-full');
+  if (m === 'nai-diffusion-5-full') {
+    return v5Effort === 'medium'
+      ? 'nai-diffusion-5-full-medium-inpainting'
+      : 'nai-diffusion-5-full-inpainting';
+  }
+  if (m === 'nai-diffusion-5-curated') return 'nai-diffusion-5-curated-inpainting';
+  if (m === 'nai-diffusion-4-5-full') return 'nai-diffusion-4-5-full-inpainting';
+  if (m === 'nai-diffusion-4-5-curated') return 'nai-diffusion-4-5-curated-inpainting';
+  if (m === 'nai-diffusion-4-full') return 'nai-diffusion-4-full-inpainting';
+  if (m === 'nai-diffusion-4-curated-preview') return 'nai-diffusion-4-curated-inpainting';
+  if (m === 'nai-diffusion-3') return 'nai-diffusion-3-inpainting';
+  return m.endsWith('-inpainting') ? m : `${m}-inpainting`;
+}
+
+/**
+ * 构建 NovelAI 局部重绘（action: "infill"）请求体
+ */
+export function buildNovelAIInpaintRequest({
+  rawTag,
+  sourceBase64,
+  maskBase64,
+  promptOverride = null,
+  strength = 0.65,
+  width,
+  height,
+  messageText = '',
+  cfg = getConfig(),
+}) {
+  const profile = getActiveNaiProfile(cfg);
+  const req = buildNovelAIRequest(rawTag, cfg, { messageText, promptOverride });
+  const inpaintModel = resolveInpaintModel(req.baseModel, profile.v5Effort);
+  const clampedStrength = Math.min(0.99, Math.max(0.05, Number(strength) || 0.65));
+  const alignedW = Math.max(64, Math.round((Number(width) || req.width) / 64) * 64);
+  const alignedH = Math.max(64, Math.round((Number(height) || req.height) / 64) * 64);
+  const seed = generateRandomSeed();
+
+  const cleanImageB64 = String(sourceBase64 || '').includes(',')
+    ? String(sourceBase64).split(',')[1]
+    : String(sourceBase64 || '');
+  const cleanMaskB64 = String(maskBase64 || '').includes(',')
+    ? String(maskBase64).split(',')[1]
+    : String(maskBase64 || '');
+
+  const inpaintParams = {
+    ...req.directBody.parameters,
+    width: alignedW,
+    height: alignedH,
+    seed,
+    extra_noise_seed: seed,
+    image: cleanImageB64,
+    mask: cleanMaskB64,
+    strength: 0.7,
+    noise: 0,
+    add_original_image: false,
+    inpaintImg2ImgStrength: clampedStrength,
+    img2img: {
+      strength: clampedStrength,
+      color_correct: true,
+    },
+  };
+
+  const cleanedParams = cleanAndValidateNaiParameters(inpaintParams, inpaintModel, profile.v5Schedule);
+
+  return {
+    inpaintModel,
+    width: alignedW,
+    height: alignedH,
+    seed,
+    strength: clampedStrength,
+    req,
+    directBody: {
+      input: req.finalPrompt,
+      model: inpaintModel,
+      action: 'infill',
+      parameters: cleanedParams,
+      use_new_shared_trial: true,
+    },
+  };
+}
+
+/**
+ * 调用 NovelAI 官方局部重绘接口（infill），解压回写到原槽位历史图缓存
+ */
+export function inpaintImageWithNovelAI({
+  rawTag,
+  cacheKeyTag = null,
+  sourceDataUrl,
+  maskBase64,
+  promptOverride = null,
+  strength = 0.65,
+  width,
+  height,
+  messageText = '',
+}) {
+  const storageKeyTag = normalizeTagForKey(cacheKeyTag || rawTag);
+
+  const taskPromise = (serialChain = serialChain.then(async () => {
+    const cfg = getConfig();
+    const apiKey = String(cfg.novelai.apiKey || '').trim();
+    if (!apiKey || apiKey === '000000') {
+      throw new Error('还没填 NovelAI API Key，请先到「画室」页填写');
+    }
+
+    const inpaintReq = buildNovelAIInpaintRequest({
+      rawTag,
+      sourceBase64: sourceDataUrl,
+      maskBase64,
+      promptOverride,
+      strength,
+      width,
+      height,
+      messageText,
+      cfg,
+    });
+
+    const startTs = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('局部重绘超时（180 秒无响应）')), REQUEST_TIMEOUT_MS);
+
+    try {
+      const url = getEndpointUrl(cfg, '/ai/generate-image');
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-zip-compressed, application/zip, image/png, */*',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(inpaintReq.directBody),
+        signal: controller.signal,
+      });
+
+      if (!resp.ok) {
+        const detail = await resp.text().catch(() => resp.statusText);
+        if (resp.status === 401) throw new Error('API Key 无效或未授权（401）');
+        if (resp.status === 402) throw new Error('NovelAI 账户点数不足（402）');
+        throw new Error(`局部重绘失败（HTTP ${resp.status}）：${String(detail).slice(0, 160)}`);
+      }
+
+      const buf = await resp.arrayBuffer();
+      const base64Image = await extractImageBase64FromResponse(buf);
+      if (!base64Image) {
+        throw new Error('局部重绘未解析出有效图片');
+      }
+
+      const dataUrl = `data:image/png;base64,${base64Image}`;
+      const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+
+      const saved = await saveImageToCache(storageKeyTag, dataUrl, {
+        genParams: {
+          engine: 'NovelAI Inpaint',
+          model: inpaintReq.inpaintModel,
+          width: inpaintReq.width,
+          height: inpaintReq.height,
+          steps: inpaintReq.req.steps,
+          seed: inpaintReq.seed,
+          styleName: inpaintReq.req.styleName,
+          resolvedPrompt: inpaintReq.req.finalPrompt,
+          negativePrompt: inpaintReq.req.negativePrompt,
+          rawTag: storageKeyTag,
+          editedTag: promptOverride !== null ? normalizeTagForKey(promptOverride) : undefined,
+        },
+      });
+
+      appendGenLog({
+        status: 'ok',
+        model: inpaintReq.inpaintModel,
+        size: `${inpaintReq.width}×${inpaintReq.height}`,
+        durationSec,
+        styleName: inpaintReq.req.styleName,
+        rawTag: promptOverride !== null ? normalizeTagForKey(promptOverride) : storageKeyTag,
+        finalPrompt: inpaintReq.req.finalPrompt,
+        negativePrompt: inpaintReq.req.negativePrompt,
+        notes: `局部重绘（强度 ${inpaintReq.strength}）`,
+      });
+
+      return { ...saved, durationSec };
+    } catch (err) {
+      appendGenLog({
+        status: 'error',
+        model: inpaintReq.inpaintModel,
+        size: `${inpaintReq.width}×${inpaintReq.height}`,
+        styleName: inpaintReq.req.styleName,
+        rawTag: storageKeyTag,
+        finalPrompt: inpaintReq.req.finalPrompt,
+        negativePrompt: inpaintReq.req.negativePrompt,
+        error: err?.message || String(err),
+        notes: '局部重绘失败',
+      });
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      lastFinishedAt = Date.now();
+    }
+  }));
+
+  serialChain = serialChain.catch(() => {});
   return taskPromise;
 }

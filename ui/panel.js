@@ -33,6 +33,11 @@ import {
   formatBytes,
 } from '../core/storage.js';
 import { scanAllMessages } from '../core/chatRunner.js';
+import { syncHuimengTheme } from './themeSync.js';
+import { downloadCleanImage } from '../core/sanitizer.js';
+import { renderCharactersTab } from './tabs/characters.js';
+import { renderAssistantTab } from './tabs/assistant.js';
+import { renderStudioExtras } from './tabs/studioExtras.js';
 
 const TABS = [
   { id: 'general', short: '总控', full: '总控与出图' },
@@ -113,6 +118,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   `;
 
   (mountTarget || document.body).appendChild(backdrop);
+  syncHuimengTheme(backdrop);
 
   const navEl = backdrop.querySelector('.hm-nav');
   const contentEl = backdrop.querySelector('.hm-content');
@@ -161,13 +167,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         <div class="hm-lightbox-prompt">${escapeHtml(promptDisplay)}</div>
         <div class="hm-btn-group">
           <button type="button" class="hm-btn hm-btn-sm" data-lb="copy">复制提示词</button>
-          <button type="button" class="hm-btn hm-btn-sm" data-lb="download">下载原图</button>
+          <button type="button" class="hm-btn hm-btn-sm" data-lb="download">下载纯净原图</button>
           ${entry && entry.source !== 'legacy-server' ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" data-lb="delete">删除这张图</button>` : ''}
         </div>
       </div>
     `;
 
     lightboxEl.classList.add('is-open');
+    syncHuimengTheme(lightboxEl);
 
     lightboxEl.querySelector('[data-lb="close"]')?.addEventListener('click', closeLightbox);
     lightboxEl.querySelector('.hm-lightbox-stage')?.addEventListener('click', (e) => {
@@ -183,14 +190,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
-    lightboxEl.querySelector('[data-lb="download"]')?.addEventListener('click', () => {
-      const a = document.createElement('a');
-      a.href = src;
-      const ext = entry?.format === 'jpeg' ? 'jpg' : 'png';
-      a.download = `huimeng_${Date.now()}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+    lightboxEl.querySelector('[data-lb="download"]')?.addEventListener('click', async () => {
+      try {
+        await downloadCleanImage(src, `huimeng_${Date.now()}.png`);
+        showToast('已保存纯净图片（元数据与隐写信息已清除）', 'success');
+      } catch (err) {
+        showToast(`下载失败：${err?.message || err}`, 'error');
+      }
     });
 
     const delBtn = lightboxEl.querySelector('[data-lb="delete"]');
@@ -277,11 +283,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
         <div class="hm-field" style="margin-top:10px;">
           <span class="hm-label">出图模式</span>
-          <div class="hm-seg">
-            <button type="button" class="hm-seg-btn is-active" data-mode="inline">同层默认</button>
-            <button type="button" class="hm-seg-btn" data-mode="external" disabled title="将在积木 3 接入">非同层（积木 3 接入）</button>
+          <div class="hm-seg" id="hm-g-insertMode">
+            <button type="button" class="hm-seg-btn${g.insertMode !== 'external' ? ' is-active' : ''}" data-mode="inline">同层默认</button>
+            <button type="button" class="hm-seg-btn${g.insertMode === 'external' ? ' is-active' : ''}" data-mode="external">副 AI 非同层出图</button>
           </div>
-          <span class="hm-hint">同层模式会直接把消息里的画图标记替换成插图，最省心也最兼容。</span>
+          <span class="hm-hint">同层模式直接识别主 AI 写的画图标记；非同层模式由「副 AI」页的小模型读正文写词并配图。</span>
         </div>
       </section>
 
@@ -371,7 +377,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         ${renderToggleHtml({
           id: 'hm-g-collapse',
           title: '默认折叠图片',
-          desc: '公共场合防社死，先显示「展开插图」按钮，想看再点开',
+          desc: '默认展开显示干净图片与右上角 ⋮ 菜单；开启后先显示折叠小条，点击再展开',
           checked: g.collapseByDefault,
         })}
         ${renderToggleHtml({
@@ -409,6 +415,19 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       cfg.general.enabled = e.target.checked;
       saveConfig('toggle');
       showToast(cfg.general.enabled ? '已启用绘梦' : '已暂停绘梦');
+    });
+
+    contentEl.querySelectorAll('#hm-g-insertMode .hm-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        cfg.general.insertMode = btn.dataset.mode;
+        saveConfig('insert-mode');
+        renderGeneralPage();
+        showToast(
+          cfg.general.insertMode === 'external'
+            ? '已切换为「副 AI 非同层出图」，楼层下方会出现配图按钮'
+            : '已切换为「同层默认」模式'
+        );
+      });
     });
 
     contentEl.querySelector('#hm-g-startTag').addEventListener('change', (e) => {
@@ -845,18 +864,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
-        <div class="hm-grid-2">
-          <div class="hm-notice">
-            <div class="hm-notice-title">场景自动换画风</div>
-            <div>根据剧情关键词自动切换画风与负面词，将在「积木 4」接入。</div>
-          </div>
-          <div class="hm-notice">
-            <div class="hm-notice-title">参考图工坊</div>
-            <div>氛围转移（Vibe）、角色参考与局部重绘，将在「积木 4」接入。</div>
-          </div>
-        </div>
-      </section>
+      <div id="hm-studio-extras"></div>
     `;
 
     // 账号与连接事件
@@ -1091,6 +1099,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         renderStudioPage();
       });
     });
+
+    // 渲染场景自动换画风（触发器）与参考图工坊
+    const extrasBox = contentEl.querySelector('#hm-studio-extras');
+    if (extrasBox) {
+      renderStudioExtras(extrasBox, { showToast });
+    }
   }
 
   /* ==================== Page 3: 图库与缓存 ==================== */
@@ -1335,6 +1349,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                       ${log.durationSec != null ? `<span>·</span><span>${log.durationSec}秒</span>` : ''}
                       ${log.styleName ? `<span>·</span><span>画风：${escapeHtml(log.styleName)}</span>` : ''}
                     </div>
+                    ${log.notes ? `<div class="hm-hint" style="margin:2px 0;">命中：${escapeHtml(log.notes)}</div>` : ''}
                     ${log.error ? `<div class="hm-log-error">报错：${escapeHtml(log.error)}</div>` : ''}
                     ${
                       log.finalPrompt
@@ -1420,48 +1435,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
   }
 
-  /* ==================== Page 5: 角色与换装（积木 2 接入） ==================== */
+  /* ==================== Page 5: 角色与换装 ==================== */
   function renderCharactersPage() {
-    contentEl.innerHTML = `
-      <div class="hm-page-head">
-        <h2 class="hm-page-title">角色与换装</h2>
-        <p class="hm-page-desc">统一管理角色外貌特征与日常换装，出图时自动保持人物脸型与发色稳定。</p>
-      </div>
-
-      <section class="hm-section">
-        <div class="hm-notice">
-          <div class="hm-notice-title">即将按「积木 2」顺序接入</div>
-          <div>配置数据结构已在绘梦 Schema（characters 字段）提前预留完毕，后续升级可直接启用，无需重新配置现有画室参数。</div>
-        </div>
-        <ul class="hm-roadmap-list">
-          <li><strong>角色外貌档案</strong>保存每位角色的固定发色、瞳色、体型与个人负面词，多别名自动识别。</li>
-          <li><strong>多套服装一键换装</strong>给同一角色准备校服、礼服、居家服等多套穿搭，按剧情词自动替换。</li>
-          <li><strong>分角色站位辅助</strong>配合 NovelAI V4/V4.5/V5 多人构图，轻松控制双人/多人画面不串色。</li>
-        </ul>
-      </section>
-    `;
+    renderCharactersTab(contentEl, { showToast });
   }
 
-  /* ==================== Page 6: 副 AI 与清洗（积木 3/5 接入） ==================== */
+  /* ==================== Page 6: 副 AI 与清洗 ==================== */
   function renderAssistantPage() {
-    contentEl.innerHTML = `
-      <div class="hm-page-head">
-        <h2 class="hm-page-title">副 AI 与清洗</h2>
-        <p class="hm-page-desc">让独立小模型专门写画图词、自动插入非同层正文，并清理多余标记。</p>
-      </div>
-
-      <section class="hm-section">
-        <div class="hm-notice">
-          <div class="hm-notice-title">即将按「积木 3 与积木 5」顺序接入</div>
-          <div>当前实战 Demo 已完整支持同层标记出图；后续将把非同层插入、副 AI 写词与正文清洗正则无痛接入本页。</div>
-        </div>
-        <ul class="hm-roadmap-list">
-          <li><strong>独立副 AI 写画图词（积木 3）</strong>单独配置轻量文本接口，不占用主对话上下文，也能自动给剧情配插图。</li>
-          <li><strong>非同层前端卡插入（积木 3）</strong>把插图精准插入到指定段落位置，适配重前端美化卡。</li>
-          <li><strong>正文清洗与防屏蔽（积木 5）</strong>配置发送前/后正则规则与敏感词替换档案，保持聊天上下文干净。</li>
-        </ul>
-      </section>
-    `;
+    renderAssistantTab(contentEl, { showToast });
   }
 
   function renderActivePage() {
@@ -1490,6 +1471,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   function openPanel(tabId) {
     if (tabId && TABS.some((t) => t.id === tabId)) activeTab = tabId;
+    syncHuimengTheme(backdrop);
     backdrop.classList.add('is-open');
     renderNav();
     renderActivePage();
