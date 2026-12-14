@@ -1,0 +1,484 @@
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+const ROOT_DIR = __dirname;
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function collectFilesRecursive(dir, basePrefix) {
+  const results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    const rel = basePrefix ? `${basePrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      results.push(...collectFilesRecursive(abs, rel));
+    } else if (entry.isFile()) {
+      results.push({ abs, rel });
+    }
+  }
+  return results;
+}
+
+function buildZipBuffer(dirPath, rootFolderName) {
+  const files = collectFilesRecursive(dirPath, rootFolderName);
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const raw = fs.readFileSync(file.abs);
+    const compressed = zlib.deflateRawSync(raw);
+    const nameBuf = Buffer.from(file.rel, 'utf8');
+    const crc = crc32(raw);
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+    lfh.writeUInt16LE(8, 8); // Deflate
+    lfh.writeUInt16LE(0, 10);
+    lfh.writeUInt16LE(0, 12);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(compressed.length, 18);
+    lfh.writeUInt32LE(raw.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfh.writeUInt16LE(0, 28);
+
+    localParts.push(lfh, nameBuf, compressed);
+
+    const cdh = Buffer.alloc(46);
+    cdh.writeUInt32LE(0x02014b50, 0);
+    cdh.writeUInt16LE(20, 4);
+    cdh.writeUInt16LE(20, 6);
+    cdh.writeUInt16LE(0x0800, 8);
+    cdh.writeUInt16LE(8, 10);
+    cdh.writeUInt16LE(0, 12);
+    cdh.writeUInt16LE(0, 14);
+    cdh.writeUInt32LE(crc, 16);
+    cdh.writeUInt32LE(compressed.length, 20);
+    cdh.writeUInt32LE(raw.length, 24);
+    cdh.writeUInt16LE(nameBuf.length, 28);
+    cdh.writeUInt16LE(0, 30);
+    cdh.writeUInt16LE(0, 32);
+    cdh.writeUInt16LE(0, 34);
+    cdh.writeUInt16LE(0, 36);
+    cdh.writeUInt32LE(0, 38);
+    cdh.writeUInt32LE(offset, 42);
+
+    centralParts.push(cdh, nameBuf);
+    offset += lfh.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDirSize = centralParts.reduce((s, b) => s + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralDirSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+const ALLOWED_TABS = new Set([
+  'main',
+  'sd',
+  'novelai',
+  'comfyui',
+  'comfyui_video',
+  'runninghub',
+  'runninghub_video',
+  'video_assets',
+  'video_asset_gen',
+  'banana',
+  'llm',
+  'vocabulary',
+  'knowledgeBase',
+  'character',
+  'theme',
+  'fab',
+  'image-cache',
+  'regex',
+  'about',
+  'log',
+  'send_data',
+]);
+
+app.use('/scripts/extensions/third-party/huimeng', express.static(path.join(ROOT_DIR, 'huimeng')));
+app.use('/scripts/extensions/third-party/st-chatu8', express.static(ROOT_DIR));
+app.use(express.static(ROOT_DIR));
+
+app.get('/api/download-huimeng', (_req, res) => {
+  const huimengDir = path.join(ROOT_DIR, 'huimeng');
+  if (!fs.existsSync(huimengDir)) {
+    return res.status(404).type('text/plain').send('huimeng directory not found');
+  }
+  const zipBuf = buildZipBuffer(huimengDir, 'huimeng');
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', 'attachment; filename="huimeng.zip"');
+  res.setHeader('Content-Length', zipBuf.length);
+  return res.send(zipBuf);
+});
+
+app.get('/api/tab/:tabName', (req, res) => {
+  const { tabName } = req.params;
+  if (!ALLOWED_TABS.has(tabName)) {
+    return res.status(404).type('text/plain').send('Tab not found');
+  }
+  const filePath = path.join(ROOT_DIR, 'html', 'settings', `${tabName}.html`);
+  if (!fs.existsSync(filePath)) {
+    return res.status(404).type('text/plain').send('Tab template missing');
+  }
+  return res.type('text/html; charset=utf-8').sendFile(filePath);
+});
+
+app.get('/', (_req, res) => {
+  const page = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>绘梦 · SillyTavern 文生图插件预览台</title>
+  <link rel="stylesheet" href="/huimeng/style.css" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      background: #0d0e11;
+      color: #f3f4f6;
+      font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    .wb-topbar {
+      position: sticky;
+      top: 0;
+      z-index: 9000;
+      height: 52px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: #17191e;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .wb-brand {
+      font-size: 15px;
+      font-weight: 700;
+      color: #f3f4f6;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .wb-modes {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: #111216;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .wb-mode-btn {
+      min-height: 34px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: #b8bec9;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .wb-mode-btn.is-active {
+      background: #e06c4e;
+      color: #ffffff;
+    }
+    .wb-stage {
+      padding: 18px 16px 88px;
+      display: flex;
+      justify-content: center;
+    }
+    .wb-shell {
+      width: 100%;
+      max-width: 1240px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.85fr);
+      gap: 18px;
+      align-items: start;
+    }
+    .wb-shell.is-mobile {
+      width: 360px;
+      max-width: 360px;
+      grid-template-columns: 360px;
+      gap: 14px;
+    }
+    .wb-panel-host {
+      width: 100%;
+      height: 740px;
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: #131417;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+    }
+    .wb-shell.is-mobile .wb-panel-host {
+      width: 360px;
+      height: 680px;
+      border-radius: 22px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+    }
+    .wb-chat-card {
+      width: 100%;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      background: #17191e;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .wb-chat-head {
+      padding: 12px 14px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .wb-chat-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #f3f4f6;
+    }
+    .wb-chat-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .wb-mes {
+      padding: 12px;
+      border-radius: 12px;
+      background: #1f2229;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      font-size: 13.5px;
+      line-height: 1.65;
+      color: #e5e7eb;
+    }
+    .wb-mes-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: #e06c4e;
+      margin-bottom: 6px;
+    }
+    .wb-chat-tools {
+      padding: 10px 14px 14px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .wb-btn {
+      min-height: 36px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #23262d;
+      color: #e5e7eb;
+      font-size: 12.5px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .wb-btn:hover {
+      background: #2c303a;
+      border-color: rgba(224, 108, 78, 0.55);
+    }
+    @media (max-width: 960px) {
+      .wb-shell:not(.is-mobile) {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="wb-topbar">
+    <div class="wb-brand">绘梦预览台</div>
+    <div class="wb-modes" role="tablist" aria-label="视图宽度切换">
+      <button type="button" class="wb-mode-btn is-active" id="wb-btn-mobile" data-view="mobile">360px 手机</button>
+      <button type="button" class="wb-mode-btn" id="wb-btn-desktop" data-view="desktop">电脑宽屏</button>
+    </div>
+    <a class="wb-btn" href="/api/download-huimeng" download="huimeng.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
+  </header>
+
+  <div class="wb-stage">
+    <div class="wb-shell is-mobile" id="wb-shell">
+      <div class="wb-panel-host hm-force-mobile" id="wb-panel-host"></div>
+
+      <section class="wb-chat-card" aria-label="模拟酒馆聊天消息测试区">
+        <div class="wb-chat-head">
+          <span class="wb-chat-title">模拟酒馆聊天区（标记识别验证）</span>
+          <span style="font-size:12px;color:#848b99;">.mes_text</span>
+        </div>
+        <div class="wb-chat-body" id="hm-preview-chat">
+          <div class="wb-mes">
+            <div class="wb-mes-name">角色对话示例</div>
+            <div class="mes_text" id="wb-sample-mes">雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216###</div>
+          </div>
+        </div>
+        <div class="wb-chat-tools">
+          <button type="button" class="wb-btn" id="wb-btn-rescan">扫描测试消息</button>
+          <button type="button" class="wb-btn" id="wb-seed-cache">写入一条演示缓存图（测秒出老图）</button>
+          <button type="button" class="wb-btn" id="wb-reset-mes">重置示例消息</button>
+          <button type="button" class="wb-btn" id="wb-seed-legacy">模拟旧版 st-chatu8 配置</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    window.__HUIMENG_MANUAL_BOOT__ = true;
+  </script>
+  <script type="module">
+    import { bootstrapHuimeng } from '/huimeng/index.js';
+    import { saveImageToCache } from '/huimeng/core/storage.js';
+    import { getStContext } from '/huimeng/core/stBridge.js';
+
+    const SAMPLE_TAG = '1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216';
+    const SAMPLE_HTML = '雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###' + SAMPLE_TAG + '###';
+
+    const host = document.getElementById('wb-panel-host');
+    const shell = document.getElementById('wb-shell');
+    const btnMobile = document.getElementById('wb-btn-mobile');
+    const btnDesktop = document.getElementById('wb-btn-desktop');
+
+    const api = await bootstrapHuimeng({
+      mountTarget: host,
+      embedded: true,
+      mountFab: true,
+      onFabClick: () => {
+        host.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        api.showToast('悬浮球已响应：装进酒馆后可一键展开/收起面板');
+      },
+    });
+
+    function setViewMode(mode) {
+      const isMob = mode === 'mobile';
+      shell.classList.toggle('is-mobile', isMob);
+      host.classList.toggle('hm-force-mobile', isMob);
+      btnMobile.classList.toggle('is-active', isMob);
+      btnDesktop.classList.toggle('is-active', !isMob);
+    }
+
+    btnMobile.addEventListener('click', () => setViewMode('mobile'));
+    btnDesktop.addEventListener('click', () => setViewMode('desktop'));
+
+    document.getElementById('wb-btn-rescan').addEventListener('click', async () => {
+      await api.scanAllMessages();
+      api.showToast('已完成消息标记扫描', 'success');
+    });
+
+    document.getElementById('wb-reset-mes').addEventListener('click', async () => {
+      const mes = document.getElementById('wb-sample-mes');
+      mes.innerHTML = SAMPLE_HTML;
+      await api.scanAllMessages();
+    });
+
+    document.getElementById('wb-seed-cache').addEventListener('click', async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 416;
+      canvas.height = 608;
+      const ctx = canvas.getContext('2d');
+      const g = ctx.createLinearGradient(0, 0, 416, 608);
+      g.addColorStop(0, '#1d2433');
+      g.addColorStop(0.55, '#3b2c35');
+      g.addColorStop(1, '#e06c4e');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 416, 608);
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.beginPath();
+      ctx.arc(208, 220, 96, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f9fafb';
+      ctx.font = '600 22px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('绘梦 · 老缓存图演示', 208, 226);
+      ctx.fillStyle = 'rgba(255,255,255,0.75)';
+      ctx.font = '14px sans-serif';
+      ctx.fillText('chatu8_gallery / tupianhuancun', 208, 258);
+      const dataUrl = canvas.toDataURL('image/png');
+      await saveImageToCache(SAMPLE_TAG, dataUrl, {
+        genParams: { engine: 'DemoCache', model: 'nai-diffusion-4-5-full', width: 832, height: 1216 },
+      });
+      const mes = document.getElementById('wb-sample-mes');
+      mes.innerHTML = SAMPLE_HTML;
+      await api.scanAllMessages();
+      api.refreshPanel();
+      api.showToast('已写入 chatu8_gallery 缓存并秒出展示', 'success');
+    });
+
+    document.getElementById('wb-seed-legacy').addEventListener('click', () => {
+      const stCtx = getStContext();
+      const mockLegacy = {
+        novelaiApi: 'pst-demo-legacy-key-sample',
+        client: 'browser',
+        novelaimode: 'nai-diffusion-4-5-full',
+        novelai_width: '832',
+        novelai_height: '1216',
+        novelai_steps: '28',
+        nai3Scale: '5.5',
+        startTag: 'image###',
+        endTag: '###',
+        yushe: {
+          '旧版厚涂': {
+            fixedPrompt: 'impasto, rich brushwork, warm cinematic light',
+            fixedPrompt_end: 'masterpiece',
+            negativePrompt: 'flat color, lowres',
+          },
+        },
+        yusheid_novelai: '旧版厚涂',
+        prompt_replace: { '默认': { text: '黑发=替换|black hair\\n雨夜=替换|rainy night' } },
+        prompt_replace_id: '默认',
+      };
+      stCtx.extensionSettings['st-chatu8'] = mockLegacy;
+      try { localStorage.setItem('huimeng_mock_legacy_st_chatu8', JSON.stringify(mockLegacy)); } catch {}
+      api.openPanel('logs');
+      api.showToast('已注入模拟旧版 st-chatu8 配置，可点「一键导入」测试', 'success');
+    });
+  </script>
+</body>
+</html>`;
+
+  res.type('text/html; charset=utf-8').send(page);
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`st-chatu8 preview server listening on http://${HOST}:${PORT}`);
+});

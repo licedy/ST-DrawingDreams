@@ -425,9 +425,9 @@
         opacity: 0.6;
     }
 }
-/* ==================== ÒÆ¶¯ÅÅÐòÑùÊ½ ==================== */
+/* ==================== ï¿½Æ¶ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê½ ==================== */
 
-/* ÒÆ¶¯°´Å¥»ù´¡ÑùÊ½ */
+/* ï¿½Æ¶ï¿½ï¿½ï¿½Å¥ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê½ */
 #st-chatu8-settings .st-chatu8-entry-move-btn {
     color: var(--st-chatu8-text-secondary);
     transition: all 0.2s ease;
@@ -438,16 +438,16 @@
     background: rgba(var(--st-chatu8-accent-primary-rgb, 74, 144, 226), 0.1);
 }
 
-/* ÕýÔÚ±»ÒÆ¶¯µÄÌõÄ¿°´Å¥×´Ì¬ */
+/* ï¿½ï¿½ï¿½Ú±ï¿½ï¿½Æ¶ï¿½ï¿½ï¿½ï¿½ï¿½Ä¿ï¿½ï¿½Å¥×´Ì¬ */
 #st-chatu8-settings .st-chatu8-entry-move-btn.active {
     color: var(--st-chatu8-accent-primary);
     background: rgba(var(--st-chatu8-accent-primary-rgb, 74, 144, 226), 0.2);
     animation: move-active-pulse 1.5s infinite;
 }
 
-/* ÒÆ¶¯Ä£Ê½ÏÂµÄÄ¿±ê°´Å¥×´Ì¬ (¸ßÁÁ) */
+/* ï¿½Æ¶ï¿½Ä£Ê½ï¿½Âµï¿½Ä¿ï¿½ê°´Å¥×´Ì¬ (ï¿½ï¿½ï¿½ï¿½) */
 #st-chatu8-settings .st-chatu8-preset-entries-container.move-mode .st-chatu8-preset-entry:not(.moving-source) .st-chatu8-entry-move-btn {
-    color: #10b981; /* ÂÌÉ«ÌáÊ¾×÷ÎªÄ¿±ê */
+    color: #10b981; /* ï¿½ï¿½É«ï¿½ï¿½Ê¾ï¿½ï¿½ÎªÄ¿ï¿½ï¿½ */
     background: rgba(16, 185, 129, 0.15);
     border: 1px dashed #10b981;
     animation: move-target-pulse 2s infinite;
@@ -458,7 +458,7 @@
     border-style: solid;
 }
 
-/* ÒÆ¶¯Ô´ÌõÄ¿µÄÈÝÆ÷ÑùÊ½ */
+/* ï¿½Æ¶ï¿½Ô´ï¿½ï¿½Ä¿ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ê½ */
 #st-chatu8-settings .st-chatu8-preset-entry.moving-source {
     border-color: var(--st-chatu8-accent-primary);
     box-shadow: 0 0 8px rgba(var(--st-chatu8-accent-primary-rgb, 74, 144, 226), 0.4);

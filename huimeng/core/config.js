@@ -1,0 +1,523 @@
+/**
+ * 「绘梦」统一配置管理模块
+ * - 独立命名空间：extension_settings['huimeng']（绝不修改旧版 st-chatu8 配置）
+ * - 预留角色、触发器、参考图、副 AI 等后续积木字段结构，确保后续不改字段名
+ */
+
+import { getStContext } from './stBridge.js';
+
+export const EXTENSION_ID = 'huimeng';
+export const LEGACY_EXTENSION_ID = 'st-chatu8';
+export const MAX_GEN_LOGS = 50;
+
+export function createDefaultNaiProfile() {
+  return {
+    model: 'nai-diffusion-4-5-full',
+    width: 832,
+    height: 1216,
+    steps: 28,
+    scale: 5,
+    cfgRescale: 0,
+    sampler: 'k_euler_ancestral',
+    noiseSchedule: 'karras',
+    v5Schedule: 'none',
+    v5Effort: 'high',
+    seed: 0,
+    aqtEnabled: true,
+    ucpPreset: 'Heavy',
+    addFurryDataset: false,
+    sm: true,
+    smDyn: true,
+    decrisper: false,
+    variety: false,
+    aiDefaultCoords: true,
+    straightAlpha: false,
+  };
+}
+
+export function createDefaultConfig() {
+  return {
+    schemaVersion: 1,
+    general: {
+      enabled: true,
+      insertMode: 'inline', // inline=同层默认 | external=非同层（积木3接入）
+      startTag: 'image###',
+      endTag: '###',
+      autoGenerate: false,
+      pregenEnabled: true,
+      aiAutoResolution: true,
+      genIntervalMs: 800,
+      imageAlign: 'center', // left | center | right
+      imageScale: '100', // 100 | 75 | 50 | 25
+      collapseByDefault: false,
+      clickToPreview: true,
+      dblClickRegen: true,
+      showFab: true,
+      fabPos: { right: 14, bottom: 76 },
+    },
+    novelai: {
+      apiKey: '',
+      apiKeySecretId: '',
+      client: 'browser', // browser | jiuguan
+      siteMode: 'official', // official | custom
+      customSiteUrl: '',
+      activeProfileId: '默认',
+      profiles: {
+        '默认': createDefaultNaiProfile(),
+      },
+    },
+    styles: {
+      activePresetId: '默认',
+      randomEnabled: false,
+      presets: {
+        '默认': {
+          fixedPrompt: '',
+          fixedPromptEnd: '',
+          negativePrompt: '',
+        },
+        '日系赛璐璐': {
+          fixedPrompt: 'anime coloring, crisp lineart, vibrant lighting',
+          fixedPromptEnd: 'detailed background, cinematic composition',
+          negativePrompt: '3d, realistic, blurry background',
+        },
+      },
+      replacements: [
+        // 示例格式：{ from: '原词', to: '画图词', enabled: true }
+      ],
+    },
+    storage: {
+      target: 'browser', // browser | server
+      convertToJpeg: false,
+      serverStorage: {}, // { [md5]: { images: [...], index: 0, rawTag: '' } }
+    },
+    // 预留积木 4：场景提示词触发器
+    triggers: {
+      enabled: false,
+      activeProfileId: '默认',
+      profiles: { '默认': { rules: [] } },
+    },
+    // 预留积木 4：参考图工坊（Vibe / 角色参考 / 精准参考）
+    references: {
+      vibeEnabled: false,
+      randomVibeGroup: false,
+      normalizeStrength: false,
+      charRefEnabled: false,
+      preciseCharRefEnabled: false,
+      activeVibeGroupId: '',
+      vibeGroups: {},
+      charRefGroups: {},
+    },
+    // 预留积木 2：角色与换装
+    characters: {
+      enabled: false,
+      items: [],
+      bindings: {},
+    },
+    // 预留积木 3/5：副 AI 与正文清洗
+    assistant: {
+      enabled: false,
+      autoWritePrompt: false,
+      activeProfileId: '默认',
+      profiles: {
+        '默认': { apiUrl: '', apiKey: '', model: '', temperature: 0.8 },
+      },
+      regexEnabled: false,
+      regexProfiles: {
+        '默认': { beforeAfterRegex: '', textRegex: '', wordMap: [] },
+      },
+    },
+    logs: [],
+  };
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function deepMergeDefaults(defaults, saved) {
+  if (!isPlainObject(defaults)) return saved !== undefined ? saved : defaults;
+  const out = { ...defaults };
+  if (!isPlainObject(saved)) return out;
+  for (const key of Object.keys(saved)) {
+    const sv = saved[key];
+    const dv = defaults[key];
+    if (key === 'profiles' || key === 'presets' || key === 'serverStorage' || key === 'vibeGroups' || key === 'charRefGroups' || key === 'bindings') {
+      out[key] = isPlainObject(sv) ? { ...sv } : (isPlainObject(dv) ? { ...dv } : {});
+    } else if (isPlainObject(dv) && isPlainObject(sv)) {
+      out[key] = deepMergeDefaults(dv, sv);
+    } else if (sv !== undefined) {
+      out[key] = sv;
+    }
+  }
+  return out;
+}
+
+const configListeners = new Set();
+
+export function onConfigChange(fn) {
+  configListeners.add(fn);
+  return () => configListeners.delete(fn);
+}
+
+function emitConfigChange(reason = 'update') {
+  const cfg = getConfig();
+  configListeners.forEach((fn) => {
+    try { fn(cfg, reason); } catch (e) { console.error('[绘梦] 配置监听异常:', e); }
+  });
+}
+
+export function getConfig() {
+  const ctx = getStContext();
+  if (!ctx.extensionSettings[EXTENSION_ID] || !isPlainObject(ctx.extensionSettings[EXTENSION_ID])) {
+    ctx.extensionSettings[EXTENSION_ID] = createDefaultConfig();
+  } else if (!ctx.extensionSettings[EXTENSION_ID].__huimengHydrated) {
+    const merged = deepMergeDefaults(createDefaultConfig(), ctx.extensionSettings[EXTENSION_ID]);
+    // 补全每个 NAI 参数档案的默认字段
+    if (!isPlainObject(merged.novelai.profiles) || Object.keys(merged.novelai.profiles).length === 0) {
+      merged.novelai.profiles = { '默认': createDefaultNaiProfile() };
+      merged.novelai.activeProfileId = '默认';
+    } else {
+      for (const id of Object.keys(merged.novelai.profiles)) {
+        merged.novelai.profiles[id] = { ...createDefaultNaiProfile(), ...merged.novelai.profiles[id] };
+      }
+      if (!merged.novelai.profiles[merged.novelai.activeProfileId]) {
+        merged.novelai.activeProfileId = Object.keys(merged.novelai.profiles)[0];
+      }
+    }
+    if (!isPlainObject(merged.styles.presets) || Object.keys(merged.styles.presets).length === 0) {
+      merged.styles.presets = { '默认': { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '' } };
+      merged.styles.activePresetId = '默认';
+    } else if (!merged.styles.presets[merged.styles.activePresetId]) {
+      merged.styles.activePresetId = Object.keys(merged.styles.presets)[0];
+    }
+    if (!Array.isArray(merged.styles.replacements)) merged.styles.replacements = [];
+    if (!Array.isArray(merged.logs)) merged.logs = [];
+
+    Object.defineProperty(merged, '__huimengHydrated', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+    ctx.extensionSettings[EXTENSION_ID] = merged;
+  }
+  return ctx.extensionSettings[EXTENSION_ID];
+}
+
+export function saveConfig(reason = 'update', immediate = false) {
+  const ctx = getStContext();
+  if (immediate) {
+    ctx.saveSettingsImmediate();
+  } else {
+    ctx.saveSettingsDebounced();
+  }
+  emitConfigChange(reason);
+}
+
+export function getActiveNaiProfile(cfg = getConfig()) {
+  const id = cfg.novelai.activeProfileId;
+  if (!cfg.novelai.profiles[id]) {
+    const first = Object.keys(cfg.novelai.profiles)[0] || '默认';
+    if (!cfg.novelai.profiles[first]) {
+      cfg.novelai.profiles[first] = createDefaultNaiProfile();
+    }
+    cfg.novelai.activeProfileId = first;
+  }
+  return cfg.novelai.profiles[cfg.novelai.activeProfileId];
+}
+
+export function getActiveStylePreset(cfg = getConfig()) {
+  const id = cfg.styles.activePresetId;
+  if (!cfg.styles.presets[id]) {
+    const first = Object.keys(cfg.styles.presets)[0] || '默认';
+    if (!cfg.styles.presets[first]) {
+      cfg.styles.presets[first] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '' };
+    }
+    cfg.styles.activePresetId = first;
+  }
+  return {
+    id: cfg.styles.activePresetId,
+    preset: cfg.styles.presets[cfg.styles.activePresetId],
+  };
+}
+
+export function pickEffectiveStylePreset(cfg = getConfig()) {
+  const keys = Object.keys(cfg.styles.presets || {});
+  if (keys.length === 0) {
+    return {
+      id: '默认',
+      isRandom: false,
+      preset: { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '' },
+    };
+  }
+  if (cfg.styles.randomEnabled && keys.length > 1) {
+    const pickedId = keys[Math.floor(Math.random() * keys.length)];
+    return {
+      id: pickedId,
+      isRandom: true,
+      preset: cfg.styles.presets[pickedId],
+    };
+  }
+  const active = getActiveStylePreset(cfg);
+  return { id: active.id, isRandom: false, preset: active.preset };
+}
+
+export function appendGenLog(entry) {
+  const cfg = getConfig();
+  if (!Array.isArray(cfg.logs)) cfg.logs = [];
+  const item = {
+    id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    time: Date.now(),
+    status: entry.status || 'ok', // ok | error | cache
+    model: entry.model || '',
+    size: entry.size || '',
+    durationSec: entry.durationSec ?? null,
+    styleName: entry.styleName || '',
+    rawTag: entry.rawTag || '',
+    finalPrompt: entry.finalPrompt || '',
+    negativePrompt: entry.negativePrompt || '',
+    error: entry.error || '',
+  };
+  cfg.logs.unshift(item);
+  if (cfg.logs.length > MAX_GEN_LOGS) {
+    cfg.logs.length = MAX_GEN_LOGS;
+  }
+  saveConfig('logs');
+  return item;
+}
+
+export function clearGenLogs() {
+  const cfg = getConfig();
+  cfg.logs = [];
+  saveConfig('logs', true);
+}
+
+export function exportConfigJson({ includeLogs = false, includeServerIndex = false } = {}) {
+  const cfg = getConfig();
+  const clone = JSON.parse(JSON.stringify(cfg));
+  if (!includeLogs) clone.logs = [];
+  if (!includeServerIndex && clone.storage) {
+    clone.storage.serverStorage = {};
+  }
+  return JSON.stringify(
+    {
+      format: 'huimeng-config',
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      data: clone,
+    },
+    null,
+    2
+  );
+}
+
+export function importConfigJson(jsonText) {
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    throw new Error('JSON 格式不正确，请检查文件内容');
+  }
+  const payload = parsed?.format === 'huimeng-config' && isPlainObject(parsed.data) ? parsed.data : parsed;
+  if (!isPlainObject(payload) || (!payload.general && !payload.novelai && !payload.styles)) {
+    throw new Error('这份文件不是有效的绘梦配置备份');
+  }
+
+  const current = getConfig();
+  const preservedServerStorage = current.storage?.serverStorage || {};
+  const merged = deepMergeDefaults(createDefaultConfig(), payload);
+  // 保留当前已有的酒馆图片索引，避免导入纯配置时丢失索引
+  if (!merged.storage.serverStorage || Object.keys(merged.storage.serverStorage).length === 0) {
+    merged.storage.serverStorage = preservedServerStorage;
+  }
+
+  Object.defineProperty(merged, '__huimengHydrated', {
+    value: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  const ctx = getStContext();
+  ctx.extensionSettings[EXTENSION_ID] = merged;
+  saveConfig('import', true);
+  return merged;
+}
+
+function toBool(v, fallback = false) {
+  if (v === true || v === 'true' || v === 1 || v === '1') return true;
+  if (v === false || v === 'false' || v === 0 || v === '0') return false;
+  return fallback;
+}
+
+function parseLegacyReplacements(legacy) {
+  const list = [];
+  const profileId = legacy.prompt_replace_id || '默认';
+  const rawText = legacy.prompt_replace?.[profileId]?.text || '';
+  if (typeof rawText !== 'string' || !rawText.trim()) return list;
+
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const from = line.slice(0, eqIdx).trim();
+    const right = line.slice(eqIdx + 1).trim();
+    // 跳过旧版默认示例词
+    if (/^触发词\d+$/.test(from)) continue;
+    const pipeIdx = right.indexOf('|');
+    if (pipeIdx !== -1) {
+      const action = right.slice(0, pipeIdx).trim();
+      const to = right.slice(pipeIdx + 1).trim();
+      if (action === '替换' || action === '替换分角色') {
+        list.push({ from, to, enabled: true });
+      }
+    } else if (right) {
+      list.push({ from, to: right, enabled: true });
+    }
+  }
+  return list;
+}
+
+/**
+ * 一键从旧版 st-chatu8 导入配置（只读，绝不改动 extension_settings['st-chatu8']）
+ */
+export function getLegacyChatu8Settings() {
+  const ctx = getStContext();
+  const legacy = ctx.extensionSettings?.[LEGACY_EXTENSION_ID];
+  return isPlainObject(legacy) ? legacy : null;
+}
+
+export function importFromLegacyChatu8() {
+  const legacy = getLegacyChatu8Settings();
+  if (!legacy) {
+    throw new Error('未检测到旧版 st-chatu8 配置（请确认旧版插件曾在此酒馆保存过设置）');
+  }
+
+  const cfg = getConfig();
+  const summary = [];
+
+  // 1. NAI 账号与通道
+  const legacyKey = typeof legacy.novelaiApi === 'string' ? legacy.novelaiApi.trim() : '';
+  if (legacyKey && legacyKey !== '000000') {
+    cfg.novelai.apiKey = legacyKey;
+    summary.push('NAI Key');
+  }
+  if (legacy.client === 'jiuguan' || legacy.client === 'browser') {
+    cfg.novelai.client = legacy.client;
+  }
+  if (legacy.novelaisite && legacy.novelaisite !== '官网') {
+    cfg.novelai.siteMode = 'custom';
+    if (legacy.novelaiOtherSite) cfg.novelai.customSiteUrl = String(legacy.novelaiOtherSite).trim();
+  } else {
+    cfg.novelai.siteMode = 'official';
+  }
+
+  // 2. NAI 模型参数与参数档案
+  const mapLegacyProfile = (src) => ({
+    ...createDefaultNaiProfile(),
+    model: src.novelaimode || cfg.novelai.profiles[cfg.novelai.activeProfileId]?.model || 'nai-diffusion-4-5-full',
+    width: Number(src.novelai_width) || 832,
+    height: Number(src.novelai_height) || 1216,
+    steps: Number(src.novelai_steps) || 28,
+    scale: Number(src.nai3Scale) || 5,
+    cfgRescale: Number(src.cfg_rescale) || 0,
+    sampler: src.novelai_sampler || 'k_euler_ancestral',
+    noiseSchedule: src.Schedule || 'karras',
+    v5Schedule: src.novelai_v5_schedule || 'none',
+    v5Effort: src.novelai_v5_effort || 'high',
+    seed: Number(src.novelai_seed) || 0,
+    aqtEnabled: src.AQT_novelai !== undefined ? Boolean(String(src.AQT_novelai).trim()) : true,
+    ucpPreset: src.UCP_novelai || 'Heavy',
+    addFurryDataset: toBool(src.addFurryDataset, false),
+    sm: toBool(src.sm, true),
+    smDyn: toBool(src.dyn, true),
+    decrisper: toBool(src.nai3Deceisp, false),
+    variety: toBool(src.nai3Variety, false),
+    aiDefaultCoords: toBool(src.AI_use_coords, true),
+    straightAlpha: toBool(src.novelai_straight_alpha, false),
+  });
+
+  let importedProfileCount = 0;
+  if (isPlainObject(legacy.novelai_profiles) && Object.keys(legacy.novelai_profiles).length > 0) {
+    for (const [name, prof] of Object.entries(legacy.novelai_profiles)) {
+      if (!isPlainObject(prof)) continue;
+      cfg.novelai.profiles[name] = mapLegacyProfile({ ...legacy, ...prof });
+      importedProfileCount++;
+    }
+    if (legacy.novelai_profile_id && cfg.novelai.profiles[legacy.novelai_profile_id]) {
+      cfg.novelai.activeProfileId = legacy.novelai_profile_id;
+    }
+  } else {
+    cfg.novelai.profiles['默认'] = mapLegacyProfile(legacy);
+    cfg.novelai.activeProfileId = '默认';
+    importedProfileCount = 1;
+  }
+  summary.push(`${importedProfileCount} 套模型档案`);
+
+  // 3. 画风预设
+  let importedStyleCount = 0;
+  if (isPlainObject(legacy.yushe)) {
+    for (const [name, y] of Object.entries(legacy.yushe)) {
+      if (!isPlainObject(y)) continue;
+      cfg.styles.presets[name] = {
+        fixedPrompt: String(y.fixedPrompt || ''),
+        fixedPromptEnd: String(y.fixedPrompt_end || ''),
+        negativePrompt: String(y.negativePrompt || ''),
+      };
+      importedStyleCount++;
+    }
+    if (legacy.yusheid_novelai && cfg.styles.presets[legacy.yusheid_novelai]) {
+      cfg.styles.activePresetId = legacy.yusheid_novelai;
+    }
+    cfg.styles.randomEnabled = toBool(legacy.randomYushe, false);
+    if (importedStyleCount > 0) summary.push(`${importedStyleCount} 套画风预设`);
+  }
+
+  // 4. 替换词
+  const legacyReps = parseLegacyReplacements(legacy);
+  if (legacyReps.length > 0) {
+    const existingFrom = new Set(cfg.styles.replacements.map((r) => r.from));
+    let added = 0;
+    for (const r of legacyReps) {
+      if (!existingFrom.has(r.from)) {
+        cfg.styles.replacements.push(r);
+        existingFrom.add(r.from);
+        added++;
+      }
+    }
+    if (added > 0) summary.push(`${added} 条词替换`);
+  }
+
+  // 5. 标记与基础显示设置
+  if (typeof legacy.startTag === 'string' && legacy.startTag.trim()) {
+    cfg.general.startTag = legacy.startTag;
+  }
+  if (typeof legacy.endTag === 'string' && legacy.endTag.trim()) {
+    cfg.general.endTag = legacy.endTag;
+  }
+  if (['left', 'center', 'right'].includes(legacy.imageAlignment)) {
+    cfg.general.imageAlign = legacy.imageAlignment;
+  }
+  if (['100', '75', '50', '25'].includes(String(legacy.imageSizeScale))) {
+    cfg.general.imageScale = String(legacy.imageSizeScale);
+  }
+  cfg.general.collapseByDefault = toBool(legacy.collapseImage, cfg.general.collapseByDefault);
+  cfg.general.pregenEnabled = toBool(legacy.enablePregen, cfg.general.pregenEnabled);
+  cfg.general.aiAutoResolution = legacy.aiAutonomousResolution !== false && legacy.aiAutonomousResolution !== 'false';
+  if (legacy.imageGenInterval !== undefined) {
+    cfg.general.genIntervalMs = Math.max(0, Number(legacy.imageGenInterval) || 0);
+  }
+  cfg.general.autoGenerate = toBool(legacy.zidongdianji, cfg.general.autoGenerate);
+  cfg.general.clickToPreview = toBool(legacy.clickToPreview, true);
+  cfg.general.dblClickRegen = toBool(legacy.dbclike, true);
+  summary.push('标记与显示习惯');
+
+  // 6. 存储偏好
+  cfg.storage.target = toBool(legacy.jiuguanchucun, false) ? 'server' : 'browser';
+  cfg.storage.convertToJpeg = toBool(legacy.convertToJpegStorage, false);
+
+  saveConfig('legacy-import', true);
+  return {
+    importedSummary: summary.join('、'),
+    legacyServerImageCount: isPlainObject(legacy.jiuguanStorage) ? Object.keys(legacy.jiuguanStorage).length : 0,
+  };
+}
