@@ -42,8 +42,25 @@ function collectFilesRecursive(dir, basePrefix) {
   return results;
 }
 
-function buildZipBuffer(dirPath, rootFolderName) {
-  const files = collectFilesRecursive(dirPath, rootFolderName);
+const HUIMENG_CORE_ENTRIES = ['manifest.json', 'index.js', 'style.css', 'core', 'ui'];
+
+function collectHuimengCoreFiles(rootDir, rootFolderName) {
+  const results = [];
+  for (const name of HUIMENG_CORE_ENTRIES) {
+    const abs = path.join(rootDir, name);
+    if (!fs.existsSync(abs)) continue;
+    const stat = fs.statSync(abs);
+    const rel = rootFolderName ? `${rootFolderName}/${name}` : name;
+    if (stat.isDirectory()) {
+      results.push(...collectFilesRecursive(abs, rel));
+    } else if (stat.isFile()) {
+      results.push({ abs, rel });
+    }
+  }
+  return results;
+}
+
+function buildZipBuffer(files) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
@@ -130,16 +147,17 @@ const ALLOWED_TABS = new Set([
   'send_data',
 ]);
 
-app.use('/scripts/extensions/third-party/huimeng', express.static(path.join(ROOT_DIR, 'huimeng')));
-app.use('/scripts/extensions/third-party/st-chatu8', express.static(ROOT_DIR));
+app.use('/scripts/extensions/third-party/huimeng', express.static(ROOT_DIR));
+app.use('/scripts/extensions/third-party/st-chatu8', express.static(path.join(ROOT_DIR, '_legacy')));
+app.use('/_legacy', express.static(path.join(ROOT_DIR, '_legacy')));
 app.use(express.static(ROOT_DIR));
 
 app.get('/api/download-huimeng', (_req, res) => {
-  const huimengDir = path.join(ROOT_DIR, 'huimeng');
-  if (!fs.existsSync(huimengDir)) {
-    return res.status(404).type('text/plain').send('huimeng directory not found');
+  const files = collectHuimengCoreFiles(ROOT_DIR, 'huimeng');
+  if (!files.length) {
+    return res.status(404).type('text/plain').send('huimeng core files not found');
   }
-  const zipBuf = buildZipBuffer(huimengDir, 'huimeng');
+  const zipBuf = buildZipBuffer(files);
   res.setHeader('Content-Type', 'application/zip');
   res.setHeader('Content-Disposition', 'attachment; filename="huimeng.zip"');
   res.setHeader('Content-Length', zipBuf.length);
@@ -151,7 +169,7 @@ app.get('/api/tab/:tabName', (req, res) => {
   if (!ALLOWED_TABS.has(tabName)) {
     return res.status(404).type('text/plain').send('Tab not found');
   }
-  const filePath = path.join(ROOT_DIR, 'html', 'settings', `${tabName}.html`);
+  const filePath = path.join(ROOT_DIR, '_legacy', 'html', 'settings', `${tabName}.html`);
   if (!fs.existsSync(filePath)) {
     return res.status(404).type('text/plain').send('Tab template missing');
   }
@@ -165,7 +183,7 @@ app.get('/', (_req, res) => {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>绘梦 · SillyTavern 文生图插件预览台</title>
-  <link rel="stylesheet" href="/huimeng/style.css" />
+  <link rel="stylesheet" href="/style.css" />
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html, body {
@@ -367,9 +385,9 @@ app.get('/', (_req, res) => {
     window.__HUIMENG_MANUAL_BOOT__ = true;
   </script>
   <script type="module">
-    import { bootstrapHuimeng } from '/huimeng/index.js';
-    import { saveImageToCache } from '/huimeng/core/storage.js';
-    import { getStContext } from '/huimeng/core/stBridge.js';
+    import { bootstrapHuimeng } from '/index.js';
+    import { saveImageToCache } from '/core/storage.js';
+    import { getStContext } from '/core/stBridge.js';
 
     const SAMPLE_TAG = '1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216';
     const SAMPLE_HTML = '雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###' + SAMPLE_TAG + '###';
@@ -480,5 +498,5 @@ app.get('/', (_req, res) => {
 });
 
 app.listen(PORT, HOST, () => {
-  console.log(`st-chatu8 preview server listening on http://${HOST}:${PORT}`);
+  console.log(`huimeng preview server listening on http://${HOST}:${PORT}`);
 });

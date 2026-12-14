@@ -48,8 +48,8 @@ export async function initStBridge() {
 
   if (isLikelyST && !window.SillyTavern?.getContext) {
     try {
-      const extMod = await import('../../../extensions.js');
-      const scriptMod = await import('../../../../script.js');
+      const extMod = await import('../../../../extensions.js');
+      const scriptMod = await import('../../../../../script.js');
       stModules = {
         extensionSettings: extMod.extension_settings,
         saveSettingsDebounced: scriptMod.saveSettingsDebounced,

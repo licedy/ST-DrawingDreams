@@ -2,11 +2,11 @@
 
 ## 1. 产品定位与核心原则
 
-- **插件名称**：绘梦（目录与扩展 ID：`huimeng`，UI 标题不附加引擎名）
-- **运行形态**：独立、零构建依赖的纯 ESM SillyTavern 第三方扩展，整包复制到 `scripts/extensions/third-party/huimeng/` 即可运行。
+- **插件名称**：绘梦（扩展 ID：`huimeng`，UI 标题不附加引擎名）
+- **目录结构与安装方式**：扩展本体直接位于本仓库根目录（`/manifest.json`、`/index.js`、`/style.css`、`/core/`、`/ui/`），零构建依赖纯 ESM，**支持直接在 SillyTavern「扩展 → 安装扩展」粘贴本 GitHub 仓库链接一键安装与后续一键更新**；亦可打包核心文件手动放入 `scripts/extensions/third-party/huimeng/`。
 - **核心目标**：聚焦 NovelAI 文生图核心体验，360px 窄屏手机优先紧凑自适应（同时优雅展开到 ≥768px 电脑宽屏），所有界面文字坚持大白话中文 + 简短提示。
 - **生态兼容红线**：
-  1. **严禁修改原版 `st-chatu8` 的任何文件**。
+  1. **严禁修改归档于 `/_legacy/` 的原版 `st-chatu8` 参考文件**。
   2. **配置命名空间隔离**：绘梦自身配置写入 `extension_settings['huimeng']`（非酒馆环境回退到 `localStorage['huimeng_settings']`），绝不覆盖或破坏 `extension_settings['st-chatu8']`。
   3. **100% 兼容旧版缓存**：
      - 默认标记沿用 `startTag: "image###"`、`endTag: "###"`。
@@ -118,9 +118,9 @@
 
 ---
 
-## 5. 原版 `st-chatu8` (`/index.js`) 关键参考行号
+## 5. 原版 `st-chatu8` (`/_legacy/index.js`) 关键参考行号
 
-| 功能模块 | 原版 `/index.js` 行号 | 关键参考点 |
+| 功能模块 | 原版 `/_legacy/index.js` 行号（未改动） | 关键参考点 |
 | :--- | :--- | :--- |
 | 默认配置与字段定义 | `L2445-2665`（及 `L2666-3212`） | `startTag`/`endTag`、`yushe`、`novelai_profiles`、`imageAlignment`、`imageSizeScale`、`collapseImage` |
 | 图库缓存与 IndexedDB / 服务端存图 | `L3976-7188` | `chatu8_gallery` v6、`tupianhuancun`、`tupianshuju`、`/api/images/upload`、`/api/images/delete`、`jiuguanStorage` |
