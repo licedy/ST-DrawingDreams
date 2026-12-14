@@ -5,6 +5,7 @@
  */
 
 import { getStContext } from './stBridge.js';
+import { importLegacyVibes } from './references.js';
 
 export const EXTENSION_ID = 'huimeng';
 export const LEGACY_EXTENSION_ID = 'st-chatu8';
@@ -599,6 +600,12 @@ export function importFromLegacyChatu8() {
   if (legacyCharCount > 0) {
     cfg.characters.enabled = true;
     summary.push(`${legacyCharCount} 个角色预设`);
+  }
+
+  // 8. 继承旧版 Vibe 画风参考预设与组合（直接复用 chatu8_config_images 原缓存）
+  const vibeRes = importLegacyVibes(legacy, cfg);
+  if (vibeRes.importedCount > 0) {
+    summary.push(`${vibeRes.importedCount} 条 Vibe 画风参考`);
   }
 
   saveConfig('legacy-import', true);

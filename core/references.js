@@ -1,8 +1,11 @@
 /**
- * 「绘梦」参考图工坊引擎（兼容旧版 chatu8_config_images 数据库）
+ * 「绘梦」参考图工坊引擎（100% 兼容旧版 chatu8_config_images 数据库与 .naiv4vibe 格式）
  * - IndexedDB：直连 chatu8_config_images（版本 2，store: config_images，keyPath: "id"）
- * - Vibe Transfer：支持调用 /ai/encode-vibe 编码并缓存至 chatu8_config_images，
- *   按模型（V3 / V4 / V4.5 / V5）组装 reference_image_multiple / reference_image_multiple_cached / reference_strength_multiple
+ * - Vibe Transfer：
+ *   1) 支持直接上传官方 .naiv4vibe / .naiv4vibebundle / .json 文件并导出 .naiv4vibe
+ *   2) 支持上传普通图片调用 /ai/encode-vibe 编码并以标准 .naiv4vibe 格式缓存在 chatu8_config_images
+ *   3) 支持直接继承旧版 st-chatu8 的 vibePresets 与 vibeGroups（复用 chatu8_config_images 原数据，零破坏）
+ *   4) 按模型（V3 / V4 / V4.5 / V5）组装 reference_image_multiple / reference_image_multiple_cached / reference_strength_multiple
  * - 人物长相参考（NAI v4.5 / v5）：合并简化为统一卡片列表 + 自动接收角色绑定的立绘参考图，
  *   按原版分桶缩放组装 director_reference_images_cached / descriptions / strength 等全套字段
  */
@@ -244,6 +247,474 @@ export function getVibeEncodingKeyForModel(model) {
   return 'v4-5full';
 }
 
+export function formatVibeEncodingKeyLabel(encKey) {
+  const map = {
+    v5full: 'V5 Full',
+    v5curated: 'V5 Curated',
+    'v4-5full': 'V4.5 Full',
+    'v4-5curated': 'V4.5 Curated',
+    v4full: 'V4 Full',
+    v4curated: 'V4 Curated',
+    v3: 'V3',
+  };
+  return map[encKey] || String(encKey || '');
+}
+
+/**
+ * 解析 .naiv4vibe / .naiv4vibebundle / 旧版 data:base64 URL / 简易缓存 JSON
+ * 始终返回标准 vibe 对象数组（单个文件返回 1 条，bundle 返回多条）
+ */
+export function parseVibeFileContent(rawInput) {
+  if (!rawInput) return [];
+
+  let parsed = null;
+  if (typeof rawInput === 'object') {
+    parsed = rawInput;
+  } else if (typeof rawInput === 'string') {
+    let text = rawInput.trim();
+    if (!text) return [];
+
+    // 兼容旧版 st-chatu8 将 Vibe JSON 存成 data:...;base64,... 的格式
+    if (text.startsWith('data:')) {
+      const commaIdx = text.indexOf(',');
+      if (commaIdx === -1) return [];
+      const header = text.slice(0, commaIdx);
+      const body = text.slice(commaIdx + 1);
+      try {
+        if (header.includes(';base64')) {
+          const bytes = base64ToUint8(body);
+          text = new TextDecoder('utf-8').decode(bytes);
+        } else {
+          text = decodeURIComponent(body);
+        }
+      } catch {
+        return [];
+      }
+    }
+
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return [];
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object') return [];
+
+  // 官方 bundle 文件（包含多条 vibe）
+  if (parsed.identifier === 'novelai-vibe-transfer-bundle' && Array.isArray(parsed.vibes)) {
+    return parsed.vibes.filter((v) => v && typeof v === 'object');
+  }
+
+  // 单个官方 .naiv4vibe 或兼容格式
+  if (
+    parsed.identifier === 'novelai-vibe-transfer' ||
+    (parsed.encodings && typeof parsed.encodings === 'object') ||
+    typeof parsed.encoding === 'string'
+  ) {
+    return [parsed];
+  }
+
+  return [];
+}
+
+/**
+ * 列出单个 vibe JSON 内已包含有效编码的模型键（如 ['v4-5full', 'v5full']）
+ */
+export function listAvailableVibeEncodingKeys(vibeObj) {
+  if (!vibeObj || typeof vibeObj !== 'object') return [];
+  const keys = new Set();
+
+  if (vibeObj.encodings && typeof vibeObj.encodings === 'object') {
+    for (const [modelKey, bucket] of Object.entries(vibeObj.encodings)) {
+      if (!bucket) continue;
+      if (typeof bucket === 'string' && bucket.length > 20) {
+        keys.add(modelKey);
+      } else if (typeof bucket === 'object') {
+        const hasValid = Object.values(bucket).some(
+          (entry) =>
+            (typeof entry === 'string' && entry.length > 20) ||
+            (entry && typeof entry.encoding === 'string' && entry.encoding.length > 20)
+        );
+        if (hasValid) keys.add(modelKey);
+      }
+    }
+  }
+
+  if (typeof vibeObj.encoding === 'string' && vibeObj.encoding.length > 20) {
+    const ek = vibeObj.encodingKey || getVibeEncodingKeyForModel(vibeObj.model || 'nai-diffusion-4-5-full');
+    keys.add(ek);
+  }
+
+  return Array.from(keys);
+}
+
+/**
+ * 从 vibe JSON 中按指定模型键提取 base64 编码字符串
+ */
+export function extractEncodingFromVibeJson(vibeObj, encKey) {
+  if (!vibeObj || typeof vibeObj !== 'object') return null;
+
+  const bucket = vibeObj.encodings?.[encKey];
+  if (typeof bucket === 'string' && bucket.length > 20) {
+    return {
+      encoding: bucket,
+      infoExtracted: Number(vibeObj.importInfo?.information_extracted) || 1,
+    };
+  }
+  if (bucket && typeof bucket === 'object') {
+    for (const entry of Object.values(bucket)) {
+      if (typeof entry === 'string' && entry.length > 20) {
+        return {
+          encoding: entry,
+          infoExtracted: Number(vibeObj.importInfo?.information_extracted) || 1,
+        };
+      }
+      if (entry && typeof entry.encoding === 'string' && entry.encoding.length > 20) {
+        return {
+          encoding: entry.encoding,
+          infoExtracted:
+            Number(entry.params?.information_extracted) ||
+            Number(vibeObj.importInfo?.information_extracted) ||
+            1,
+        };
+      }
+    }
+  }
+
+  // 兼容旧简易缓存格式
+  if (typeof vibeObj.encoding === 'string' && vibeObj.encoding.length > 20) {
+    const storedKey = vibeObj.encodingKey || getVibeEncodingKeyForModel(vibeObj.model || '');
+    if (!storedKey || storedKey === encKey) {
+      return {
+        encoding: vibeObj.encoding,
+        infoExtracted: Number(vibeObj.information_extracted) || 1,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 从 vibe JSON 提取预览图 DataURL（优先 thumbnail，其次内置 image）
+ */
+export function extractVibePreviewDataUrl(vibeObj) {
+  if (!vibeObj || typeof vibeObj !== 'object') return null;
+  const candidate = vibeObj.thumbnail || vibeObj.image;
+  if (typeof candidate !== 'string' || !candidate.trim()) return null;
+  const trimmed = candidate.trim();
+  if (trimmed.startsWith('data:image/')) return trimmed;
+  if (/^[A-Za-z0-9+/=\r\n]+$/.test(trimmed) && trimmed.length > 64) {
+    return `data:image/png;base64,${trimmed.replace(/\s+/g, '')}`;
+  }
+  return null;
+}
+
+/**
+ * 异步读取某条 Vibe 卡片的预览缩略图（兼容 imageId / vibeDataId / 旧版 thumbnail）
+ */
+export async function resolveVibeItemThumbnail(vibeItem) {
+  if (!vibeItem) return null;
+  if (typeof vibeItem.thumbnail === 'string' && vibeItem.thumbnail.startsWith('data:image/')) {
+    return vibeItem.thumbnail;
+  }
+  if (vibeItem.imageId) {
+    const imgUrl = await getConfigImage(vibeItem.imageId).catch(() => null);
+    if (imgUrl) return imgUrl;
+  }
+  const textId = vibeItem.vibeDataId || (vibeItem.encodings ? Object.values(vibeItem.encodings)[0] : '');
+  if (textId) {
+    const raw = await getConfigText(textId).catch(() => null);
+    const list = parseVibeFileContent(raw);
+    if (list[0]) {
+      const preview = extractVibePreviewDataUrl(list[0]);
+      if (preview) return preview;
+    }
+  }
+  return null;
+}
+
+/**
+ * 导入用户上传的 .naiv4vibe / .naiv4vibebundle / .json 文本，存入 chatu8_config_images
+ * 返回可直接加入 cfg.references.vibes 的条目数组
+ */
+export async function importVibeFileText(rawText, fallbackName = '画风 Vibe') {
+  const list = parseVibeFileContent(rawText);
+  if (list.length === 0) {
+    throw new Error('这不是有效的 .naiv4vibe 或 .naiv4vibebundle 文件');
+  }
+
+  const baseName = String(fallbackName || '画风 Vibe')
+    .replace(/\.(naiv4vibe|naiv4vibebundle|json)$/i, '')
+    .trim();
+
+  const created = [];
+  for (let i = 0; i < list.length; i++) {
+    const vibeObj = list[i];
+    const availableModels = listAvailableVibeEncodingKeys(vibeObj);
+    if (availableModels.length === 0 && !vibeObj.image) {
+      continue;
+    }
+
+    const vibeDataId = await saveConfigText(JSON.stringify(vibeObj));
+
+    // 若 .naiv4vibe 内嵌了原图，顺带写入一份 imageId，方便后续换模型重编
+    let imageId = '';
+    if (typeof vibeObj.image === 'string' && vibeObj.image.length > 64) {
+      try {
+        const imgDataUrl = vibeObj.image.startsWith('data:')
+          ? vibeObj.image
+          : `data:image/png;base64,${vibeObj.image}`;
+        imageId = await saveConfigImage(imgDataUrl);
+      } catch {
+        imageId = '';
+      }
+    }
+
+    const encodings = {};
+    for (const mk of availableModels) {
+      encodings[mk] = vibeDataId;
+    }
+
+    const itemName =
+      String(vibeObj.name || '').trim() ||
+      (list.length > 1 ? `${baseName} #${i + 1}` : baseName || `画风 Vibe ${i + 1}`);
+
+    const strength = Math.min(1, Math.max(0.05, Number(vibeObj.importInfo?.strength) || 0.6));
+    const infoExtracted = Math.min(1, Math.max(0.05, Number(vibeObj.importInfo?.information_extracted) || 1));
+
+    // 小体积缩略图直接挂在对象上实现零延迟渲染，大体积按需从 IndexedDB 异步读
+    const preview = extractVibePreviewDataUrl(vibeObj);
+    const smallThumb = preview && preview.length <= 28000 ? preview : '';
+
+    created.push({
+      id: `vibe_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      name: itemName.slice(0, 28),
+      imageId,
+      vibeDataId,
+      thumbnail: smallThumb,
+      enabled: true,
+      strength,
+      infoExtracted,
+      encodings,
+      availableModels,
+      source: 'vibe-file',
+    });
+  }
+
+  if (created.length === 0) {
+    throw new Error('文件里没有找到可用的 Vibe 编码数据');
+  }
+
+  return created;
+}
+
+/**
+ * 将某条已编码的 Vibe 导出为官方 .naiv4vibe 文件下载
+ */
+export async function exportVibeItemAsFile(vibeItem) {
+  if (!vibeItem) throw new Error('无效的 Vibe 条目');
+  const textId = vibeItem.vibeDataId || (vibeItem.encodings ? Object.values(vibeItem.encodings)[0] : '');
+  if (!textId) {
+    throw new Error('该参考图尚未编码，请先点「编码 Vibe」后再导出 .naiv4vibe 文件');
+  }
+  const raw = await getConfigText(textId);
+  const parsed = parseVibeFileContent(raw)[0];
+  if (!parsed) {
+    throw new Error('读取 Vibe 编码缓存失败，请重新编码后再导出');
+  }
+
+  // 若旧缓存不是标准 encodings 字典，封装为官方 .naiv4vibe 结构
+  let outObj = parsed;
+  if (!outObj.encodings || typeof outObj.encodings !== 'object') {
+    const encKey = outObj.encodingKey || getVibeEncodingKeyForModel(outObj.model || 'nai-diffusion-4-5-full');
+    outObj = {
+      identifier: 'novelai-vibe-transfer',
+      version: 1,
+      name: vibeItem.name || 'huimeng_vibe',
+      type: 'encoding',
+      encodings: {
+        [encKey]: {
+          huimeng: {
+            encoding: outObj.encoding || '',
+            params: { information_extracted: Number(vibeItem.infoExtracted ?? 1) },
+          },
+        },
+      },
+      importInfo: {
+        model: outObj.model || 'nai-diffusion-4-5-full',
+        information_extracted: Number(vibeItem.infoExtracted ?? 1),
+        strength: Number(vibeItem.strength ?? 0.6),
+      },
+    };
+  }
+
+  const safeName = String(vibeItem.name || 'huimeng_vibe')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim();
+  const blob = new Blob([JSON.stringify(outObj, null, 2)], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${safeName || 'huimeng_vibe'}.naiv4vibe`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * 从旧版 st-chatu8 配置继承 Vibe 预设与组合（只读复用 chatu8_config_images 中的原数据，绝不改动旧版）
+ */
+export function importLegacyVibes(legacy, cfg = getConfig()) {
+  if (!legacy || typeof legacy !== 'object') {
+    return { importedCount: 0, activeCount: 0 };
+  }
+  if (!cfg.references || typeof cfg.references !== 'object') {
+    cfg.references = { vibeEnabled: false, normalizeStrength: true, vibes: [], charRefEnabled: false, charRefs: [] };
+  }
+  if (!Array.isArray(cfg.references.vibes)) {
+    cfg.references.vibes = [];
+  }
+
+  const presets = legacy.vibePresets && typeof legacy.vibePresets === 'object' ? legacy.vibePresets : {};
+  const groups = legacy.vibeGroups && typeof legacy.vibeGroups === 'object' ? legacy.vibeGroups : {};
+  const activeGroupId = String(legacy.vibeGroupId || '');
+
+  const existingVibeDataIds = new Set(cfg.references.vibes.map((v) => v?.vibeDataId).filter(Boolean));
+  const existingImageIds = new Set(cfg.references.vibes.map((v) => v?.imageId).filter(Boolean));
+  const existingLegacyKeys = new Set(cfg.references.vibes.map((v) => v?.legacyKey).filter(Boolean));
+
+  const pushLegacyVibe = ({
+    name,
+    vibeDataId = '',
+    imageId = '',
+    thumbnail = '',
+    model = '',
+    strength = 0.6,
+    infoExtracted = 1,
+    enabled = false,
+    legacyKey = '',
+  }) => {
+    if (!vibeDataId && !imageId) return false;
+    if (vibeDataId && existingVibeDataIds.has(vibeDataId)) return false;
+    if (!vibeDataId && imageId && existingImageIds.has(imageId)) return false;
+    if (legacyKey && existingLegacyKeys.has(legacyKey)) return false;
+
+    const encKey = model ? getVibeEncodingKeyForModel(model) : '';
+    const encodings = {};
+    const availableModels = [];
+    if (vibeDataId && encKey) {
+      encodings[encKey] = vibeDataId;
+      availableModels.push(encKey);
+    }
+
+    const smallThumb =
+      typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') && thumbnail.length <= 28000
+        ? thumbnail
+        : '';
+
+    cfg.references.vibes.push({
+      id: `vibe_legacy_${Date.now()}_${cfg.references.vibes.length}_${Math.random().toString(36).slice(2, 5)}`,
+      name: String(name || '旧版 Vibe').slice(0, 28),
+      imageId: String(imageId || ''),
+      vibeDataId: String(vibeDataId || ''),
+      thumbnail: smallThumb,
+      enabled: Boolean(enabled),
+      strength: Math.min(1, Math.max(0.05, Number(strength) || 0.6)),
+      infoExtracted: Math.min(1, Math.max(0.05, Number(infoExtracted) || 1)),
+      encodings,
+      availableModels,
+      source: 'legacy',
+      legacyKey,
+    });
+
+    if (vibeDataId) existingVibeDataIds.add(vibeDataId);
+    if (imageId) existingImageIds.add(imageId);
+    if (legacyKey) existingLegacyKeys.add(legacyKey);
+    return true;
+  };
+
+  let importedCount = 0;
+  let activeCount = 0;
+
+  // 1) 先导入当前激活的 Vibe 组合（默认勾选启用）
+  const activeGroup = activeGroupId && groups[activeGroupId] ? groups[activeGroupId] : null;
+  if (activeGroup && Array.isArray(activeGroup.vibes)) {
+    activeGroup.vibes.forEach((gv, idx) => {
+      if (!gv || typeof gv !== 'object') return;
+      const presetRef = gv.presetName && presets[gv.presetName] ? presets[gv.presetName] : null;
+      const ok = pushLegacyVibe({
+        name: gv.name || gv.presetName || `${activeGroup.name || activeGroupId} #${idx + 1}`,
+        vibeDataId: gv.vibeDataId || presetRef?.vibeDataId || '',
+        imageId: gv.imageId || presetRef?.imageId || '',
+        thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
+        model: gv.model || presetRef?.model || legacy.novelaimode || '',
+        strength: gv.strength ?? presetRef?.strength ?? 0.6,
+        infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
+        enabled: true,
+        legacyKey: `group:${activeGroupId}:${idx}`,
+      });
+      if (ok) {
+        importedCount++;
+        activeCount++;
+      }
+    });
+  }
+
+  // 2) 再导入其他组合中的 Vibe
+  for (const [gName, grp] of Object.entries(groups)) {
+    if (gName === activeGroupId || !grp || !Array.isArray(grp.vibes)) continue;
+    grp.vibes.forEach((gv, idx) => {
+      if (!gv || typeof gv !== 'object') return;
+      const presetRef = gv.presetName && presets[gv.presetName] ? presets[gv.presetName] : null;
+      const ok = pushLegacyVibe({
+        name: gv.name || gv.presetName || `${grp.name || gName} #${idx + 1}`,
+        vibeDataId: gv.vibeDataId || presetRef?.vibeDataId || '',
+        imageId: gv.imageId || presetRef?.imageId || '',
+        thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
+        model: gv.model || presetRef?.model || legacy.novelaimode || '',
+        strength: gv.strength ?? presetRef?.strength ?? 0.6,
+        infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
+        enabled: activeCount === 0,
+        legacyKey: `group:${gName}:${idx}`,
+      });
+      if (ok) {
+        importedCount++;
+        if (activeCount === 0) activeCount++;
+      }
+    });
+  }
+
+  // 3) 最后导入独立的 vibePresets（如未被组合涵盖）
+  for (const [pName, preset] of Object.entries(presets)) {
+    if (!preset || typeof preset !== 'object') continue;
+    const enableThis = activeCount === 0;
+    const ok = pushLegacyVibe({
+      name: preset.name || pName,
+      vibeDataId: preset.vibeDataId || '',
+      imageId: preset.imageId || '',
+      thumbnail: preset.thumbnail || '',
+      model: preset.model || legacy.novelaimode || '',
+      strength: preset.strength ?? 0.6,
+      infoExtracted: preset.infoExtract ?? preset.infoExtracted ?? 1,
+      enabled: enableThis,
+      legacyKey: `preset:${pName}`,
+    });
+    if (ok) {
+      importedCount++;
+      if (enableThis) activeCount++;
+    }
+  }
+
+  if (activeCount > 0 && (legacy.enableVibeTransfer || legacy.vibeGroupId || Object.keys(presets).length > 0)) {
+    cfg.references.vibeEnabled = true;
+  }
+
+  return { importedCount, activeCount };
+}
+
 function getNaiEndpoint(cfg, path) {
   if (cfg.novelai.siteMode === 'custom' && cfg.novelai.customSiteUrl?.trim()) {
     const base = cfg.novelai.customSiteUrl.trim().replace(/\/+$/, '');
@@ -253,19 +724,28 @@ function getNaiEndpoint(cfg, path) {
 }
 
 /**
- * 调用 NovelAI /ai/encode-vibe 编码画风参考图并缓存在 chatu8_config_images 中
+ * 调用 NovelAI /ai/encode-vibe 编码画风参考图，并以官方 .naiv4vibe 格式缓存在 chatu8_config_images 中
  */
-export async function encodeVibeWithNovelAI({ imageId, model, infoExtracted = 1, cfg = getConfig() }) {
+export async function encodeVibeWithNovelAI({
+  imageId,
+  model,
+  infoExtracted = 1,
+  name = '',
+  existingVibeDataId = '',
+  rawImageDataUrl = '',
+  cfg = getConfig(),
+}) {
   const apiKey = String(cfg.novelai?.apiKey || '').trim();
   if (!apiKey || apiKey === '000000') {
     throw new Error('请先填写有效的 NovelAI API Key 再编码 Vibe');
   }
-  const dataUrl = await getConfigImage(imageId);
+  const dataUrl = rawImageDataUrl || (imageId ? await getConfigImage(imageId) : null);
   if (!dataUrl) {
-    throw new Error('未找到参考图原图，请重新上传');
+    throw new Error('未找到参考图原图，请重新上传图片或导入含当前模型编码的 .naiv4vibe 文件');
   }
   const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
   const encodeModel = String(model || 'nai-diffusion-4-5-full').replace('-medium', '');
+  const infoNum = Math.min(1, Math.max(0.01, Number(infoExtracted) || 1));
 
   const url = getNaiEndpoint(cfg, '/ai/encode-vibe');
   const resp = await fetch(url, {
@@ -276,7 +756,7 @@ export async function encodeVibeWithNovelAI({ imageId, model, infoExtracted = 1,
     },
     body: JSON.stringify({
       image: base64,
-      information_extracted: Math.min(1, Math.max(0.01, Number(infoExtracted) || 1)),
+      information_extracted: infoNum,
       model: encodeModel,
     }),
   });
@@ -293,27 +773,58 @@ export async function encodeVibeWithNovelAI({ imageId, model, infoExtracted = 1,
   const encodedBase64 = uint8ToBase64(bytes);
   const encKey = getVibeEncodingKeyForModel(encodeModel);
 
-  const cachePayload = {
+  // 如果已有官方 .naiv4vibe 缓存，合并进同一个 JSON（保留其他模型编码）
+  let baseObj = {
     identifier: 'novelai-vibe-transfer',
     version: 1,
-    model: encodeModel,
-    encodingKey: encKey,
-    information_extracted: Number(infoExtracted) || 1,
-    encoding: encodedBase64,
-    encodedAt: Date.now(),
+    name: name || 'huimeng_vibe',
+    type: 'encoding',
+    encodings: {},
+    importInfo: {
+      model: encodeModel,
+      information_extracted: infoNum,
+      strength: 0.6,
+    },
   };
 
-  const vibeDataId = await saveConfigText(JSON.stringify(cachePayload));
-  return { vibeDataId, encodingKey: encKey, encodedBase64 };
+  if (existingVibeDataId) {
+    const prevRaw = await getConfigText(existingVibeDataId).catch(() => null);
+    const prevObj = parseVibeFileContent(prevRaw)[0];
+    if (prevObj && typeof prevObj === 'object') {
+      baseObj = {
+        ...baseObj,
+        ...prevObj,
+        encodings: prevObj.encodings && typeof prevObj.encodings === 'object' ? { ...prevObj.encodings } : {},
+      };
+    }
+  }
+
+  baseObj.encodings[encKey] = {
+    [`hm_${Date.now().toString(36)}`]: {
+      encoding: encodedBase64,
+      params: { information_extracted: infoNum },
+    },
+  };
+  baseObj.importInfo = {
+    ...(baseObj.importInfo || {}),
+    model: encodeModel,
+    information_extracted: infoNum,
+  };
+
+  const vibeDataId = await saveConfigText(JSON.stringify(baseObj), existingVibeDataId || '');
+  const availableModels = listAvailableVibeEncodingKeys(baseObj);
+  return { vibeDataId, encodingKey: encKey, encodedBase64, availableModels };
 }
 
 /**
- * 为当前模型组装 Vibe Transfer 请求参数（支持 V3 直传、V4/V4.5/V5 自动复用缓存或按需编码）
+ * 为当前模型组装 Vibe Transfer 请求参数（支持 .naiv4vibe 文件、旧版继承缓存、V3 直传、V4/V4.5/V5 自动按需编码）
  */
 export async function resolveVibePayloadForModel(actualModel, cfg = getConfig()) {
   const refCfg = cfg.references || {};
   if (!refCfg.vibeEnabled) return null;
-  const activeVibes = (refCfg.vibes || []).filter((v) => v && v.enabled !== false && v.imageId);
+  const activeVibes = (refCfg.vibes || []).filter(
+    (v) => v && v.enabled !== false && (v.vibeDataId || v.imageId || (v.encodings && Object.keys(v.encodings).length > 0))
+  );
   if (activeVibes.length === 0) return null;
 
   const isV3 = actualModel === 'nai-diffusion-3';
@@ -324,7 +835,12 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
     const infos = [];
     const strengths = [];
     for (const v of activeVibes) {
-      const dataUrl = await getConfigImage(v.imageId);
+      let dataUrl = v.imageId ? await getConfigImage(v.imageId) : null;
+      if (!dataUrl && v.vibeDataId) {
+        const raw = await getConfigText(v.vibeDataId).catch(() => null);
+        const parsed = parseVibeFileContent(raw)[0];
+        dataUrl = extractVibePreviewDataUrl(parsed);
+      }
       if (!dataUrl) continue;
       const b64 = await processReferenceImageForNai(dataUrl, actualModel);
       images.push(b64);
@@ -340,39 +856,59 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
     };
   }
 
-  // V4 / V4.5 / V5：优先读缓存编码，缺失或模型不匹配时自动编码并写回缓存
+  // V4 / V4.5 / V5：优先读 .naiv4vibe 或缓存编码，缺失时若有原图则自动编码并写回缓存
   const cachedList = [];
   const rawStrengths = [];
   for (const v of activeVibes) {
     let encodedStr = null;
-    if (v.encodings && v.encodings[encKey]) {
-      const txt = await getConfigText(v.encodings[encKey]);
-      if (txt) {
-        try {
-          const parsed = JSON.parse(txt);
-          encodedStr = parsed.encoding || null;
-        } catch {
-          encodedStr = null;
+    let embeddedImage = null;
+
+    const candidateTextIds = [];
+    if (v.encodings && v.encodings[encKey]) candidateTextIds.push(v.encodings[encKey]);
+    if (v.vibeDataId && !candidateTextIds.includes(v.vibeDataId)) candidateTextIds.push(v.vibeDataId);
+
+    for (const tid of candidateTextIds) {
+      const txt = await getConfigText(tid).catch(() => null);
+      if (!txt) continue;
+      const parsedList = parseVibeFileContent(txt);
+      for (const obj of parsedList) {
+        if (!embeddedImage && obj.image) {
+          embeddedImage = extractVibePreviewDataUrl(obj);
+        }
+        const hit = extractEncodingFromVibeJson(obj, encKey);
+        if (hit && hit.encoding) {
+          encodedStr = hit.encoding;
+          break;
         }
       }
+      if (encodedStr) break;
     }
-    if (!encodedStr) {
+
+    if (!encodedStr && (v.imageId || embeddedImage)) {
       const encoded = await encodeVibeWithNovelAI({
         imageId: v.imageId,
+        rawImageDataUrl: embeddedImage || '',
         model: actualModel,
         infoExtracted: v.infoExtracted ?? 1,
+        name: v.name || '',
+        existingVibeDataId: v.vibeDataId || '',
         cfg,
       });
       if (!v.encodings) v.encodings = {};
       v.encodings[encKey] = encoded.vibeDataId;
+      v.vibeDataId = encoded.vibeDataId;
+      v.availableModels = encoded.availableModels;
       encodedStr = encoded.encodedBase64;
     }
+
     if (encodedStr) {
       cachedList.push({
         cache_secret_key: genUUID(),
         data: encodedStr,
       });
       rawStrengths.push(Math.min(1, Math.max(0.01, Number(v.strength) || 0.6)));
+    } else {
+      console.warn(`[绘梦] Vibe「${v.name || v.id}」不含当前模型（${encKey}）编码且无原图，已跳过`);
     }
   }
 

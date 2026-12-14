@@ -512,8 +512,29 @@ app.get('/', (_req, res) => {
       api.showToast('已写入第 ' + demoSeedCount + ' 张演示缓存图，可点右上角 ⋮ 测试菜单', 'success');
     });
 
-    document.getElementById('wb-seed-legacy').addEventListener('click', () => {
+    document.getElementById('wb-seed-legacy').addEventListener('click', async () => {
       const stCtx = getStContext();
+      const { saveConfigText } = await import('/core/references.js');
+      const mockVibeJson = {
+        identifier: 'novelai-vibe-transfer',
+        version: 1,
+        name: '旧版水彩光影',
+        type: 'encoding',
+        encodings: {
+          'v4-5full': {
+            legacy_demo_key: {
+              encoding: 'QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5',
+              params: { information_extracted: 1 },
+            },
+          },
+        },
+        importInfo: {
+          model: 'nai-diffusion-4-5-full',
+          information_extracted: 1,
+          strength: 0.65,
+        },
+      };
+      const mockVibeId = await saveConfigText(JSON.stringify(mockVibeJson), 'legacy_vibe_demo_1');
       const mockLegacy = {
         novelaiApi: 'pst-demo-legacy-key-sample',
         client: 'browser',
@@ -534,6 +555,27 @@ app.get('/', (_req, res) => {
         yusheid_novelai: '旧版厚涂',
         prompt_replace: { '默认': { text: '黑发=替换|black hair\\n雨夜=替换|rainy night' } },
         prompt_replace_id: '默认',
+        vibePresets: {
+          '旧版水彩光影': {
+            model: 'nai-diffusion-4-5-full',
+            infoExtract: 1,
+            strength: 0.65,
+            vibeDataId: mockVibeId,
+          },
+        },
+        vibeGroups: {
+          '常用画风组': {
+            name: '常用画风组',
+            vibes: [
+              {
+                presetName: '旧版水彩光影',
+                vibeDataId: mockVibeId,
+                strength: 0.65,
+              },
+            ],
+          },
+        },
+        vibeGroupId: '常用画风组',
         characters: [
           {
             name: '林晚',
@@ -549,7 +591,7 @@ app.get('/', (_req, res) => {
       stCtx.extensionSettings['st-chatu8'] = mockLegacy;
       try { localStorage.setItem('huimeng_mock_legacy_st_chatu8', JSON.stringify(mockLegacy)); } catch {}
       api.openPanel('logs');
-      api.showToast('已注入模拟旧版 st-chatu8 配置（含角色与画风），可一键导入', 'success');
+      api.showToast('已注入模拟旧版 st-chatu8 配置（含角色、画风与 Vibe），可一键导入', 'success');
     });
   </script>
 </body>

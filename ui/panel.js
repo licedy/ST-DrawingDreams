@@ -28,13 +28,12 @@ import {
   listAllCachedImages,
   getStorageStats,
   resolveImageDataUrl,
-  deleteCachedImage,
   pruneCacheOlderThanDays,
   formatBytes,
 } from '../core/storage.js';
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
-import { downloadCleanImage } from '../core/sanitizer.js';
+import { openImageViewerModal } from './imageViewerModal.js';
 import { renderCharactersTab } from './tabs/characters.js';
 import { renderAssistantTab } from './tabs/assistant.js';
 import { renderStudioExtras } from './tabs/studioExtras.js';
@@ -123,98 +122,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   const navEl = backdrop.querySelector('.hm-nav');
   const contentEl = backdrop.querySelector('.hm-content');
 
-  // 独立全屏大图灯箱（始终挂在顶层 body，iframe 内点击也能全屏看）
-  let lightboxEl = document.getElementById('huimeng-lightbox');
-  if (!lightboxEl) {
-    lightboxEl = document.createElement('div');
-    lightboxEl.id = 'huimeng-lightbox';
-    lightboxEl.className = 'hm-lightbox';
-    document.body.appendChild(lightboxEl);
-  }
-
-  let lightboxDeleteArmed = false;
-
-  function closeLightbox() {
-    lightboxEl.classList.remove('is-open');
-    lightboxEl.innerHTML = '';
-    lightboxDeleteArmed = false;
-  }
-
-  function openLightbox({ src, rawTag = '', entry = null, onDeleted = null }) {
-    lightboxDeleteArmed = false;
-    const metaParts = [];
-    if (entry?.genParams?.model) metaParts.push(entry.genParams.model);
-    if (entry?.genParams?.width && entry?.genParams?.height) {
-      metaParts.push(`${entry.genParams.width}×${entry.genParams.height}`);
-    }
-    if (entry?.date) metaParts.push(formatTime(entry.date));
-    if (entry?.size) metaParts.push(formatBytes(entry.size));
-    if (entry?.source === 'legacy-server') metaParts.push('旧版酒馆缓存');
-    else if (entry?.source === 'server') metaParts.push('酒馆服务端');
-    else if (entry?.source === 'db') metaParts.push('浏览器缓存');
-
-    const promptDisplay = entry?.genParams?.resolvedPrompt || rawTag || '无记录提示词';
-
-    lightboxEl.innerHTML = `
-      <div class="hm-lightbox-bar">
-        <span style="font-size:13px;color:#b8bec9;">${escapeHtml(metaParts.join(' · ') || '图片预览')}</span>
-        <button type="button" class="hm-btn hm-btn-sm" data-lb="close">关闭</button>
-      </div>
-      <div class="hm-lightbox-stage">
-        <img src="${escapeHtml(src)}" alt="绘梦大图预览" referrerPolicy="no-referrer" />
-      </div>
-      <div class="hm-lightbox-foot">
-        <div class="hm-lightbox-prompt">${escapeHtml(promptDisplay)}</div>
-        <div class="hm-btn-group">
-          <button type="button" class="hm-btn hm-btn-sm" data-lb="copy">复制提示词</button>
-          <button type="button" class="hm-btn hm-btn-sm" data-lb="download">下载纯净原图</button>
-          ${entry && entry.source !== 'legacy-server' ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" data-lb="delete">删除这张图</button>` : ''}
-        </div>
-      </div>
-    `;
-
-    lightboxEl.classList.add('is-open');
-    syncHuimengTheme(lightboxEl);
-
-    lightboxEl.querySelector('[data-lb="close"]')?.addEventListener('click', closeLightbox);
-    lightboxEl.querySelector('.hm-lightbox-stage')?.addEventListener('click', (e) => {
-      if (e.target === e.currentTarget) closeLightbox();
-    });
-
-    lightboxEl.querySelector('[data-lb="copy"]')?.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(promptDisplay);
-        showToast('提示词已复制', 'success');
-      } catch {
-        showToast('复制失败，请手动选中复制', 'error');
-      }
-    });
-
-    lightboxEl.querySelector('[data-lb="download"]')?.addEventListener('click', async () => {
-      try {
-        await downloadCleanImage(src, `huimeng_${Date.now()}.png`);
-        showToast('已保存纯净图片（元数据与隐写信息已清除）', 'success');
-      } catch (err) {
-        showToast(`下载失败：${err?.message || err}`, 'error');
-      }
-    });
-
-    const delBtn = lightboxEl.querySelector('[data-lb="delete"]');
-    delBtn?.addEventListener('click', async () => {
-      if (!lightboxDeleteArmed) {
-        lightboxDeleteArmed = true;
-        delBtn.textContent = '再点一次确认删除';
-        return;
-      }
-      try {
-        await deleteCachedImage(entry);
-        showToast('已删除这张缓存图', 'success');
-        closeLightbox();
-        if (typeof onDeleted === 'function') onDeleted();
+  function openLightbox(payload = {}) {
+    openImageViewerModal({
+      ...payload,
+      showToast,
+      onDeleted: () => {
+        if (typeof payload.onDeleted === 'function') payload.onDeleted();
         if (activeTab === 'gallery') loadGalleryAndRender();
-      } catch (err) {
-        showToast(err?.message || '删除失败', 'error');
-      }
+      },
     });
   }
 
@@ -1268,6 +1183,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           openLightbox({
             src: fullSrc,
             rawTag: item.rawTag,
+            md5: item.md5,
             entry: item,
           });
         });
@@ -1293,7 +1209,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
         <div class="hm-notice">
           <div class="hm-notice-title">${legacy ? '已检测到旧版 st-chatu8 配置' : '当前环境暂未检测到旧版配置'}</div>
-          <div>可一键复制旧版的 NovelAI Key、模型参数档案、画风预设、标记与替换词到绘梦；仅读取，绝不修改或破坏旧版设置。</div>
+          <div>可一键复制旧版的 NovelAI Key、模型参数档案、画风预设、Vibe 参考、角色预设、标记与替换词到绘梦；仅读取，绝不修改或破坏旧版设置。</div>
           <div class="hm-btn-group" style="margin-top:10px;">
             <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-l-import-legacy">从旧版 st-chatu8 一键导入设置</button>
           </div>

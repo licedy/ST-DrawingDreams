@@ -1,8 +1,11 @@
 /**
  * 「绘梦」画室扩展区 UI：场景自动换画风（触发器） + 参考图工坊（画风 Vibe / 人物长相参考）
+ * - 支持直接上传 .naiv4vibe / .naiv4vibebundle / .json 文件、导出 .naiv4vibe 文件
+ * - 支持上传图片调用 NovelAI 编码 Vibe
+ * - 支持一键从旧版 st-chatu8 继承 Vibe 预设与组合
  */
 
-import { getConfig, saveConfig, getActiveNaiProfile } from '../../core/config.js';
+import { getConfig, saveConfig, getActiveNaiProfile, getLegacyChatu8Settings } from '../../core/config.js';
 import { createTriggerRule } from '../../core/triggers.js';
 import {
   saveConfigImage,
@@ -10,6 +13,11 @@ import {
   deleteConfigImage,
   encodeVibeWithNovelAI,
   getVibeEncodingKeyForModel,
+  formatVibeEncodingKeyLabel,
+  importVibeFileText,
+  exportVibeItemAsFile,
+  importLegacyVibes,
+  resolveVibeItemThumbnail,
 } from '../../core/references.js';
 
 function escapeHtml(s) {
@@ -29,16 +37,49 @@ function readFileAsDataUrl(file) {
   });
 }
 
+function readFileAsText(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('读取 Vibe 文件失败'));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function countLegacyVibes(legacy) {
+  if (!legacy || typeof legacy !== 'object') return 0;
+  const presetsCount = legacy.vibePresets && typeof legacy.vibePresets === 'object'
+    ? Object.keys(legacy.vibePresets).length
+    : 0;
+  let groupsCount = 0;
+  if (legacy.vibeGroups && typeof legacy.vibeGroups === 'object') {
+    for (const grp of Object.values(legacy.vibeGroups)) {
+      if (grp && Array.isArray(grp.vibes)) groupsCount += grp.vibes.length;
+    }
+  }
+  return Math.max(presetsCount, groupsCount);
+}
+
 let refSubTab = 'vibe'; // vibe | charRef
 
 export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   const cfg = getConfig();
   const trigCfg = cfg.triggers || (cfg.triggers = { enabled: false, rules: [] });
-  const refCfg = cfg.references || (cfg.references = { vibeEnabled: false, normalizeStrength: true, vibes: [], charRefEnabled: false, charRefs: [] });
+  const refCfg =
+    cfg.references ||
+    (cfg.references = {
+      vibeEnabled: false,
+      normalizeStrength: true,
+      vibes: [],
+      charRefEnabled: false,
+      charRefs: [],
+    });
   const styleNames = Object.keys(cfg.styles.presets || {});
   const activeProfile = getActiveNaiProfile(cfg);
   const currentEncKey = getVibeEncodingKeyForModel(activeProfile.model);
   const charsWithRef = (cfg.characters?.items || []).filter((c) => c && c.refImageId);
+  const legacy = getLegacyChatu8Settings();
+  const legacyVibeCount = countLegacyVibes(legacy);
 
   containerEl.innerHTML = `
     <!-- 场景自动换画风（触发器） -->
@@ -123,7 +164,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         <div class="hm-toggle-row">
           <div class="hm-toggle-text">
             <label class="hm-toggle-title" for="hm-vibe-enabled">启用画风参考（Vibe Transfer）</label>
-            <span class="hm-toggle-desc">上传喜欢的成品图，让新图学习它的笔触、色调与质感</span>
+            <span class="hm-toggle-desc">支持直接导入 .naiv4vibe / .naiv4vibebundle 文件，或上传图片在线编码</span>
           </div>
           <label class="hm-switch">
             <input type="checkbox" id="hm-vibe-enabled" ${refCfg.vibeEnabled ? 'checked' : ''} />
@@ -143,40 +184,72 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         </div>
 
         <div class="hm-btn-group" style="margin:10px 0;">
-          <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-upload">+ 上传画风参考图</button>
+          <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-file-btn">+ 上传 .naiv4vibe 文件</button>
+          <input type="file" id="hm-vibe-naiv4-input" accept=".naiv4vibe,.naiv4vibebundle,.json,application/json" multiple style="display:none;" />
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-upload">+ 上传图片生成 Vibe</button>
           <input type="file" id="hm-vibe-file" accept="image/*" style="display:none;" />
+          ${
+            legacyVibeCount > 0
+              ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-inherit-legacy">从旧版继承 Vibe（${legacyVibeCount}）</button>`
+              : ''
+          }
         </div>
 
         <div style="display:flex;flex-direction:column;gap:8px;" id="hm-vibe-list">
           ${
             (refCfg.vibes || []).length === 0
-              ? `<div class="hm-notice">暂无画风参考图。上传后可点「立即编码 Vibe」预缓存，出图时无需重复消耗编码点数。</div>`
+              ? `<div class="hm-notice">暂无画风 Vibe。可直接导入 NovelAI 的 <code>.naiv4vibe</code> / <code>.naiv4vibebundle</code> 文件，或上传原图编码，也可从旧版 st-chatu8 一键继承。</div>`
               : refCfg.vibes
                   .map((v, i) => {
-                    const encoded = Boolean(v.encodings && v.encodings[currentEncKey]);
+                    const avail = Array.isArray(v.availableModels) && v.availableModels.length > 0
+                      ? v.availableModels
+                      : Object.keys(v.encodings || {});
+                    const encoded = Boolean(
+                      (v.encodings && v.encodings[currentEncKey]) ||
+                      avail.includes(currentEncKey)
+                    );
+                    const hasAnyEncoding = Boolean(v.vibeDataId || avail.length > 0);
+                    const modelBadges = avail.map(formatVibeEncodingKeyLabel).filter(Boolean).join(' / ');
+                    const sourceTag = v.source === 'legacy' ? '旧版继承' : v.source === 'vibe-file' ? 'Vibe 文件' : '图片编码';
                     return `
                     <div class="hm-ref-card" data-vidx="${i}">
-                      <div class="hm-ref-thumb" data-ref-thumb="${escapeHtml(v.imageId)}">加载中</div>
+                      <div class="hm-ref-thumb" data-vibe-thumb-idx="${i}">Vibe</div>
                       <div class="hm-ref-body">
                         <div class="hm-rule-line" style="justify-content:space-between;">
-                          <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500;color:var(--hm-text);">
+                          <label style="display:inline-flex;align-items:center;gap:5px;font-weight:500;color:var(--hm-text);min-width:0;flex:1;">
                             <input type="checkbox" class="hm-vb-en" ${v.enabled !== false ? 'checked' : ''} />
-                            <span>${escapeHtml(v.name || `画风图 ${i + 1}`)}</span>
+                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(v.name || `画风图 ${i + 1}`)}</span>
                           </label>
                           <button type="button" class="hm-rep-del hm-vb-del" title="删除">×</button>
+                        </div>
+                        <div class="hm-hint" style="margin:0;">
+                          来源：${sourceTag}${modelBadges ? ` · 含编码：${escapeHtml(modelBadges)}` : ' · 未编码'}
                         </div>
                         <div class="hm-slider-row">
                           <span>参考强度</span>
                           <input type="range" class="hm-vb-str" min="0.05" max="1" step="0.05" value="${v.strength ?? 0.6}" />
                           <span class="hm-vb-str-val">${Number(v.strength ?? 0.6).toFixed(2)}</span>
                         </div>
-                        <div class="hm-slider-row">
-                          <span>提取信息</span>
-                          <input type="range" class="hm-vb-info" min="0.05" max="1" step="0.05" value="${v.infoExtracted ?? 1}" />
-                          <span class="hm-vb-info-val">${Number(v.infoExtracted ?? 1).toFixed(2)}</span>
-                        </div>
+                        ${
+                          v.imageId
+                            ? `<div class="hm-slider-row">
+                                 <span>提取信息</span>
+                                 <input type="range" class="hm-vb-info" min="0.05" max="1" step="0.05" value="${v.infoExtracted ?? 1}" />
+                                 <span class="hm-vb-info-val">${Number(v.infoExtracted ?? 1).toFixed(2)}</span>
+                               </div>`
+                            : ''
+                        }
                         <div class="hm-btn-group">
-                          <button type="button" class="hm-btn hm-btn-sm hm-vb-encode">${encoded ? '已为当前模型编码 · 重编' : '立即编码 Vibe'}</button>
+                          ${
+                            v.imageId
+                              ? `<button type="button" class="hm-btn hm-btn-sm hm-vb-encode">${encoded ? '已适配当前模型 · 重编' : `编码为 ${formatVibeEncodingKeyLabel(currentEncKey)}`}</button>`
+                              : `<span class="hm-hint" style="align-self:center;">${encoded ? `已就绪（${formatVibeEncodingKeyLabel(currentEncKey)}）` : `需切换到匹配的模型使用`}</span>`
+                          }
+                          ${
+                            hasAnyEncoding
+                              ? `<button type="button" class="hm-btn hm-btn-sm hm-vb-export">导出 .naiv4vibe</button>`
+                              : ''
+                          }
                         </div>
                       </div>
                     </div>`;
@@ -257,7 +330,22 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </section>
   `;
 
-  // 异步加载所有参考图缩略图
+  // 异步加载 Vibe 缩略图（兼容图片原图、.naiv4vibe 内嵌预览图与旧版缓存）
+  containerEl.querySelectorAll('[data-vibe-thumb-idx]').forEach((box) => {
+    const idx = Number(box.dataset.vibeThumbIdx);
+    const item = refCfg.vibes[idx];
+    if (!item) return;
+    resolveVibeItemThumbnail(item)
+      .then((url) => {
+        if (url) box.innerHTML = `<img src="${escapeHtml(url)}" alt="Vibe 预览" />`;
+        else box.textContent = 'Vibe';
+      })
+      .catch(() => {
+        box.textContent = 'Vibe';
+      });
+  });
+
+  // 异步加载人物参考图缩略图
   containerEl.querySelectorAll('[data-ref-thumb]').forEach((box) => {
     const id = box.dataset.refThumb;
     getConfigImage(id)
@@ -332,6 +420,42 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       refCfg.normalizeStrength = e.target.checked;
       saveConfig('references');
     });
+
+    // 上传 .naiv4vibe / .naiv4vibebundle / .json 文件（支持一次多选）
+    const naiv4Input = containerEl.querySelector('#hm-vibe-naiv4-input');
+    containerEl.querySelector('#hm-vibe-file-btn').addEventListener('click', () => naiv4Input.click());
+    naiv4Input.addEventListener('change', async (e) => {
+      const files = Array.from(e.target.files || []);
+      if (files.length === 0) return;
+      let totalAdded = 0;
+      const errs = [];
+      try {
+        if (!Array.isArray(refCfg.vibes)) refCfg.vibes = [];
+        for (const file of files) {
+          try {
+            const text = await readFileAsText(file);
+            const items = await importVibeFileText(text, file.name);
+            refCfg.vibes.push(...items);
+            totalAdded += items.length;
+          } catch (err) {
+            errs.push(`${file.name}：${err?.message || '解析失败'}`);
+          }
+        }
+        if (totalAdded > 0) {
+          refCfg.vibeEnabled = true;
+          saveConfig('references', true);
+          renderStudioExtras(containerEl, { showToast });
+          showToast(`已成功导入 ${totalAdded} 个 Vibe 文件`, 'success');
+        }
+        if (errs.length > 0) {
+          showToast(errs[0], 'error');
+        }
+      } finally {
+        naiv4Input.value = '';
+      }
+    });
+
+    // 上传普通图片生成 Vibe
     const vibeFile = containerEl.querySelector('#hm-vibe-file');
     containerEl.querySelector('#hm-vibe-upload').addEventListener('click', () => vibeFile.click());
     vibeFile.addEventListener('change', async (e) => {
@@ -343,21 +467,37 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         if (!Array.isArray(refCfg.vibes)) refCfg.vibes = [];
         refCfg.vibes.push({
           id: `vibe_${Date.now()}`,
-          name: file.name.replace(/\.[^.]+$/, '').slice(0, 18) || '画风参考',
+          name: file.name.replace(/\.[^.]+$/, '').slice(0, 22) || '画风参考',
           imageId,
+          vibeDataId: '',
           enabled: true,
           strength: 0.6,
           infoExtracted: 1.0,
           encodings: {},
+          availableModels: [],
+          source: 'image',
         });
         refCfg.vibeEnabled = true;
         saveConfig('references', true);
         renderStudioExtras(containerEl, { showToast });
-        showToast('已添加画风参考图', 'success');
+        showToast('已添加画风参考图，可点「编码」预缓存或直接出图', 'success');
       } catch (err) {
         showToast(err?.message || '上传失败', 'error');
       } finally {
         vibeFile.value = '';
+      }
+    });
+
+    // 从旧版 st-chatu8 一键继承 Vibe
+    containerEl.querySelector('#hm-vibe-inherit-legacy')?.addEventListener('click', () => {
+      const latestLegacy = getLegacyChatu8Settings();
+      const res = importLegacyVibes(latestLegacy, cfg);
+      saveConfig('references', true);
+      renderStudioExtras(containerEl, { showToast });
+      if (res.importedCount > 0) {
+        showToast(`已从旧版继承 ${res.importedCount} 条 Vibe 画风参考`, 'success');
+      } else {
+        showToast('旧版 Vibe 已全部继承过了，没有新增项');
       }
     });
 
@@ -375,12 +515,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         card.querySelector('.hm-vb-str-val').textContent = item.strength.toFixed(2);
         saveConfig('references');
       });
-      card.querySelector('.hm-vb-info').addEventListener('input', (e) => {
+      card.querySelector('.hm-vb-info')?.addEventListener('input', (e) => {
         item.infoExtracted = Number(e.target.value);
-        card.querySelector('.hm-vb-info-val').textContent = item.infoExtracted.toFixed(2);
+        const valEl = card.querySelector('.hm-vb-info-val');
+        if (valEl) valEl.textContent = item.infoExtracted.toFixed(2);
         saveConfig('references');
       });
-      card.querySelector('.hm-vb-encode').addEventListener('click', async (e) => {
+      card.querySelector('.hm-vb-encode')?.addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
         btn.textContent = '编码中...';
@@ -389,20 +530,36 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             imageId: item.imageId,
             model: activeProfile.model,
             infoExtracted: item.infoExtracted ?? 1,
+            name: item.name || '',
+            existingVibeDataId: item.vibeDataId || '',
             cfg,
           });
           if (!item.encodings) item.encodings = {};
           item.encodings[encoded.encodingKey] = encoded.vibeDataId;
+          item.vibeDataId = encoded.vibeDataId;
+          item.availableModels = encoded.availableModels;
           saveConfig('references', true);
-          showToast(`已成功编码并缓存（${encoded.encodingKey}）`, 'success');
+          showToast(`已成功编码并缓存（${formatVibeEncodingKeyLabel(encoded.encodingKey)}）`, 'success');
         } catch (err) {
           showToast(err?.message || 'Vibe 编码失败', 'error');
         } finally {
           renderStudioExtras(containerEl, { showToast });
         }
       });
+      card.querySelector('.hm-vb-export')?.addEventListener('click', async () => {
+        try {
+          await exportVibeItemAsFile(item);
+          showToast('已导出 .naiv4vibe 文件', 'success');
+        } catch (err) {
+          showToast(err?.message || '导出失败', 'error');
+        }
+      });
       card.querySelector('.hm-vb-del').addEventListener('click', async () => {
-        await deleteConfigImage(item.imageId);
+        // 来自旧版继承的数据不删 chatu8_config_images，避免影响旧版插件
+        if (item.source !== 'legacy') {
+          if (item.imageId) await deleteConfigImage(item.imageId);
+          if (item.vibeDataId) await deleteConfigImage(item.vibeDataId);
+        }
         refCfg.vibes.splice(idx, 1);
         saveConfig('references', true);
         renderStudioExtras(containerEl, { showToast });
