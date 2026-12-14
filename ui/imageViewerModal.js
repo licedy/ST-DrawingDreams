@@ -1,8 +1,8 @@
 /**
- * 「绘梦」单张图片控制台（完全参照原版 st-chatu8 showImagePreview 交互）
+ * 「绘梦」单张图片控制台
  * - 支持历史多图左右切换、手势左滑/右滑、底部缩略图条、键盘方向键/ESC、同步回聊天槽位
  * - 支持滚轮缩放、双指捏合缩放、双击 2 倍缩放/复位、放大后拖拽平移
- * - 底部操作栏：横屏全屏、沉浸全屏、下载原图（保留原始元数据）、查看生成参数、删除当前图片
+ * - 底部操作栏：横屏全屏、下载原图（保留原始元数据）、生成参数（含 seed/步数/服从度/采样器/噪点表及 PNG 实时反解）、设为画风预览、删除图片
  */
 
 import {
@@ -12,6 +12,9 @@ import {
   deleteCachedImage,
   formatBytes,
 } from '../core/storage.js';
+import { getConfig, saveConfig } from '../core/config.js';
+import { saveConfigImage } from '../core/references.js';
+import { extractPngGenParams } from '../core/pngMeta.js';
 import { refreshSlotByElement } from '../core/chatRunner.js';
 import { base64ToUint8 } from '../core/zip.js';
 import { syncHuimengTheme } from './themeSync.js';
@@ -38,7 +41,36 @@ function formatSourceLabel(source) {
   if (source === 'legacy-server') return '旧版酒馆服务端';
   if (source === 'server') return '绘梦酒馆服务端';
   if (source === 'db') return '浏览器缓存（IndexedDB）';
-  return '本地缓存';
+  return '本地/对话原图';
+}
+
+function makePreviewThumbDataUrl(src, maxSide = 512) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) return reject(new Error('无法读取图片尺寸'));
+        const ratio = Math.min(1, maxSide / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * ratio));
+        const th = Math.max(1, Math.round(h * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, tw, th);
+        resolve(canvas.toDataURL('image/jpeg', 0.88));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => reject(new Error('加载图片生成预览图失败'));
+    img.src = src;
+  });
 }
 
 /**
@@ -109,13 +141,14 @@ export async function openImageViewerModal({
 } = {}) {
   closeImageViewerModal();
 
-  // 先用当前图片立即打开，避免任何等待卡顿，再异步拉取同 md5 的完整历史版本
   const effectiveMd5 = md5 || entry?.md5 || '';
   let items = [
     {
       entry: entry ? { ...entry, md5: effectiveMd5 || entry.md5 } : null,
       src: src || '',
       thumbSrc: src || '',
+      _pngMeta: null,
+      _pngMetaTried: false,
     },
   ];
   let currentIndex = 0;
@@ -123,8 +156,8 @@ export async function openImageViewerModal({
 
   // 视图状态
   let isLandscape = false;
-  let isImmersive = false;
   let paramsOpen = false;
+  let stylePickerOpen = false;
   let deleteArmed = false;
 
   // 缩放和平移状态
@@ -153,12 +186,6 @@ export async function openImageViewerModal({
         <button type="button" class="hm-viewer-close" id="hm-v-close" title="关闭 (ESC)" aria-label="关闭">×</button>
       </div>
 
-      <!-- 沉浸模式右上角悬浮控制（旋转 + 退出沉浸） -->
-      <div class="hm-viewer-float-tools" id="hm-v-float-tools">
-        <button type="button" class="hm-viewer-float-btn" id="hm-v-float-rot" title="切换横竖屏">⟳</button>
-        <button type="button" class="hm-viewer-float-btn" id="hm-v-float-exit" title="退出沉浸全屏">×</button>
-      </div>
-
       <!-- 主图舞台（支持左右切图、滚轮/双指缩放、拖拽与滑动） -->
       <div class="hm-viewer-stage" id="hm-v-stage">
         <button type="button" class="hm-viewer-nav is-prev" id="hm-v-prev" aria-label="上一张" title="上一张 (←)">‹</button>
@@ -168,16 +195,17 @@ export async function openImageViewerModal({
         <button type="button" class="hm-viewer-nav is-next" id="hm-v-next" aria-label="下一张" title="下一张 (→)">›</button>
       </div>
 
-      <!-- 底部控制区：缩略图条 + 操作按钮栏 + 生成参数面板 -->
+      <!-- 底部控制区：缩略图条 + 操作按钮栏 + 设为画风预览条 + 完整生成参数面板 -->
       <div class="hm-viewer-bottom" id="hm-v-bottom">
         <div class="hm-viewer-thumbs" id="hm-v-thumbs"></div>
         <div class="hm-viewer-bar" id="hm-v-bar">
           <button type="button" class="hm-viewer-btn" id="hm-v-landscape">横屏全屏</button>
-          <button type="button" class="hm-viewer-btn" id="hm-v-immersive">沉浸全屏</button>
           <button type="button" class="hm-viewer-btn is-primary" id="hm-v-download">下载原图</button>
           <button type="button" class="hm-viewer-btn" id="hm-v-params-btn">生成参数</button>
+          <button type="button" class="hm-viewer-btn" id="hm-v-set-style">设为画风预览</button>
           <button type="button" class="hm-viewer-btn is-danger" id="hm-v-delete">删除图片</button>
         </div>
+        <div class="hm-viewer-style-picker" id="hm-v-style-picker"></div>
         <div class="hm-viewer-params" id="hm-v-params"></div>
       </div>
     </div>
@@ -195,10 +223,11 @@ export async function openImageViewerModal({
   const nextBtn = backdrop.querySelector('#hm-v-next');
   const thumbsEl = backdrop.querySelector('#hm-v-thumbs');
   const landscapeBtn = backdrop.querySelector('#hm-v-landscape');
-  const immersiveBtn = backdrop.querySelector('#hm-v-immersive');
   const downloadBtn = backdrop.querySelector('#hm-v-download');
   const paramsBtn = backdrop.querySelector('#hm-v-params-btn');
+  const setStyleBtn = backdrop.querySelector('#hm-v-set-style');
   const deleteBtn = backdrop.querySelector('#hm-v-delete');
+  const stylePickerEl = backdrop.querySelector('#hm-v-style-picker');
   const paramsEl = backdrop.querySelector('#hm-v-params');
 
   function applyTransform() {
@@ -215,11 +244,82 @@ export async function openImageViewerModal({
 
   function applyModes() {
     shellEl.classList.toggle('is-landscape', isLandscape);
-    shellEl.classList.toggle('is-immersive', isImmersive);
     landscapeBtn.textContent = isLandscape ? '竖屏模式' : '横屏全屏';
     landscapeBtn.classList.toggle('is-active', isLandscape);
-    immersiveBtn.classList.toggle('is-active', isImmersive);
     resetZoom();
+  }
+
+  function renderStylePicker() {
+    if (!stylePickerOpen) {
+      stylePickerEl.classList.remove('is-open');
+      setStyleBtn.classList.remove('is-active');
+      stylePickerEl.innerHTML = '';
+      return;
+    }
+    stylePickerEl.classList.add('is-open');
+    setStyleBtn.classList.add('is-active');
+
+    const cfg = getConfig();
+    const presets = cfg.styles?.presets || {};
+    const names = Object.keys(presets);
+    if (names.length === 0) {
+      stylePickerEl.innerHTML = `<span style="font-size:12px;color:var(--hm-muted);">当前没有画风预设，请先在「画室参数 → 画风预设」里新建</span>`;
+      return;
+    }
+
+    const cur = items[currentIndex] || {};
+    const hintStyle = cur.entry?.genParams?.styleName || cfg.styles?.active || names[0];
+    const defaultSel = names.includes(hintStyle) ? hintStyle : names[0];
+
+    stylePickerEl.innerHTML = `
+      <span class="hm-vsp-label">绑到画风：</span>
+      <select class="hm-select" id="hm-vsp-select" style="flex:1;min-width:120px;min-height:32px;">
+        ${names
+          .map((n) => `<option value="${escapeHtml(n)}"${n === defaultSel ? ' selected' : ''}>${escapeHtml(n)}</option>`)
+          .join('')}
+      </select>
+      <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-vsp-confirm">设为预览图</button>
+      <button type="button" class="hm-btn hm-btn-sm" id="hm-vsp-cancel">取消</button>
+    `;
+
+    stylePickerEl.querySelector('#hm-vsp-cancel')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      stylePickerOpen = false;
+      renderStylePicker();
+    });
+
+    stylePickerEl.querySelector('#hm-vsp-confirm')?.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const targetName = stylePickerEl.querySelector('#hm-vsp-select')?.value;
+      const curItem = items[currentIndex];
+      if (!targetName || !presets[targetName]) return;
+      if (!curItem?.src) {
+        showToast('图片尚未加载完成', 'error');
+        return;
+      }
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '保存中...';
+      try {
+        let thumbUrl = '';
+        try {
+          thumbUrl = await makePreviewThumbDataUrl(curItem.src, 512);
+        } catch {
+          thumbUrl = curItem.src.startsWith('data:') ? curItem.src : '';
+        }
+        if (!thumbUrl) throw new Error('无法读取该图片数据以生成预览');
+        const imgId = await saveConfigImage(thumbUrl, presets[targetName].previewImageId || '');
+        presets[targetName].previewImageId = imgId;
+        saveConfig('styles', true);
+        stylePickerOpen = false;
+        renderStylePicker();
+        showToast(`已设为画风「${targetName}」的预览图`, 'success');
+      } catch (err) {
+        showToast(err?.message || '设置画风预览图失败', 'error');
+        btn.disabled = false;
+        btn.textContent = '设为预览图';
+      }
+    });
   }
 
   function renderParamsPanel() {
@@ -234,22 +334,65 @@ export async function openImageViewerModal({
     const cur = items[currentIndex] || {};
     const ent = cur.entry || {};
     const gp = ent.genParams || {};
-    const model = gp.model || '未记录';
-    const resStr = gp.width && gp.height ? `${gp.width} × ${gp.height}` : '未记录';
-    const stepsStr = gp.steps ? `${gp.steps} 步` : '';
-    const scaleStr = gp.scale != null ? `服从度 ${gp.scale}` : '';
-    const seedStr = gp.seed != null ? `种子 ${gp.seed}` : '';
-    const styleStr = gp.styleName || '';
-    const detailLine = [stepsStr, scaleStr, seedStr, styleStr].filter(Boolean).join(' · ') || '默认参数';
+    const pm = cur._pngMeta || {};
+
+    // 如果尚未尝试解析 PNG 内嵌元数据，异步解析一次并刷新参数面板（兼容旧图 / 无 genParams 的图）
+    if (cur.src && !cur._pngMetaTried) {
+      cur._pngMetaTried = true;
+      extractPngGenParams(cur.src)
+        .then((meta) => {
+          if (meta && activeViewerEl === backdrop) {
+            cur._pngMeta = meta;
+            if (paramsOpen && items[currentIndex] === cur) {
+              renderParamsPanel();
+            }
+          }
+        })
+        .catch(() => {});
+    }
+
+    const model = gp.model || pm.model || '未记录';
+    const w = gp.width || pm.width || imgEl.naturalWidth || 0;
+    const h = gp.height || pm.height || imgEl.naturalHeight || 0;
+    const resStr = w && h ? `${w} × ${h}` : '未记录';
+    const seedVal = gp.seed ?? pm.seed;
+    const stepsVal = gp.steps ?? pm.steps;
+    const scaleVal = gp.scale ?? pm.scale;
+    const rescaleVal = gp.cfgRescale ?? pm.cfgRescale;
+    const samplerVal = gp.sampler || pm.sampler || '';
+    const noiseVal = gp.noiseSchedule || pm.noiseSchedule || '';
+    const styleVal = gp.styleName || '';
+    const refParts = [];
+    if (gp.vibeCount > 0) refParts.push(`Vibe ×${gp.vibeCount}`);
+    if (gp.charRefCount > 0) refParts.push(`人物参考 ×${gp.charRefCount}`);
+    if (gp.inpaint) refParts.push(`局部重绘（幅度 ${gp.strength ?? ''}）`);
+
     const rawPrompt = gp.rawTag || ent.rawTag || effectiveRawTag || '';
-    const finalPrompt = gp.resolvedPrompt || gp.prompt || rawPrompt || '无记录';
-    const negPrompt = gp.negativePrompt || gp.uc || '';
+    const finalPrompt = gp.resolvedPrompt || gp.prompt || pm.resolvedPrompt || rawPrompt || '无记录';
+    const negPrompt = gp.negativePrompt || gp.uc || pm.negativePrompt || '';
 
     paramsEl.innerHTML = `
       <div class="hm-viewer-params-grid">
         <div><span class="hm-vp-k">模型</span><span class="hm-vp-v">${escapeHtml(model)}</span></div>
         <div><span class="hm-vp-k">尺寸</span><span class="hm-vp-v">${escapeHtml(resStr)}</span></div>
-        <div><span class="hm-vp-k">参数</span><span class="hm-vp-v">${escapeHtml(detailLine)}</span></div>
+        <div>
+          <span class="hm-vp-k">种子 (Seed)</span>
+          <span class="hm-vp-v hm-vp-seed-row">
+            <span>${seedVal !== undefined && seedVal !== null && seedVal !== '' ? escapeHtml(String(seedVal)) : '未记录'}</span>
+            ${
+              seedVal !== undefined && seedVal !== null && seedVal !== ''
+                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vp-copy-seed" style="min-height:22px;padding:0 6px;font-size:11px;">复制</button>`
+                : ''
+            }
+          </span>
+        </div>
+        <div><span class="hm-vp-k">步数 (Steps)</span><span class="hm-vp-v">${stepsVal ? `${escapeHtml(String(stepsVal))} 步` : '未记录'}</span></div>
+        <div><span class="hm-vp-k">服从度 (CFG)</span><span class="hm-vp-v">${scaleVal !== undefined && scaleVal !== null ? escapeHtml(String(scaleVal)) : '未记录'}</span></div>
+        <div><span class="hm-vp-k">色彩平衡</span><span class="hm-vp-v">${rescaleVal !== undefined && rescaleVal !== null ? escapeHtml(String(rescaleVal)) : '未记录'}</span></div>
+        <div><span class="hm-vp-k">采样器</span><span class="hm-vp-v">${escapeHtml(samplerVal || '未记录')}</span></div>
+        <div><span class="hm-vp-k">噪点表</span><span class="hm-vp-v">${escapeHtml(noiseVal || '未记录')}</span></div>
+        ${styleVal ? `<div><span class="hm-vp-k">画风预设</span><span class="hm-vp-v">${escapeHtml(styleVal)}</span></div>` : ''}
+        ${refParts.length > 0 ? `<div><span class="hm-vp-k">附加参考</span><span class="hm-vp-v">${escapeHtml(refParts.join(' · '))}</span></div>` : ''}
         <div><span class="hm-vp-k">来源</span><span class="hm-vp-v">${escapeHtml(formatSourceLabel(ent.source))}${ent.size ? ` · ${escapeHtml(formatBytes(ent.size))}` : ''}</span></div>
         <div><span class="hm-vp-k">时间</span><span class="hm-vp-v">${escapeHtml(formatDateTime(ent.date))}</span></div>
       </div>
@@ -261,21 +404,45 @@ export async function openImageViewerModal({
       <div class="hm-vp-block">
         <div class="hm-vp-label">
           <span>正面提示词</span>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-vp-copy-pos">复制提示词</button>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-vp-copy-pos">复制正面词</button>
         </div>
         <div class="hm-vp-code">${escapeHtml(finalPrompt)}</div>
       </div>
       ${
         negPrompt
-          ? `<div class="hm-vp-block"><div class="hm-vp-label">负面提示词</div><div class="hm-vp-code">${escapeHtml(negPrompt)}</div></div>`
+          ? `<div class="hm-vp-block">
+               <div class="hm-vp-label">
+                 <span>负面提示词</span>
+                 <button type="button" class="hm-btn hm-btn-sm" id="hm-vp-copy-neg">复制负面词</button>
+               </div>
+               <div class="hm-vp-code">${escapeHtml(negPrompt)}</div>
+             </div>`
           : ''
       }
     `;
 
+    paramsEl.querySelector('#hm-vp-copy-seed')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(String(seedVal));
+        showToast('种子已复制', 'success');
+      } catch {
+        showToast('复制失败，请手动选中', 'error');
+      }
+    });
+
     paramsEl.querySelector('#hm-vp-copy-pos')?.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(finalPrompt);
-        showToast('提示词已复制', 'success');
+        showToast('正面提示词已复制', 'success');
+      } catch {
+        showToast('复制失败，请手动选中复制', 'error');
+      }
+    });
+
+    paramsEl.querySelector('#hm-vp-copy-neg')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(negPrompt);
+        showToast('负面提示词已复制', 'success');
       } catch {
         showToast('复制失败，请手动选中复制', 'error');
       }
@@ -335,6 +502,7 @@ export async function openImageViewerModal({
     }
 
     renderThumbs();
+    renderStylePicker();
     renderParamsPanel();
 
     if (syncChat && effectiveMd5 && items.length > 0) {
@@ -361,7 +529,7 @@ export async function openImageViewerModal({
         await document.exitFullscreen().catch(() => {});
       }
     } catch {
-      // 某些移动端浏览器不支持 Fullscreen API，静默回退到固定全屏层
+      // 移动端静默回退
     }
   }
 
@@ -392,30 +560,7 @@ export async function openImageViewerModal({
     e.stopPropagation();
     isLandscape = !isLandscape;
     applyModes();
-    await toggleFullscreen(isLandscape || isImmersive);
-  });
-
-  immersiveBtn.addEventListener('click', async (e) => {
-    e.stopPropagation();
-    isImmersive = !isImmersive;
-    if (isImmersive) paramsOpen = false;
-    applyModes();
-    renderParamsPanel();
-    await toggleFullscreen(isImmersive || isLandscape);
-  });
-
-  backdrop.querySelector('#hm-v-float-rot').addEventListener('click', (e) => {
-    e.stopPropagation();
-    isLandscape = !isLandscape;
-    applyModes();
-  });
-
-  backdrop.querySelector('#hm-v-float-exit').addEventListener('click', async (e) => {
-    e.stopPropagation();
-    isImmersive = false;
-    isLandscape = false;
-    applyModes();
-    await toggleFullscreen(false);
+    await toggleFullscreen(isLandscape);
   });
 
   // 下载原图：完整保留原始元数据（不剥离 PNG chunk / 隐写）
@@ -441,7 +586,21 @@ export async function openImageViewerModal({
   paramsBtn.addEventListener('click', (e) => {
     e.stopPropagation();
     paramsOpen = !paramsOpen;
+    if (paramsOpen) {
+      stylePickerOpen = false;
+      renderStylePicker();
+    }
     renderParamsPanel();
+  });
+
+  setStyleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stylePickerOpen = !stylePickerOpen;
+    if (stylePickerOpen) {
+      paramsOpen = false;
+      renderParamsPanel();
+    }
+    renderStylePicker();
   });
 
   deleteBtn.addEventListener('click', async (e) => {
@@ -502,7 +661,6 @@ export async function openImageViewerModal({
     { passive: false }
   );
 
-  // 鼠标拖拽平移
   imgEl.addEventListener('mousedown', (e) => {
     if (scale <= 1) return;
     e.preventDefault();
@@ -528,7 +686,6 @@ export async function openImageViewerModal({
   window.addEventListener('mousemove', onMouseMove);
   window.addEventListener('mouseup', onMouseUp);
 
-  // 触摸：双指缩放 + 单指平移（放大时）+ 单指左右滑切换（1x 时）
   stageEl.addEventListener(
     'touchstart',
     (e) => {
@@ -596,11 +753,9 @@ export async function openImageViewerModal({
     }
   });
 
-  // 键盘快捷键
   const onKeyDown = (e) => {
     if (e.key === 'Escape') {
-      if (isImmersive || isLandscape) {
-        isImmersive = false;
+      if (isLandscape) {
         isLandscape = false;
         applyModes();
         toggleFullscreen(false);
@@ -624,7 +779,6 @@ export async function openImageViewerModal({
     }
   };
 
-  // 先渲染当前单张，再异步载入同 md5 下全部历史版本与缩略图
   await renderCurrentImage({ syncChat: false });
 
   if (effectiveMd5) {
@@ -645,6 +799,8 @@ export async function openImageViewerModal({
             entry: { ...imgEntry, md5: effectiveMd5 },
             src: isMatch ? src || '' : '',
             thumbSrc: isMatch ? src || '' : '',
+            _pngMeta: null,
+            _pngMetaTried: false,
           };
         });
 
@@ -652,7 +808,6 @@ export async function openImageViewerModal({
         items = nextItems;
         await renderCurrentImage({ syncChat: false });
 
-        // 异步补齐所有缩略图
         Promise.all(
           items.map(async (it) => {
             if (!it.thumbSrc && it.entry) {
@@ -664,7 +819,7 @@ export async function openImageViewerModal({
         });
       }
     } catch {
-      // 忽略合并读取异常，保留当前单张视图
+      // 忽略合并读取异常
     }
   }
 }

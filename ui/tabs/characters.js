@@ -10,6 +10,7 @@ import {
   importLegacyCharacters,
 } from '../../core/characters.js';
 import { saveConfigImage, getConfigImage, deleteConfigImage } from '../../core/references.js';
+import { renderHelpBtn } from '../helpTip.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -44,13 +45,21 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
     <section class="hm-section">
       <div class="hm-section-head">
-        <h3 class="hm-section-title">触发开关与快捷操作</h3>
+        <h3 class="hm-section-title">
+          触发开关与快捷操作
+          ${renderHelpBtn(
+            '角色库会自动把 $角色名$、角色别名或正文里提到的角色展开成固定外貌 + 当前穿着的服装词。\n点数消耗：纯文字外貌/换装替换 0 点数（免费）；若给角色绑定了「立绘参考图」并开启自动关联，每次带图出图会消耗 NovelAI 付费/订阅点数（Anlas）。',
+            '角色与换装说明'
+          )}
+        </h3>
       </div>
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
-          <label class="hm-toggle-title" for="hm-ch-enabled">启用角色库</label>
-          <span class="hm-toggle-desc">开启后出图前会自动展开命中的角色外貌与当前服装</span>
+          <label class="hm-toggle-title" for="hm-ch-enabled">
+            启用角色库
+            ${renderHelpBtn('开启后，出图前会自动展开命中的角色外貌与当前服装（0 点数）。', '启用角色库')}
+          </label>
         </div>
         <label class="hm-switch">
           <input type="checkbox" id="hm-ch-enabled" ${cCfg.enabled ? 'checked' : ''} />
@@ -60,8 +69,10 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
-          <label class="hm-toggle-title" for="hm-ch-autoMatch">自动匹配名字（不写 $ 也生效）</label>
-          <span class="hm-toggle-desc">提示词里直接写角色名或别名时自动替换成完整外貌+服装</span>
+          <label class="hm-toggle-title" for="hm-ch-autoMatch">
+            自动匹配名字（不写 $ 也生效）
+            ${renderHelpBtn('提示词里直接写角色名或别名时，自动替换为完整外貌与服装词。', '自动匹配名字')}
+          </label>
         </div>
         <label class="hm-switch">
           <input type="checkbox" id="hm-ch-autoMatch" ${cCfg.autoMatchNames !== false ? 'checked' : ''} />
@@ -71,8 +82,10 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
-          <label class="hm-toggle-title" for="hm-ch-autoSense">正文自动感应（忘写名字也补齐）</label>
-          <span class="hm-toggle-desc">扫描清洗后的聊天正文，提到已启用角色时自动补入外貌和绑定参考图</span>
+          <label class="hm-toggle-title" for="hm-ch-autoSense">
+            正文自动感应（忘写名字也补齐）
+            ${renderHelpBtn('扫描清洗后的聊天正文，提到已启用角色时自动补入外貌和已绑定的参考图。', '正文自动感应')}
+          </label>
         </div>
         <label class="hm-switch">
           <input type="checkbox" id="hm-ch-autoSense" ${cCfg.autoSenseFromText ? 'checked' : ''} />
@@ -200,7 +213,13 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
           </div>
 
           <div class="hm-field">
-            <span class="hm-label">角色参考图（锁长相，NAI v4.5/v5 生效）</span>
+            <span class="hm-label">
+              角色参考图（锁长相，消耗付费/订阅点数 Anlas）
+              ${renderHelpBtn(
+                '上传角色立绘后，在 V4.5 / V5 标准档出图时会自动锁住角色长相。\n点数消耗：属于官方精准参考，每次带图生成会消耗 NovelAI 付费/订阅点数（Anlas）。',
+                '角色参考图点数说明'
+              )}
+            </span>
             <div class="hm-btn-group">
               <button type="button" class="hm-btn hm-btn-sm hm-cf-upload-ref">${char.refImageId ? '更换立绘参考图' : '上传立绘参考图'}</button>
               ${char.refImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-cf-del-ref">移除参考图</button>` : ''}
@@ -208,8 +227,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
             </div>
             <div class="hm-toggle-row" style="margin-top:6px;">
               <div class="hm-toggle-text">
-                <label class="hm-toggle-title">命中角色时自动关联到参考图工坊</label>
-                <span class="hm-toggle-desc">开启后画到该角色时自动带上 TA 的参考立绘锁长相</span>
+                <label class="hm-toggle-title">命中角色时自动带参考图出图</label>
               </div>
               <label class="hm-switch">
                 <input type="checkbox" class="hm-cf-bindRef" ${char.bindToCharRef ? 'checked' : ''} />

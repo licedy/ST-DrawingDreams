@@ -587,6 +587,12 @@ export function buildNovelAIRequest(
     height: cleanedParameters.height,
     seed: cleanedParameters.seed,
     steps: cleanedParameters.steps,
+    scale: cleanedParameters.scale,
+    cfgRescale: cleanedParameters.cfg_rescale ?? 0,
+    sampler: cleanedParameters.sampler,
+    noiseSchedule: cleanedParameters.noise_schedule || (isV5 ? 'auto' : profile.noiseSchedule || 'karras'),
+    ucpPreset: profile.ucpPreset || 'Heavy',
+    aqtEnabled: Boolean(profile.aqtEnabled),
     styleName: stylePicked.id,
     styleIsRandom: stylePicked.isRandom,
     matchedCharacters,
@@ -762,6 +768,8 @@ export function generateImageWithNovelAI(
       let base64Image = '';
       const runtimeNotes = [...(req.notes || [])];
 
+      let vibeCount = 0;
+      let charRefCount = 0;
       if (cfg.novelai.client === 'jiuguan') {
         if (cfg.novelai.siteMode === 'custom') {
           throw new Error('酒馆后端模式暂不支持自定义反代站点，请切到「浏览器直连」');
@@ -784,6 +792,7 @@ export function generateImageWithNovelAI(
         const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg);
         if (vibePayload) {
           const { count, ...vibeFields } = vibePayload;
+          vibeCount = count || 0;
           Object.assign(req.directBody.parameters, vibeFields);
           runtimeNotes.push(`画风参考 ${count} 张`);
           saveConfig('vibe-cache');
@@ -792,6 +801,7 @@ export function generateImageWithNovelAI(
         const dirPayload = await resolveDirectorRefPayloadForModel(req.actualModel, req.boundRefImageIds, cfg);
         if (dirPayload) {
           const { count, ...dirFields } = dirPayload;
+          charRefCount = count || 0;
           Object.assign(req.directBody.parameters, dirFields);
           runtimeNotes.push(`人物参考 ${count} 张`);
         }
@@ -843,8 +853,16 @@ export function generateImageWithNovelAI(
           width: req.width,
           height: req.height,
           steps: req.steps,
+          scale: req.scale,
+          cfgRescale: req.cfgRescale,
+          sampler: req.sampler,
+          noiseSchedule: req.noiseSchedule,
           seed: req.seed,
           styleName: req.styleName,
+          ucpPreset: req.ucpPreset,
+          aqtEnabled: req.aqtEnabled,
+          vibeCount,
+          charRefCount,
           resolvedPrompt: req.finalPrompt,
           negativePrompt: req.negativePrompt,
           rawTag: storageKeyTag,
@@ -1059,7 +1077,12 @@ export function inpaintImageWithNovelAI({
           width: inpaintReq.width,
           height: inpaintReq.height,
           steps: inpaintReq.req.steps,
+          scale: inpaintReq.req.scale,
+          cfgRescale: inpaintReq.req.cfgRescale,
+          sampler: inpaintReq.req.sampler,
+          noiseSchedule: inpaintReq.req.noiseSchedule,
           seed: inpaintReq.seed,
+          strength: inpaintReq.strength,
           styleName: inpaintReq.req.styleName,
           resolvedPrompt: inpaintReq.req.finalPrompt,
           negativePrompt: inpaintReq.req.negativePrompt,

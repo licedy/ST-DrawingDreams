@@ -565,28 +565,85 @@ export async function exportVibeItemAsFile(vibeItem) {
 }
 
 /**
- * 从旧版 st-chatu8 配置继承 Vibe 预设与组合（只读复用 chatu8_config_images 中的原数据，绝不改动旧版）
+ * 确保 references.vibeGroups 与 activeVibeGroupId 结构完整，自动兼容旧平铺 vibes 数组
+ */
+export function ensureVibeGroups(cfg = getConfig()) {
+  if (!cfg.references || typeof cfg.references !== 'object') {
+    cfg.references = {
+      vibeEnabled: false,
+      normalizeStrength: true,
+      activeVibeGroupId: '默认分组',
+      vibeGroups: {},
+      vibes: [],
+      charRefEnabled: false,
+      charRefs: [],
+    };
+  }
+  const ref = cfg.references;
+  if (!ref.vibeGroups || typeof ref.vibeGroups !== 'object') {
+    ref.vibeGroups = {};
+  }
+
+  // 若旧版/早期配置里有平铺 vibes，平滑迁移进默认分组
+  if (Array.isArray(ref.vibes) && ref.vibes.length > 0) {
+    if (!ref.vibeGroups['默认分组']) {
+      ref.vibeGroups['默认分组'] = { name: '默认分组', vibes: [] };
+    }
+    const target = ref.vibeGroups['默认分组'].vibes;
+    const seen = new Set(target.map((v) => v?.id).filter(Boolean));
+    for (const v of ref.vibes) {
+      if (v && typeof v === 'object' && (!v.id || !seen.has(v.id))) {
+        target.push(v);
+        if (v.id) seen.add(v.id);
+      }
+    }
+    ref.vibes = [];
+  }
+
+  // 清洗每个分组的结构
+  for (const [k, grp] of Object.entries(ref.vibeGroups)) {
+    if (!grp || typeof grp !== 'object') {
+      delete ref.vibeGroups[k];
+      continue;
+    }
+    if (!grp.name) grp.name = k;
+    if (!Array.isArray(grp.vibes)) grp.vibes = [];
+  }
+
+  if (Object.keys(ref.vibeGroups).length === 0) {
+    ref.vibeGroups['默认分组'] = { name: '默认分组', vibes: [] };
+  }
+
+  if (!ref.activeVibeGroupId || !ref.vibeGroups[ref.activeVibeGroupId]) {
+    ref.activeVibeGroupId = Object.keys(ref.vibeGroups)[0];
+  }
+
+  const activeGroupId = ref.activeVibeGroupId;
+  const activeGroup = ref.vibeGroups[activeGroupId];
+  return { groups: ref.vibeGroups, activeGroupId, activeGroup };
+}
+
+/**
+ * 获取当前激活分组的 Vibe 列表
+ */
+export function getActiveVibeList(cfg = getConfig()) {
+  return ensureVibeGroups(cfg).activeGroup.vibes;
+}
+
+/**
+ * 从旧版 st-chatu8 配置继承 Vibe 分组与预设（完整保留分组结构，只读复用 chatu8_config_images，绝不改动旧版）
  */
 export function importLegacyVibes(legacy, cfg = getConfig()) {
   if (!legacy || typeof legacy !== 'object') {
-    return { importedCount: 0, activeCount: 0 };
+    return { importedCount: 0, groupCount: 0, activeCount: 0 };
   }
-  if (!cfg.references || typeof cfg.references !== 'object') {
-    cfg.references = { vibeEnabled: false, normalizeStrength: true, vibes: [], charRefEnabled: false, charRefs: [] };
-  }
-  if (!Array.isArray(cfg.references.vibes)) {
-    cfg.references.vibes = [];
-  }
+  const { groups: targetGroups } = ensureVibeGroups(cfg);
 
   const presets = legacy.vibePresets && typeof legacy.vibePresets === 'object' ? legacy.vibePresets : {};
-  const groups = legacy.vibeGroups && typeof legacy.vibeGroups === 'object' ? legacy.vibeGroups : {};
-  const activeGroupId = String(legacy.vibeGroupId || '');
+  const legacyGroups = legacy.vibeGroups && typeof legacy.vibeGroups === 'object' ? legacy.vibeGroups : {};
+  const legacyActiveGroupId = String(legacy.vibeGroupId || '');
 
-  const existingVibeDataIds = new Set(cfg.references.vibes.map((v) => v?.vibeDataId).filter(Boolean));
-  const existingImageIds = new Set(cfg.references.vibes.map((v) => v?.imageId).filter(Boolean));
-  const existingLegacyKeys = new Set(cfg.references.vibes.map((v) => v?.legacyKey).filter(Boolean));
-
-  const pushLegacyVibe = ({
+  const makeVibeItem = ({
     name,
     vibeDataId = '',
     imageId = '',
@@ -594,14 +651,10 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
     model = '',
     strength = 0.6,
     infoExtracted = 1,
-    enabled = false,
+    enabled = true,
     legacyKey = '',
+    idxSeed = 0,
   }) => {
-    if (!vibeDataId && !imageId) return false;
-    if (vibeDataId && existingVibeDataIds.has(vibeDataId)) return false;
-    if (!vibeDataId && imageId && existingImageIds.has(imageId)) return false;
-    if (legacyKey && existingLegacyKeys.has(legacyKey)) return false;
-
     const encKey = model ? getVibeEncodingKeyForModel(model) : '';
     const encodings = {};
     const availableModels = [];
@@ -609,14 +662,13 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
       encodings[encKey] = vibeDataId;
       availableModels.push(encKey);
     }
-
     const smallThumb =
       typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') && thumbnail.length <= 28000
         ? thumbnail
         : '';
 
-    cfg.references.vibes.push({
-      id: `vibe_legacy_${Date.now()}_${cfg.references.vibes.length}_${Math.random().toString(36).slice(2, 5)}`,
+    return {
+      id: `vibe_legacy_${Date.now()}_${idxSeed}_${Math.random().toString(36).slice(2, 5)}`,
       name: String(name || '旧版 Vibe').slice(0, 28),
       imageId: String(imageId || ''),
       vibeDataId: String(vibeDataId || ''),
@@ -628,70 +680,72 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
       availableModels,
       source: 'legacy',
       legacyKey,
-    });
+    };
+  };
 
-    if (vibeDataId) existingVibeDataIds.add(vibeDataId);
-    if (imageId) existingImageIds.add(imageId);
-    if (legacyKey) existingLegacyKeys.add(legacyKey);
+  const pushToGroup = (groupName, itemData) => {
+    if (!itemData.vibeDataId && !itemData.imageId) return false;
+    const cleanGroupName = String(groupName || '默认分组').trim() || '默认分组';
+    if (!targetGroups[cleanGroupName]) {
+      targetGroups[cleanGroupName] = { name: cleanGroupName, vibes: [] };
+    }
+    const list = targetGroups[cleanGroupName].vibes;
+    const dup = list.some(
+      (v) =>
+        (itemData.legacyKey && v.legacyKey === itemData.legacyKey) ||
+        (itemData.vibeDataId && v.vibeDataId === itemData.vibeDataId) ||
+        (!itemData.vibeDataId && itemData.imageId && v.imageId === itemData.imageId)
+    );
+    if (dup) return false;
+    list.push(makeVibeItem({ ...itemData, idxSeed: list.length }));
     return true;
   };
 
   let importedCount = 0;
-  let activeCount = 0;
+  let importedGroupNames = new Set();
+  const importedPresetKeys = new Set();
+  let resolvedActiveGroupName = '';
 
-  // 1) 先导入当前激活的 Vibe 组合（默认勾选启用）
-  const activeGroup = activeGroupId && groups[activeGroupId] ? groups[activeGroupId] : null;
-  if (activeGroup && Array.isArray(activeGroup.vibes)) {
-    activeGroup.vibes.forEach((gv, idx) => {
-      if (!gv || typeof gv !== 'object') return;
-      const presetRef = gv.presetName && presets[gv.presetName] ? presets[gv.presetName] : null;
-      const ok = pushLegacyVibe({
-        name: gv.name || gv.presetName || `${activeGroup.name || activeGroupId} #${idx + 1}`,
-        vibeDataId: gv.vibeDataId || presetRef?.vibeDataId || '',
-        imageId: gv.imageId || presetRef?.imageId || '',
-        thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
-        model: gv.model || presetRef?.model || legacy.novelaimode || '',
-        strength: gv.strength ?? presetRef?.strength ?? 0.6,
-        infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
-        enabled: true,
-        legacyKey: `group:${activeGroupId}:${idx}`,
-      });
-      if (ok) {
-        importedCount++;
-        activeCount++;
-      }
-    });
-  }
-
-  // 2) 再导入其他组合中的 Vibe
-  for (const [gName, grp] of Object.entries(groups)) {
-    if (gName === activeGroupId || !grp || !Array.isArray(grp.vibes)) continue;
+  // 1) 按原分组完整继承 legacy.vibeGroups
+  for (const [gKey, grp] of Object.entries(legacyGroups)) {
+    if (!grp || !Array.isArray(grp.vibes) || grp.vibes.length === 0) continue;
+    const groupTitle = String(grp.name || gKey || '').trim() || gKey;
+    let addedInGroup = 0;
     grp.vibes.forEach((gv, idx) => {
       if (!gv || typeof gv !== 'object') return;
       const presetRef = gv.presetName && presets[gv.presetName] ? presets[gv.presetName] : null;
-      const ok = pushLegacyVibe({
-        name: gv.name || gv.presetName || `${grp.name || gName} #${idx + 1}`,
+      const ok = pushToGroup(groupTitle, {
+        name: gv.name || gv.presetName || `${groupTitle} #${idx + 1}`,
         vibeDataId: gv.vibeDataId || presetRef?.vibeDataId || '',
         imageId: gv.imageId || presetRef?.imageId || '',
         thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
         model: gv.model || presetRef?.model || legacy.novelaimode || '',
         strength: gv.strength ?? presetRef?.strength ?? 0.6,
         infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
-        enabled: activeCount === 0,
-        legacyKey: `group:${gName}:${idx}`,
+        enabled: gv.enabled !== false,
+        legacyKey: `group:${gKey}:${idx}`,
       });
       if (ok) {
         importedCount++;
-        if (activeCount === 0) activeCount++;
+        addedInGroup++;
       }
+      if (gv.presetName) importedPresetKeys.add(gv.presetName);
+      if (gv.vibeDataId) importedPresetKeys.add(`vd:${gv.vibeDataId}`);
     });
+    if (addedInGroup > 0) importedGroupNames.add(groupTitle);
+    if (gKey === legacyActiveGroupId && targetGroups[groupTitle]) {
+      resolvedActiveGroupName = groupTitle;
+    }
   }
 
-  // 3) 最后导入独立的 vibePresets（如未被组合涵盖）
+  // 2) 导入未被分组涵盖的独立 vibePresets
+  const standaloneGroupName = Object.keys(legacyGroups).length > 0 ? '旧版预设' : '默认分组';
   for (const [pName, preset] of Object.entries(presets)) {
     if (!preset || typeof preset !== 'object') continue;
-    const enableThis = activeCount === 0;
-    const ok = pushLegacyVibe({
+    if (importedPresetKeys.has(pName) || (preset.vibeDataId && importedPresetKeys.has(`vd:${preset.vibeDataId}`))) {
+      continue;
+    }
+    const ok = pushToGroup(standaloneGroupName, {
       name: preset.name || pName,
       vibeDataId: preset.vibeDataId || '',
       imageId: preset.imageId || '',
@@ -699,20 +753,32 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
       model: preset.model || legacy.novelaimode || '',
       strength: preset.strength ?? 0.6,
       infoExtracted: preset.infoExtract ?? preset.infoExtracted ?? 1,
-      enabled: enableThis,
+      enabled: true,
       legacyKey: `preset:${pName}`,
     });
     if (ok) {
       importedCount++;
-      if (enableThis) activeCount++;
+      importedGroupNames.add(standaloneGroupName);
     }
   }
 
+  // 自动切换到旧版当前激活的分组（或第一个有数据的分组）
+  if (resolvedActiveGroupName && targetGroups[resolvedActiveGroupName]) {
+    cfg.references.activeVibeGroupId = resolvedActiveGroupName;
+  } else if (
+    targetGroups[cfg.references.activeVibeGroupId]?.vibes?.length === 0 &&
+    importedGroupNames.size > 0
+  ) {
+    cfg.references.activeVibeGroupId = Array.from(importedGroupNames)[0];
+  }
+
+  const activeList = getActiveVibeList(cfg);
+  const activeCount = activeList.filter((v) => v && v.enabled !== false).length;
   if (activeCount > 0 && (legacy.enableVibeTransfer || legacy.vibeGroupId || Object.keys(presets).length > 0)) {
     cfg.references.vibeEnabled = true;
   }
 
-  return { importedCount, activeCount };
+  return { importedCount, groupCount: importedGroupNames.size, activeCount };
 }
 
 function getNaiEndpoint(cfg, path) {
@@ -822,7 +888,7 @@ export async function encodeVibeWithNovelAI({
 export async function resolveVibePayloadForModel(actualModel, cfg = getConfig()) {
   const refCfg = cfg.references || {};
   if (!refCfg.vibeEnabled) return null;
-  const activeVibes = (refCfg.vibes || []).filter(
+  const activeVibes = getActiveVibeList(cfg).filter(
     (v) => v && v.enabled !== false && (v.vibeDataId || v.imageId || (v.encodings && Object.keys(v.encodings).length > 0))
   );
   if (activeVibes.length === 0) return null;

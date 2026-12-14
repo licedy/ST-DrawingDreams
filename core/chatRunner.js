@@ -14,6 +14,8 @@ import {
   computeTagMd5,
   getCachedImageByTag,
   setActiveImageIndex,
+  findCachedEntryBySrc,
+  loadLegacyStegoStorage,
 } from './storage.js';
 import { generateImageWithNovelAI, isTagGenerating } from './novelai.js';
 import { findProtectedTagRanges, stripProtectedTagBlocks } from './cleaner.js';
@@ -131,9 +133,46 @@ const SLOT_INLINE_CSS = `
   padding: 0;
 }
 .hm-img-kebab:hover { background: rgba(16,18,26,0.82); }
+.hm-img-pager-btn {
+  position: absolute;
+  bottom: 8px;
+  z-index: 4;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.22);
+  background: rgba(16,18,26,0.52);
+  color: #ffffff;
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.hm-img-pager-btn:hover { background: rgba(16,18,26,0.82); }
+.hm-img-pager-btn.is-prev { left: 8px; }
+.hm-img-pager-btn.is-next { right: 8px; }
+.hm-img-page-badge {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(255,255,255,0.18);
+  background: rgba(16,18,26,0.52);
+  color: #ffffff;
+  font-size: 11px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
 .hm-img-loading-badge {
   position: absolute;
-  left: 10px;
+  left: 50%;
+  transform: translateX(-50%);
   bottom: 10px;
   padding: 5px 10px;
   border-radius: 8px;
@@ -611,6 +650,50 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
 
   frame.append(img, kebabBtn);
 
+  // 多张历史图时：角落轻量左右翻页箭头 + 当前页码角标（不遮挡主体）
+  if (cached.total > 1) {
+    const pageBadge = doc.createElement('span');
+    pageBadge.className = 'hm-img-page-badge';
+    pageBadge.textContent = `${cached.index + 1}/${cached.total}`;
+    pageBadge.title = `第 ${cached.index + 1} 页，共 ${cached.total} 页`;
+
+    const bindPagerBtn = (btn, delta) => {
+      ['pointerdown', 'mousedown', 'touchstart'].forEach((evt) => {
+        btn.addEventListener(evt, (e) => {
+          e.stopPropagation();
+          suppressImgClickUntil = Date.now() + 500;
+        });
+      });
+      btn.addEventListener('click', async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        suppressImgClickUntil = Date.now() + 500;
+        const next = await setActiveImageIndex(md5Key, cached.index + delta);
+        if (next) {
+          renderSlotContent(wrapEl, tag, md5Key, next);
+        }
+      });
+    };
+
+    const prevBtn = doc.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'hm-img-pager-btn is-prev';
+    prevBtn.title = '上一张';
+    prevBtn.setAttribute('aria-label', '上一张');
+    prevBtn.textContent = '‹';
+    bindPagerBtn(prevBtn, -1);
+
+    const nextBtn = doc.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'hm-img-pager-btn is-next';
+    nextBtn.title = '下一张';
+    nextBtn.setAttribute('aria-label', '下一张');
+    nextBtn.textContent = '›';
+    bindPagerBtn(nextBtn, 1);
+
+    frame.append(pageBadge, prevBtn, nextBtn);
+  }
+
   if (isLoading) {
     const badge = doc.createElement('div');
     badge.className = 'hm-img-loading-badge';
@@ -891,6 +974,149 @@ function mountExternalBarIfNeeded(mesEl) {
 }
 
 /**
+ * 兼容挂载旧版 st-chatu8 存于 chat[mesId].extra.images[swipeKey] 的非内联老图
+ */
+function mountLegacyExtraImagesForMessage(mesEl) {
+  const mesRoot = mesEl.closest?.('.mes');
+  const mesIdStr = mesRoot?.getAttribute?.('mesid');
+  if (mesIdStr === null || mesIdStr === undefined || mesIdStr === '') return;
+  const mesId = Number(mesIdStr);
+  if (!Number.isFinite(mesId)) return;
+
+  const ctx = getStContext();
+  const msg = Array.isArray(ctx.chat) ? ctx.chat[mesId] : null;
+  const extraImages = msg?.extra?.images;
+  if (!extraImages || typeof extraImages !== 'object') return;
+
+  const swipeKey = String(msg.swipe_id ?? 0);
+  const list = Array.isArray(extraImages[swipeKey])
+    ? extraImages[swipeKey]
+    : Array.isArray(extraImages['0'])
+      ? extraImages['0']
+      : null;
+  if (!list || list.length === 0) return;
+
+  const doc = mesEl.ownerDocument || document;
+  const cfg = getConfig();
+
+  for (const item of list) {
+    const rawTag = typeof item === 'string' ? item : item?.tag || '';
+    const normalizedTag = normalizeTagForKey(rawTag);
+    if (!normalizedTag) continue;
+    const md5Key = computeTagMd5(normalizedTag);
+    if (mesEl.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`)) continue;
+
+    const wrap = doc.createElement('div');
+    wrap.className = 'hm-slot-wrap';
+    wrap.dataset.hmTag = normalizedTag;
+    wrap.dataset.hmMd5 = md5Key;
+    wrap.dataset.hmLegacyExtra = '1';
+    applyDisplayPrefsToSlot(wrap, cfg);
+
+    const card = doc.createElement('div');
+    card.className = 'hm-slot-card';
+    card.dataset.scale = String(cfg.general.imageScale || '100');
+    wrap.appendChild(card);
+
+    const bar = mesEl.querySelector('.hm-ext-bar');
+    if (bar) mesEl.insertBefore(wrap, bar);
+    else mesEl.appendChild(wrap);
+
+    hydrateSlot(wrap);
+  }
+}
+
+/**
+ * 兼容接管旧聊天里直接渲染出来的 <img>（例如旧版插件残留、Markdown 图片、未包在 .hm-slot-wrap 内的老图）
+ * 让所有老图同样支持单击打开单张图片控制台、双击重新生成
+ */
+function enhanceStandaloneChatImages(rootEl) {
+  if (!rootEl) return;
+  const imgs = rootEl.querySelectorAll('img');
+  imgs.forEach((img) => {
+    if (!img || img.dataset.hmStandaloneBound === '1') return;
+    if (img.closest('.hm-slot-wrap, .avatar, .mesAvatarWrapper, .hm-panel-shell')) return;
+    if (img.classList.contains('avatar') || img.classList.contains('emoji')) return;
+    const src = img.currentSrc || img.getAttribute('src') || '';
+    if (!src) return;
+    // 跳过小表情/小图标（若已加载完成）
+    if (img.complete && img.naturalWidth > 0 && img.naturalWidth < 90 && img.naturalHeight < 90) {
+      return;
+    }
+
+    img.dataset.hmStandaloneBound = '1';
+    img.style.cursor = 'zoom-in';
+
+    let clickTimer = null;
+    img.addEventListener('click', (e) => {
+      if (Date.now() < suppressImgClickUntil || activePopMenu) return;
+      const latestCfg = getConfig();
+      if (!latestCfg.general.clickToPreview) return;
+      e.stopPropagation();
+      if (clickTimer) clearTimeout(clickTimer);
+      const delay = latestCfg.general.dblClickRegen ? 230 : 0;
+      clickTimer = setTimeout(async () => {
+        clickTimer = null;
+        if (Date.now() < suppressImgClickUntil || activePopMenu) return;
+        const currentSrc = img.currentSrc || img.src || '';
+        const hit = await findCachedEntryBySrc(currentSrc).catch(() => null);
+        const fallbackTag =
+          hit?.rawTag ||
+          img.dataset.tag ||
+          img.getAttribute('data-tag') ||
+          img.getAttribute('data-prompt') ||
+          '';
+        if (typeof onPreviewRequest === 'function') {
+          onPreviewRequest({
+            src: currentSrc,
+            rawTag: fallbackTag,
+            md5: hit?.md5 || '',
+            entry: hit || null,
+            index: hit?.index ?? 0,
+            total: hit?.total ?? 1,
+          });
+        }
+      }, delay);
+    });
+
+    img.addEventListener('dblclick', async (e) => {
+      if (Date.now() < suppressImgClickUntil || activePopMenu) return;
+      const latestCfg = getConfig();
+      if (!latestCfg.general.dblClickRegen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (clickTimer) {
+        clearTimeout(clickTimer);
+        clickTimer = null;
+      }
+      const currentSrc = img.currentSrc || img.src || '';
+      const hit = await findCachedEntryBySrc(currentSrc).catch(() => null);
+      const foundTag =
+        hit?.rawTag ||
+        img.dataset.tag ||
+        img.getAttribute('data-tag') ||
+        img.getAttribute('data-prompt') ||
+        '';
+      if (!foundTag) {
+        notify('这张老图没有关联到生图 Tag，请单击打开控制台查看原图参数后再重画', 'info');
+        return;
+      }
+      try {
+        notify('正在按原 Tag 重新绘制...', 'info');
+        const mesText = (img.closest('.mes_text')?.innerText || '').trim();
+        const res = await generateImageWithNovelAI(foundTag, { messageText: mesText });
+        if (res?.src) {
+          img.src = res.src;
+          notify(`重绘完成（耗时 ${res.durationSec} 秒）`, 'success');
+        }
+      } catch (err) {
+        notify(err?.message || '重绘失败', 'error');
+      }
+    });
+  });
+}
+
+/**
  * 扫描页面所有 .mes_text 与同源 iframe
  */
 export async function scanAllMessages() {
@@ -900,7 +1126,9 @@ export async function scanAllMessages() {
   const mesList = document.querySelectorAll('.mes_text');
   for (const el of mesList) {
     await scanElementForImageTags(el);
+    mountLegacyExtraImagesForMessage(el);
     mountExternalBarIfNeeded(el);
+    enhanceStandaloneChatImages(el);
   }
 
   const iframes = document.querySelectorAll('iframe');
@@ -911,6 +1139,7 @@ export async function scanAllMessages() {
       const rect = iframe.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
       await scanElementForImageTags(iframeDoc.body);
+      enhanceStandaloneChatImages(iframeDoc.body);
     } catch {
       // 跨域 iframe 静默跳过
     }
@@ -989,7 +1218,9 @@ export function startChatRunner() {
     eventSource.on(eventTypes.CHAT_CHANGED, () => {
       pregenTriggeredMd5.clear();
       closeActiveImageMenu();
-      scheduleScan();
+      loadLegacyStegoStorage()
+        .then(() => scheduleScan())
+        .catch(() => scheduleScan());
     });
     if (eventTypes.STREAM_TOKEN_RECEIVED) {
       eventSource.on(eventTypes.STREAM_TOKEN_RECEIVED, (text) => {

@@ -187,10 +187,102 @@ export async function setIdbMetadata(metadata) {
   await idbPut({ id: IDB_METADATA_KEY, shuju: JSON.stringify(metadata) });
 }
 
+const LEGACY_STEGO_FOLDER = 'chatu8List';
+const LEGACY_STEGO_FILENAME = '图片缓存列表';
+
+let legacyStegoCache = null;
+let legacyStegoLoaded = false;
+let legacyStegoPromise = null;
+
+function decodeLegacyStegoPayload(rawText) {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    // 继续尝试伪装 PNG base64 解码（与原版 ImageSteganography.decode 一致）
+  }
+  try {
+    let b64 = trimmed;
+    if (b64.startsWith('data:')) {
+      const idx = b64.indexOf(',');
+      if (idx !== -1) b64 = b64.slice(idx + 1);
+    }
+    const bytes = base64ToUint8(b64);
+    const jsonStr = new TextDecoder('utf-8').decode(bytes);
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 兼容加载旧版 st-chatu8 保存在酒馆服务端的隐写索引（user/images/chatu8List/图片缓存列表.png）
+ * 仅只读拉取并缓存于内存，解决停用旧版插件后历史服务端缓存图不显示、不在图库中的问题
+ */
+export async function loadLegacyStegoStorage(forceReload = false) {
+  if (legacyStegoLoaded && !forceReload) return legacyStegoCache || {};
+  if (legacyStegoPromise && !forceReload) return legacyStegoPromise;
+
+  legacyStegoPromise = (async () => {
+    try {
+      if (typeof fetch !== 'function') {
+        legacyStegoLoaded = true;
+        return legacyStegoCache || {};
+      }
+      const ctx = getStContext();
+      const url = `/user/images/${encodeURIComponent(LEGACY_STEGO_FOLDER)}/${encodeURIComponent(LEGACY_STEGO_FILENAME)}.png`;
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: ctx.getRequestHeaders(),
+      });
+      if (resp.ok) {
+        const text = await resp.text();
+        const decoded = decodeLegacyStegoPayload(text);
+        if (decoded) {
+          legacyStegoCache = decoded;
+        }
+      }
+    } catch {
+      // 非酒馆环境或未启用旧版酒馆存图时静默跳过
+    } finally {
+      legacyStegoLoaded = true;
+      legacyStegoPromise = null;
+    }
+    return legacyStegoCache || {};
+  })();
+
+  return legacyStegoPromise;
+}
+
 function getLegacyServerStorage() {
   const ctx = getStContext();
-  const s = ctx.extensionSettings?.[LEGACY_EXTENSION_ID]?.jiuguanStorage;
-  return s && typeof s === 'object' ? s : {};
+  const fromSettings = ctx.extensionSettings?.[LEGACY_EXTENSION_ID]?.jiuguanStorage;
+  const s1 = fromSettings && typeof fromSettings === 'object' ? fromSettings : null;
+  const s2 = legacyStegoCache && typeof legacyStegoCache === 'object' ? legacyStegoCache : null;
+  if (!s1 && !s2) return {};
+  if (!s2) return s1;
+  if (!s1) return s2;
+  // 合并两份旧版索引（同名 MD5 合并图片列表，避免丢旧图）
+  const merged = { ...s2 };
+  for (const [md5Key, group] of Object.entries(s1)) {
+    if (!merged[md5Key]) {
+      merged[md5Key] = group;
+    } else if (group && Array.isArray(group.images)) {
+      const existing = Array.isArray(merged[md5Key].images) ? merged[md5Key].images : [];
+      const seen = new Set(existing.map((x) => x?.uuid || x?.path));
+      const extra = group.images.filter((x) => x && !seen.has(x.uuid || x.path));
+      merged[md5Key] = {
+        ...merged[md5Key],
+        ...group,
+        images: [...existing, ...extra],
+      };
+    }
+  }
+  return merged;
 }
 
 function getHuimengServerStorage() {
@@ -431,9 +523,12 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
     console.warn('[绘梦] 生成缩略图失败:', e);
   }
 
+  const ctxForChar = getStContext();
+  const curCharName = ctxForChar.currentCharacterName ? ctxForChar.currentCharacterName() : '';
   const enrichedGenParams = {
     ...(genParams || {}),
     rawTag,
+    characterName: genParams?.characterName || curCharName || '',
   };
 
   // 模式 A：存到酒馆服务端
@@ -762,6 +857,146 @@ export async function pruneCacheOlderThanDays(days) {
   }
 
   return removedCount;
+}
+
+/**
+ * 收集当前打开聊天中所有被引用的图片 MD5（扫描 DOM 槽位 + SillyTavern context.chat 原文与 extra.images）
+ */
+export function getCurrentChatMd5Set() {
+  const md5Set = new Set();
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll('.hm-slot-wrap[data-hm-md5]').forEach((el) => {
+      if (el.dataset.hmMd5) md5Set.add(el.dataset.hmMd5);
+    });
+  }
+
+  try {
+    const ctx = getStContext();
+    const cfg = getConfig();
+    const startTag = cfg.general?.startTag || 'image###';
+    const endTag = cfg.general?.endTag || '###';
+    const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = startTag && endTag ? new RegExp(`${esc(startTag)}([\\s\\S]*?)${esc(endTag)}`, 'g') : null;
+    const chatArr = Array.isArray(ctx.chat) ? ctx.chat : [];
+
+    for (const msg of chatArr) {
+      if (!msg || typeof msg !== 'object') continue;
+      const texts = [];
+      if (typeof msg.mes === 'string') texts.push(msg.mes);
+      if (Array.isArray(msg.swipes)) {
+        msg.swipes.forEach((s) => {
+          if (typeof s === 'string') texts.push(s);
+        });
+      }
+      if (regex) {
+        for (const t of texts) {
+          if (!t.includes(startTag)) continue;
+          regex.lastIndex = 0;
+          let m;
+          while ((m = regex.exec(t)) !== null) {
+            const norm = normalizeTagForKey(m[1]);
+            if (norm) md5Set.add(computeTagMd5(norm));
+          }
+        }
+      }
+      if (msg.extra && msg.extra.images && typeof msg.extra.images === 'object') {
+        for (const list of Object.values(msg.extra.images)) {
+          if (!Array.isArray(list)) continue;
+          for (const item of list) {
+            const raw = typeof item === 'string' ? item : item?.tag;
+            if (raw) {
+              const norm = normalizeTagForKey(raw);
+              if (norm) md5Set.add(computeTagMd5(norm));
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // 忽略读取异常
+  }
+
+  return md5Set;
+}
+
+/**
+ * 筛选属于当前角色的图片（当前聊天引用 MD5 / genParams.characterName / 服务端路径含角色名）
+ */
+export function filterItemsByCurrentCharacter(items) {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const ctx = getStContext();
+  const charName = (ctx.currentCharacterName ? ctx.currentCharacterName() : '').trim();
+  const chatMd5s = getCurrentChatMd5Set();
+  const lowerChar = charName.toLowerCase();
+  const encodedChar = charName ? encodeURIComponent(charName).toLowerCase() : '';
+
+  return items.filter((item) => {
+    if (!item) return false;
+    if (item.md5 && chatMd5s.has(item.md5)) return true;
+    if (lowerChar) {
+      const savedChar = String(item.genParams?.characterName || '').trim().toLowerCase();
+      if (savedChar && savedChar === lowerChar) return true;
+      const pathLower = String(item.path || '').toLowerCase();
+      if (
+        pathLower &&
+        (pathLower.includes(`/${lowerChar}/`) || (encodedChar && pathLower.includes(`/${encodedChar}/`)))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+/**
+ * 根据图片 src URL 反查图库缓存条目（用于让聊天里已直接渲染的旧 <img> 也能关联参数与重绘）
+ */
+export async function findCachedEntryBySrc(src) {
+  if (!src || typeof src !== 'string' || src.startsWith('data:')) return null;
+  let targetPath = src;
+  try {
+    targetPath = decodeURIComponent(new URL(src, window.location.origin).pathname);
+  } catch {
+    targetPath = src;
+  }
+  const normalizedTarget = targetPath.replace(/^\/+/, '');
+  const items = await listAllCachedImages();
+  for (const item of items) {
+    const p = String(item.path || '').replace(/^\/+/, '');
+    if (!p) continue;
+    let decodedP = p;
+    try {
+      decodedP = decodeURIComponent(p);
+    } catch {
+      // 保持原样
+    }
+    if (p === normalizedTarget || decodedP === normalizedTarget || normalizedTarget.endsWith(decodedP)) {
+      return item;
+    }
+  }
+  return null;
+}
+
+/**
+ * 批量删除选中的缓存图片（自动跳过只读旧版服务端索引条目）
+ */
+export async function deleteCachedImagesBatch(items) {
+  let deletedCount = 0;
+  let skippedLegacyCount = 0;
+  for (const item of items || []) {
+    if (!item) continue;
+    if (item.source === 'legacy-server') {
+      skippedLegacyCount++;
+      continue;
+    }
+    try {
+      const ok = await deleteCachedImage(item);
+      if (ok) deletedCount++;
+    } catch {
+      skippedLegacyCount++;
+    }
+  }
+  return { deletedCount, skippedLegacyCount };
 }
 
 export function formatBytes(bytes) {

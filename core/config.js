@@ -75,11 +75,13 @@ export function createDefaultConfig() {
           fixedPrompt: '',
           fixedPromptEnd: '',
           negativePrompt: '',
+          previewImageId: '',
         },
         '日系赛璐璐': {
           fixedPrompt: 'anime coloring, crisp lineart, vibrant lighting',
           fixedPromptEnd: 'detailed background, cinematic composition',
           negativePrompt: '3d, realistic, blurry background',
+          previewImageId: '',
         },
       },
       replacements: [
@@ -96,11 +98,15 @@ export function createDefaultConfig() {
       enabled: false,
       rules: [], // { id, enabled, keyword, action, value, removeKeyword }
     },
-    // 参考图工坊（画风参考 Vibe + 人物长相参考 NAI v4.5/v5）
+    // 参考图工坊（画风参考 Vibe 分组方案 + 人物长相参考 NAI v4.5/v5）
     references: {
       vibeEnabled: false,
-      normalizeStrength: false,
-      vibes: [], // { id, name, imageId, enabled, strength, infoExtracted, encodings: {} }
+      normalizeStrength: true,
+      activeVibeGroupId: '默认分组',
+      vibeGroups: {
+        '默认分组': { name: '默认分组', vibes: [] },
+      },
+      vibes: [], // 兼容旧平铺结构，会自动迁入默认分组
       charRefEnabled: false,
       charRefs: [], // { id, name, imageId, enabled, strength, type, preferSameOutfit }
     },
@@ -159,7 +165,8 @@ function deepMergeDefaults(defaults, saved) {
       key === 'presets' ||
       key === 'serverStorage' ||
       key === 'selectedWorlds' ||
-      key === 'selectedEntries'
+      key === 'selectedEntries' ||
+      key === 'vibeGroups'
     ) {
       out[key] = isPlainObject(sv) ? { ...sv } : (isPlainObject(dv) ? { ...dv } : {});
     } else if (isPlainObject(dv) && isPlainObject(sv)) {
@@ -211,6 +218,25 @@ export function getConfig() {
     }
     if (!Array.isArray(merged.styles.replacements)) merged.styles.replacements = [];
     if (!Array.isArray(merged.logs)) merged.logs = [];
+
+    // 确保 Vibe 分组结构完整，并将旧平铺 vibes 自动迁入默认分组
+    if (!isPlainObject(merged.references.vibeGroups) || Object.keys(merged.references.vibeGroups).length === 0) {
+      merged.references.vibeGroups = {
+        '默认分组': { name: '默认分组', vibes: [] },
+      };
+    }
+    if (Array.isArray(merged.references.vibes) && merged.references.vibes.length > 0) {
+      const defGrp =
+        merged.references.vibeGroups['默认分组'] ||
+        merged.references.vibeGroups[Object.keys(merged.references.vibeGroups)[0]];
+      if (defGrp && Array.isArray(defGrp.vibes) && defGrp.vibes.length === 0) {
+        defGrp.vibes = merged.references.vibes.slice();
+      }
+      merged.references.vibes = [];
+    }
+    if (!merged.references.vibeGroups[merged.references.activeVibeGroupId]) {
+      merged.references.activeVibeGroupId = Object.keys(merged.references.vibeGroups)[0];
+    }
 
     Object.defineProperty(merged, '__huimengHydrated', {
       value: true,

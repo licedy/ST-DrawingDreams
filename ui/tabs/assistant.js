@@ -15,6 +15,7 @@ import {
   getConfiguredStripTags,
   cleanTextForAssistant,
 } from '../../core/cleaner.js';
+import { renderHelpBtn } from '../helpTip.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -58,13 +59,22 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     <!-- 模块 1：副 AI 接口配置 -->
     <section class="hm-section">
       <div class="hm-section-head">
-        <h3 class="hm-section-title">副 AI 写词接口（OpenAI 兼容）</h3>
+        <h3 class="hm-section-title">
+          副 AI 写词接口（OpenAI 兼容）
+          ${renderHelpBtn(
+            '支持任意 OpenAI 兼容中转站、DeepSeek、硅基流动、本地 Ollama 等。\n用于「非同层出图」自动读正文写英文提示词，以及「局部重绘」里把中文修改需求转成英文词。\n点数消耗：不消耗 NovelAI 点数（0 Anlas），仅消耗你这里填写的文本大模型 API 自身 Token 额度。',
+            '副 AI 写词与费用说明'
+          )}
+        </h3>
+      </div>
+
+      <div class="hm-cost-tag">
+        点数：副 AI 写词消耗 <b>0 NovelAI 点数</b>（仅消耗你自填的文本模型 API 额度）
       </div>
 
       <div class="hm-field">
         <label class="hm-label" for="hm-ai-url">接口地址（Base URL）</label>
         <input class="hm-input" id="hm-ai-url" value="${escapeHtml(aCfg.apiUrl)}" placeholder="https://api.openai.com/v1" />
-        <span class="hm-hint">支持任意 OpenAI 兼容中转站、DeepSeek、硅基流动、本地 Ollama 等。</span>
       </div>
 
       <div class="hm-field">
@@ -132,14 +142,19 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     <!-- 模块 2：酒馆世界书联动 -->
     <section class="hm-section">
       <div class="hm-section-head">
-        <h3 class="hm-section-title">酒馆世界书联动</h3>
+        <h3 class="hm-section-title">
+          酒馆世界书联动
+          ${renderHelpBtn(
+            '勾选要给副 AI 参考的世界书和条目，帮副 AI 准确理解世界观、服装与场景设定。\n点数消耗：0 NovelAI 点数（仅随副 AI 上下文发送）。',
+            '世界书联动说明'
+          )}
+        </h3>
         <button type="button" class="hm-btn hm-btn-sm" id="hm-wb-refresh">刷新列表</button>
       </div>
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
           <label class="hm-toggle-title" for="hm-wb-enabled">让副 AI 参考酒馆世界书设定</label>
-          <span class="hm-toggle-desc">只读取下方选中的世界书条目，帮副 AI 准确还原场景和设定</span>
         </div>
         <label class="hm-switch">
           <input type="checkbox" id="hm-wb-enabled" ${wbCfg.enabled ? 'checked' : ''} />
@@ -192,14 +207,19 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     <!-- 模块 3：正文清洗引擎 -->
     <section class="hm-section">
       <div class="hm-section-head">
-        <h3 class="hm-section-title">正文清洗与防误抓</h3>
+        <h3 class="hm-section-title">
+          正文清洗与防误抓
+          ${renderHelpBtn(
+            '同层出图时自动跳过思考链（<think>/<thinking>）与状态栏（<status>）防止误抓出图；非同层发给副 AI 前自动剥离 HTML 美化代码与代码块。\n点数消耗：0 点数（纯本地规则清洗）。',
+            '正文清洗说明'
+          )}
+        </h3>
         <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-reset-tags">恢复默认标签</button>
       </div>
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
           <label class="hm-toggle-title" for="hm-cl-enabled">启用正文清洗</label>
-          <span class="hm-toggle-desc">同层出图时跳过下方区块防误抓；非同层发给副 AI 前自动洗净杂项</span>
         </div>
         <label class="hm-switch">
           <input type="checkbox" id="hm-cl-enabled" ${clCfg.enabled !== false ? 'checked' : ''} />

@@ -7,12 +7,14 @@
 
 import { initStBridge } from './core/stBridge.js';
 import { getConfig, importFromLegacyChatu8 } from './core/config.js';
+import { loadLegacyStegoStorage } from './core/storage.js';
 import { startChatRunner, scanAllMessages, setChatRunnerCallbacks } from './core/chatRunner.js';
 import { createHuimengPanel, showToast } from './ui/panel.js';
 import { mountFab } from './ui/fab.js';
 import { syncHuimengTheme } from './ui/themeSync.js';
 import { openEditTagModal } from './ui/editModal.js';
 import { openInpaintModal } from './ui/inpaintModal.js';
+import { initGlobalHelpTips } from './ui/helpTip.js';
 
 const STYLE_LINK_ID = 'huimeng-main-stylesheet';
 
@@ -67,6 +69,7 @@ export async function bootstrapHuimeng(options = {}) {
   getConfig();
   ensureStylesheetLoaded();
   syncHuimengTheme();
+  initGlobalHelpTips();
 
   let fabApi = null;
   const panelApi = createHuimengPanel({
@@ -95,6 +98,11 @@ export async function bootstrapHuimeng(options = {}) {
   });
 
   startChatRunner();
+
+  // 启动时静默预载旧版 st-chatu8 酒馆服务端隐写缓存列表，加载完立即补扫一次正文
+  loadLegacyStegoStorage()
+    .then(() => scanAllMessages())
+    .catch(() => {});
 
   // 注册酒馆菜单按钮（带延迟重试，等待酒馆 UI 挂载完成）
   registerSillyTavernMenuButtons(() => panelApi.openPanel());

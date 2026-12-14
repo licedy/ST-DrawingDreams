@@ -10,6 +10,7 @@ import { getConfig } from '../core/config.js';
 import { inpaintImageWithNovelAI } from '../core/novelai.js';
 import { rewritePromptWithAssistant } from '../core/assistant.js';
 import { syncHuimengTheme } from './themeSync.js';
+import { renderHelpBtn } from './helpTip.js';
 
 let activeInpaintModal = null;
 let activeInpaintCleanup = null;
@@ -111,10 +112,19 @@ export async function openInpaintModal({
   backdrop.innerHTML = `
     <div class="hm-modal-card" role="dialog" aria-modal="true" aria-label="局部重绘">
       <div class="hm-modal-head">
-        <h3 class="hm-modal-title">局部重绘（手指涂抹要改的区域）</h3>
+        <h3 class="hm-modal-title">
+          局部重绘
+          ${renderHelpBtn(
+            '用手指或鼠标在图上涂抹想要修改的局部区域（红色遮罩），只重画涂抹区、保留其他区域不变。\n点数消耗：与普通出图一致 —— Opus 订阅在常规尺寸（≤1024×1024）且 ≤28 步时通常 0 点数（免费）；大尺寸、高步数或非 Opus 订阅消耗付费/订阅点数（Anlas）。\n若填写了中文修改需求且配置了副 AI，改词会消耗副 AI 自身的 API 额度。',
+            '局部重绘与点数说明'
+          )}
+        </h3>
         <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
       </div>
       <div class="hm-modal-body">
+        <div class="hm-cost-tag">
+          点数：Opus 常规尺寸（≤1024×1024 且 ≤28 步）<b>0 点数（免费）</b> · 超规格/非 Opus 消耗 <b>付费/订阅点数 (Anlas)</b>
+        </div>
         <div class="hm-inpaint-stage" id="hm-ip-stage">
           <div class="hm-inpaint-stack" id="hm-ip-stack">
             <canvas id="hm-ip-base"></canvas>

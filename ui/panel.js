@@ -24,16 +24,22 @@ import {
   NAI_SIZE_PRESETS,
   testNovelAIConnection,
 } from '../core/novelai.js';
+import { getStContext } from '../core/stBridge.js';
 import {
   listAllCachedImages,
   getStorageStats,
   resolveImageDataUrl,
   pruneCacheOlderThanDays,
   formatBytes,
+  loadLegacyStegoStorage,
+  filterItemsByCurrentCharacter,
+  deleteCachedImagesBatch,
 } from '../core/storage.js';
+import { saveConfigImage, getConfigImage, deleteConfigImage } from '../core/references.js';
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { openImageViewerModal } from './imageViewerModal.js';
+import { renderHelpBtn } from './helpTip.js';
 import { renderCharactersTab } from './tabs/characters.js';
 import { renderAssistantTab } from './tabs/assistant.js';
 import { renderStudioExtras } from './tabs/studioExtras.js';
@@ -79,15 +85,59 @@ function formatTime(ts) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+function compressPreviewFile(file, maxSide = 512) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const w = img.naturalWidth || img.width;
+          const h = img.naturalHeight || img.height;
+          if (!w || !h) return resolve(dataUrl);
+          const ratio = Math.min(1, maxSide / Math.max(w, h));
+          const tw = Math.max(1, Math.round(w * ratio));
+          const th = Math.max(1, Math.round(h * ratio));
+          const canvas = document.createElement('canvas');
+          canvas.width = tw;
+          canvas.height = th;
+          const ctx = canvas.getContext('2d');
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img, 0, 0, tw, th);
+          resolve(canvas.toDataURL('image/jpeg', 0.88));
+        } catch {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function getGalleryItemKey(item) {
+  if (!item) return '';
+  return `${item.source || 'db'}:${item.md5 || ''}:${item.uuid || item.path || item.date || ''}`;
+}
+
 export function createHuimengPanel({ mountTarget = null, embedded = false, onFabVisibilityChange = null } = {}) {
   let activeTab = 'general';
   let keyVisible = false;
   let connState = null; // { ok, text }
-  let inlineMode = null; // null | 'new-profile' | 'new-style' | 'confirm-prune' | 'confirm-clear-logs'
+  let inlineMode = null; // null | 'new-profile' | 'new-style' | 'confirm-prune' | 'confirm-batch-delete' | 'confirm-clear-logs'
   let pendingPruneDays = null;
   let galleryItems = [];
   let galleryStats = { totalCount: 0, dbCount: 0, serverCount: 0, legacyServerCount: 0, totalBytes: 0 };
   let galleryLoading = false;
+  let galleryFilter = 'all'; // 'all' | 'current'
+  let galleryPage = 1;
+  let galleryPageSize = 24;
+  let gallerySelectMode = false;
+  const selectedGalleryKeys = new Set();
 
   // 创建主容器
   const backdrop = document.createElement('div');
@@ -162,12 +212,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
   }
 
-  function renderToggleHtml({ id, title, desc, checked }) {
+  function renderToggleHtml({ id, title, desc, help, checked }) {
+    const tipText = help || desc || '';
     return `
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
-          <label class="hm-toggle-title" for="${id}">${escapeHtml(title)}</label>
-          ${desc ? `<span class="hm-toggle-desc">${escapeHtml(desc)}</span>` : ''}
+          <label class="hm-toggle-title" for="${id}">
+            <span>${escapeHtml(title)}</span>
+            ${tipText ? renderHelpBtn(tipText, title) : ''}
+          </label>
         </div>
         <label class="hm-switch">
           <input type="checkbox" id="${id}" ${checked ? 'checked' : ''} />
@@ -175,6 +228,149 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </label>
       </div>
     `;
+  }
+
+  function openStylePreviewOrganizerModal() {
+    const cfg = getConfig();
+    const existing = document.getElementById('huimeng-style-organizer');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'huimeng-style-organizer';
+    modal.className = 'hm-modal-backdrop';
+
+    const renderModalInner = () => {
+      const presets = cfg.styles.presets || {};
+      const names = Object.keys(presets);
+      const activeName = cfg.styles.activePresetId;
+
+      modal.innerHTML = `
+        <div class="hm-modal-card" style="max-width:680px;" role="dialog" aria-modal="true" aria-label="整理全部画风预览图">
+          <div class="hm-modal-head">
+            <h3 class="hm-modal-title">
+              整理全部画风预览图（${names.length} 套）
+              ${renderHelpBtn(
+                '这里可以一目了然地浏览、上传、更换或清除每一套画风预设（画师串）的参考预览图。\n你也可以在图库或聊天里单击任意生成的图，点「设为画风预览」直接绑定过来。',
+                '画风预览整理说明'
+              )}
+            </h3>
+            <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
+          </div>
+          <div class="hm-modal-body">
+            <div class="hm-style-grid" id="hm-so-grid">
+              ${names
+                .map((name) => {
+                  const p = presets[name] || {};
+                  const isActive = name === activeName;
+                  return `
+                    <div class="hm-style-card${isActive ? ' is-active' : ''}" data-sname="${escapeHtml(name)}">
+                      <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}">
+                        <span>${p.previewImageId ? '加载中...' : '未设预览图'}</span>
+                      </div>
+                      <div class="hm-style-card-name" title="${escapeHtml(name)}">
+                        ${isActive ? '★ ' : ''}${escapeHtml(name)}
+                      </div>
+                      <div class="hm-style-card-actions">
+                        ${
+                          isActive
+                            ? `<span class="hm-hint" style="font-size:11px;align-self:center;">当前使用</span>`
+                            : `<button type="button" class="hm-btn hm-btn-sm hm-so-use">使用</button>`
+                        }
+                        <button type="button" class="hm-btn hm-btn-sm hm-so-upload">${p.previewImageId ? '换图' : '传图'}</button>
+                        ${p.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-so-clear">清除</button>` : ''}
+                      </div>
+                    </div>`;
+                })
+                .join('')}
+            </div>
+            <input type="file" id="hm-so-file" accept="image/*" style="display:none;" />
+          </div>
+          <div class="hm-modal-foot">
+            <button type="button" class="hm-btn hm-btn-primary" data-act="close">完成</button>
+          </div>
+        </div>
+      `;
+
+      let pendingUploadStyleName = '';
+      const fileInput = modal.querySelector('#hm-so-file');
+
+      modal.querySelectorAll('[data-sprev]').forEach((box) => {
+        const imgId = box.dataset.sprev;
+        if (!imgId) return;
+        getConfigImage(imgId)
+          .then((url) => {
+            if (url) {
+              box.innerHTML = `<img src="${escapeHtml(url)}" alt="画风预览" />`;
+              box.style.cursor = 'zoom-in';
+              box.addEventListener('click', () => {
+                openLightbox({ src: url, rawTag: box.closest('.hm-style-card')?.dataset.sname || '' });
+              });
+            } else {
+              box.innerHTML = `<span>图已丢失</span>`;
+            }
+          })
+          .catch(() => {
+            box.innerHTML = `<span>读取失败</span>`;
+          });
+      });
+
+      modal.querySelectorAll('.hm-style-card').forEach((card) => {
+        const sName = card.dataset.sname;
+        card.querySelector('.hm-so-use')?.addEventListener('click', () => {
+          cfg.styles.activePresetId = sName;
+          saveConfig('styles', true);
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          showToast(`已切换画风为「${sName}」`, 'success');
+        });
+        card.querySelector('.hm-so-upload')?.addEventListener('click', () => {
+          pendingUploadStyleName = sName;
+          fileInput.click();
+        });
+        card.querySelector('.hm-so-clear')?.addEventListener('click', async () => {
+          const p = cfg.styles.presets[sName];
+          if (p?.previewImageId) {
+            await deleteConfigImage(p.previewImageId);
+            p.previewImageId = '';
+            saveConfig('styles', true);
+            renderModalInner();
+            if (activeTab === 'studio') renderStudioPage();
+            showToast(`已清除「${sName}」的预览图`);
+          }
+        });
+      });
+
+      fileInput.addEventListener('change', async (e) => {
+        const file = e.target.files?.[0];
+        if (!file || !pendingUploadStyleName) return;
+        const targetPreset = cfg.styles.presets[pendingUploadStyleName];
+        if (!targetPreset) return;
+        try {
+          const thumbUrl = await compressPreviewFile(file, 512);
+          const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
+          targetPreset.previewImageId = id;
+          saveConfig('styles', true);
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          showToast(`已更新「${pendingUploadStyleName}」的预览图`, 'success');
+        } catch (err) {
+          showToast(err?.message || '上传预览图失败', 'error');
+        } finally {
+          fileInput.value = '';
+          pendingUploadStyleName = '';
+        }
+      });
+    };
+
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal || e.target.closest('[data-act="close"]')) {
+        modal.remove();
+      }
+    });
+
+    renderModalInner();
+    document.body.appendChild(modal);
+    syncHuimengTheme(modal);
   }
 
   /* ==================== Page 1: 总控与出图 ==================== */
@@ -197,18 +393,31 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         })}
 
         <div class="hm-field" style="margin-top:10px;">
-          <span class="hm-label">出图模式</span>
+          <span class="hm-label">
+            <span>
+              出图模式
+              ${renderHelpBtn(
+                '同层默认：直接识别主 AI 回复里写的画图标记（如 image###...###）。\n副 AI 非同层出图：无需主 AI 写标记，由「副 AI」页的小模型读正文写词再出图。',
+                '出图模式说明'
+              )}
+            </span>
+          </span>
           <div class="hm-seg" id="hm-g-insertMode">
             <button type="button" class="hm-seg-btn${g.insertMode !== 'external' ? ' is-active' : ''}" data-mode="inline">同层默认</button>
             <button type="button" class="hm-seg-btn${g.insertMode === 'external' ? ' is-active' : ''}" data-mode="external">副 AI 非同层出图</button>
           </div>
-          <span class="hm-hint">同层模式直接识别主 AI 写的画图标记；非同层模式由「副 AI」页的小模型读正文写词并配图。</span>
         </div>
       </section>
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">生图标记设置</h3>
+          <h3 class="hm-section-title">
+            生图标记设置
+            ${renderHelpBtn(
+              '沿用旧版 st-chatu8 默认格式（image###提示词###），老聊天记录可直接读取旧缓存图。如需兼容其他正则格式，可自定义开始与结束标记。',
+              '生图标记说明'
+            )}
+          </h3>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-g-reset-tags">恢复默认</button>
         </div>
         <div class="hm-grid-2">
@@ -221,44 +430,57 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <input class="hm-input" id="hm-g-endTag" value="${escapeHtml(g.endTag)}" placeholder="###" />
           </div>
         </div>
-        <p class="hm-hint" style="margin:8px 0 0;">沿用旧版 st-chatu8 默认格式（image###提示词###），老聊天记录可直接读取旧缓存图。</p>
       </section>
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">出图节奏</h3>
+          <h3 class="hm-section-title">
+            出图节奏
+            ${renderHelpBtn(
+              '控制何时自动触发画图、是否流式提前开画以及连续出图的间隔。\n点数提示：普通自动/手动出图在 Opus 订阅常规尺寸（≤1024×1024 且 ≤28 步）时为 0 点数（免费）；大尺寸、超步数或非 Opus 订阅消耗付费/订阅点数（Anlas）。关闭自动出图可避免非 Opus 误耗点数。',
+              '出图节奏与点数说明'
+            )}
+          </h3>
         </div>
         ${renderToggleHtml({
           id: 'hm-g-autoGen',
           title: '未缓存时自动开始画',
-          desc: '关闭时显示「生成插图」按钮，手动点一下再画，更省点数',
+          help: '关闭时先显示「生成插图」按钮，手动点击才画，更省点数（尤其非 Opus 或大尺寸时推荐关闭）。',
           checked: g.autoGenerate,
         })}
         ${renderToggleHtml({
           id: 'hm-g-pregen',
           title: '流式预生成',
-          desc: 'AI 还没说完话时，只要画图标记一闭合就提前开画，减少等待',
+          help: 'AI 还没说完话时，只要画图标记一闭合就提前开画，减少等待（自动跳过思考链内标记）。',
           checked: g.pregenEnabled,
         })}
         ${renderToggleHtml({
           id: 'hm-g-aiRes',
           title: 'AI 自主横竖图',
-          desc: '提示词里带有 1216x832、横图、竖图 等字样时自动切换画布方向',
+          help: '提示词里带有 1216x832、横图、竖图 等字样时自动切换画布方向。',
           checked: g.aiAutoResolution,
         })}
         <div class="hm-field" style="margin-top:10px;">
           <label class="hm-label" for="hm-g-interval">
-            <span>连续出图间隔（毫秒）</span>
-            <span style="font-variant-numeric:tabular-nums;color:#848b99;">${g.genIntervalMs} ms</span>
+            <span>
+              连续出图间隔（毫秒）
+              ${renderHelpBtn('多张图排队时每张之间停顿的时间，建议 500～1500 毫秒防止触发官方限流。', '连续出图间隔')}
+            </span>
+            <span style="font-variant-numeric:tabular-nums;color:var(--hm-text-muted);">${g.genIntervalMs} ms</span>
           </label>
           <input class="hm-input" id="hm-g-interval" type="number" min="0" max="15000" step="100" value="${g.genIntervalMs}" />
-          <span class="hm-hint">多张图排队时每张之间停顿一下，建议 500～1500 毫秒防限流。</span>
         </div>
       </section>
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">图片显示与手势</h3>
+          <h3 class="hm-section-title">
+            图片显示与手势
+            ${renderHelpBtn(
+              '自定义插图在聊天里的对齐方式、缩放比例与点击/双击手势。\n多张历史图在聊天图片角落会自动出现 ‹ / › 翻页箭头与当前页码，点一下即可直接翻看。',
+              '图片显示与手势说明'
+            )}
+          </h3>
         </div>
 
         <div class="hm-field">
@@ -449,7 +671,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">账号与连接</h3>
+          <h3 class="hm-section-title">
+            账号与连接
+            ${renderHelpBtn(
+              '在 NovelAI 官网 Account → Get Persistent API Token 获取以 pst- 开头的持久令牌。\n浏览器直连支持完整 V4/V5 特性；若手机直连跨域受限，可切到「酒馆后端代理」。\n点「一键测试连接」可实时查看订阅档位与剩余点数（Anlas），测试本身 0 点数。',
+              '账号与连接说明'
+            )}
+          </h3>
         </div>
 
         <div class="hm-field">
@@ -458,7 +686,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <input class="hm-input" id="hm-s-key" type="${keyVisible ? 'text' : 'password'}" value="${escapeHtml(cfg.novelai.apiKey)}" placeholder="粘贴 pst-... 持久令牌" autocomplete="off" />
             <button type="button" class="hm-btn hm-btn-sm" id="hm-s-toggle-key">${keyVisible ? '隐藏' : '显示'}</button>
           </div>
-          <span class="hm-hint">在 NovelAI 官网 Account → Get Persistent API Token 获取。</span>
         </div>
 
         <div class="hm-field">
@@ -467,7 +694,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <button type="button" class="hm-seg-btn${cfg.novelai.client === 'browser' ? ' is-active' : ''}" data-val="browser">浏览器直连（推荐）</button>
             <button type="button" class="hm-seg-btn${cfg.novelai.client === 'jiuguan' ? ' is-active' : ''}" data-val="jiuguan">酒馆后端代理</button>
           </div>
-          <span class="hm-hint">浏览器直连支持完整 V4/V5 特性；若手机直连跨域受限可切到酒馆后端。</span>
         </div>
 
         ${
@@ -505,7 +731,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">模型与基础参数</h3>
+          <h3 class="hm-section-title">
+            模型与基础参数
+            ${renderHelpBtn(
+              '这里配置生图模型、画布尺寸、步数、服从度与采样器，支持存成多套参数档案一键切换。\n点数消耗（NovelAI Anlas）：\n· Opus 订阅：常规尺寸（总像素 ≤ 1024×1024，如 832×1216 / 1216×832 / 1024×1024）且步数 ≤ 28 步，普通出图 0 点数（免费）。\n· 大尺寸（如 1024×1536）、步数 > 28 步，或非 Opus（Tablet / Scroll / 免费档）：每次出图消耗付费/订阅点数（Anlas），常规图约 15～20+ Anlas，具体按官方尺寸与步数公式计费。\n· V5 省流快速（14 步）：官方降低单张点数消耗。',
+              '模型参数与点数消耗说明'
+            )}
+          </h3>
+        </div>
+
+        <div class="hm-cost-tag">
+          点数：Opus 常规尺寸（≤1024×1024 且 ≤28 步）<b>0 点数（免费）</b> · 大尺寸 / >28 步 / 非 Opus 消耗 <b>付费/订阅点数 (Anlas)</b>
         </div>
 
         <div class="hm-field">
@@ -701,7 +937,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">画风预设</h3>
+          <h3 class="hm-section-title">
+            画风预设
+            ${renderHelpBtn(
+              '保存多套常用画师串、前置词、后置词与负面词，随时切换或随机抽取。\n每套画风都可以上传专属预览图，也可以点「整理全部预览图」统一查看管理，或在图库/聊天点开任意生成的图，点「设为画风预览」直接绑定。\n点数消耗：0 点数（纯提示词组合）。',
+              '画风预设与预览图说明'
+            )}
+          </h3>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">整理全部预览图</button>
         </div>
 
         <div class="hm-field">
@@ -733,10 +976,25 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           }
         </div>
 
+        <!-- 当前画风预览图条 -->
+        <div class="hm-style-preview-row">
+          <div class="hm-style-preview-box" id="hm-style-preview-box">
+            <span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>
+          </div>
+          <div class="hm-style-preview-ops">
+            <div class="hm-label" style="margin:0;">画风预览图</div>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '更换预览图' : '上传预览图'}</button>
+              ${stylePreset.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-clear-style-prev">清除</button>` : ''}
+              <input type="file" id="hm-s-style-prev-file" accept="image/*" style="display:none;" />
+            </div>
+          </div>
+        </div>
+
         ${renderToggleHtml({
           id: 'hm-s-randomStyle',
           title: '每次出图随机抽画风',
-          desc: '有 2 套以上画风预设时，每张图随机抽一套，画面更有新鲜感',
+          help: '有 2 套以上画风预设时，每张图随机抽一套画风预设。',
           checked: cfg.styles.randomEnabled,
         })}
 
@@ -756,10 +1014,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">词替换表</h3>
+          <h3 class="hm-section-title">
+            词替换表
+            ${renderHelpBtn(
+              '把聊天提示词里常出现的词自动替换成 NovelAI 更懂的英文词（目标词留空表示删除原词）。\n点数消耗：0 点数（纯本地替换）。',
+              '词替换表说明'
+            )}
+          </h3>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-s-add-rep">加一条替换</button>
         </div>
-        <p class="hm-hint" style="margin:0 0 10px;">把聊天里常写的词自动换成 NovelAI 更懂的画图词（留空画图词表示删除该词）。</p>
         <div class="hm-rep-list" id="hm-s-rep-list">
           ${
             cfg.styles.replacements.length === 0
@@ -941,6 +1204,58 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     bindCheck('#hm-s-furry', 'addFurryDataset');
 
     // 画风预设
+    const stylePrevBox = contentEl.querySelector('#hm-style-preview-box');
+    if (stylePrevBox && stylePreset.previewImageId) {
+      getConfigImage(stylePreset.previewImageId)
+        .then((url) => {
+          if (url) {
+            stylePrevBox.innerHTML = `<img src="${escapeHtml(url)}" alt="画风预览" />`;
+            stylePrevBox.style.cursor = 'zoom-in';
+            stylePrevBox.addEventListener('click', () => {
+              openLightbox({ src: url, rawTag: styleId });
+            });
+          } else {
+            stylePrevBox.innerHTML = `<span>图已丢失</span>`;
+          }
+        })
+        .catch(() => {
+          stylePrevBox.innerHTML = `<span>读取失败</span>`;
+        });
+    }
+
+    contentEl.querySelector('#hm-s-open-style-org')?.addEventListener('click', () => {
+      openStylePreviewOrganizerModal();
+    });
+
+    const stylePrevFile = contentEl.querySelector('#hm-s-style-prev-file');
+    contentEl.querySelector('#hm-s-upload-style-prev')?.addEventListener('click', () => stylePrevFile?.click());
+    stylePrevFile?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const thumbUrl = await compressPreviewFile(file, 512);
+        const imgId = await saveConfigImage(thumbUrl, stylePreset.previewImageId || '');
+        stylePreset.previewImageId = imgId;
+        saveConfig('styles', true);
+        renderStudioPage();
+        showToast(`已更新画风「${styleId}」的预览图`, 'success');
+      } catch (err) {
+        showToast(err?.message || '上传预览图失败', 'error');
+      } finally {
+        stylePrevFile.value = '';
+      }
+    });
+
+    contentEl.querySelector('#hm-s-clear-style-prev')?.addEventListener('click', async () => {
+      if (stylePreset.previewImageId) {
+        await deleteConfigImage(stylePreset.previewImageId);
+        stylePreset.previewImageId = '';
+        saveConfig('styles', true);
+        renderStudioPage();
+        showToast(`已清除画风「${styleId}」的预览图`);
+      }
+    });
+
     contentEl.querySelector('#hm-s-style').addEventListener('change', (e) => {
       cfg.styles.activePresetId = e.target.value;
       saveConfig('styles');
@@ -954,17 +1269,20 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-new-style-ok')?.addEventListener('click', () => {
       const name = (contentEl.querySelector('#hm-s-new-style-input')?.value || '').trim();
       if (!name) return showToast('请先输入画风名称', 'error');
-      cfg.styles.presets[name] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '' };
+      cfg.styles.presets[name] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '' };
       cfg.styles.activePresetId = name;
       inlineMode = null;
       saveConfig('styles', true);
       renderStudioPage();
       showToast(`已新建画风「${name}」`, 'success');
     });
-    contentEl.querySelector('#hm-s-del-style')?.addEventListener('click', () => {
+    contentEl.querySelector('#hm-s-del-style')?.addEventListener('click', async () => {
       const keys = Object.keys(cfg.styles.presets);
       if (keys.length <= 1) return;
       const cur = cfg.styles.activePresetId;
+      if (cfg.styles.presets[cur]?.previewImageId) {
+        await deleteConfigImage(cfg.styles.presets[cur].previewImageId);
+      }
       delete cfg.styles.presets[cur];
       cfg.styles.activePresetId = Object.keys(cfg.styles.presets)[0];
       saveConfig('styles', true);
@@ -1027,9 +1345,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     galleryLoading = true;
     renderGalleryPageShell();
     try {
+      // 自动同步读取旧版 st-chatu8 酒馆服务端隐写缓存列表，确保历史老图全部可见
+      await loadLegacyStegoStorage(true).catch(() => {});
       const [stats, items] = await Promise.all([getStorageStats(), listAllCachedImages()]);
       galleryStats = stats;
       galleryItems = items;
+      // 清理已不存在的选中键
+      const validKeys = new Set(items.map(getGalleryItemKey));
+      for (const k of Array.from(selectedGalleryKeys)) {
+        if (!validKeys.has(k)) selectedGalleryKeys.delete(k);
+      }
     } catch (err) {
       showToast(err?.message || '读取图库失败', 'error');
     } finally {
@@ -1040,14 +1365,53 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   function renderGalleryPageShell() {
     const cfg = getConfig();
+    const currentCharName = getStContext().currentCharacterName?.() || '';
+    const currentCharItems = filterItemsByCurrentCharacter(galleryItems);
+    const filteredItems = galleryFilter === 'current' ? currentCharItems : galleryItems;
+    const totalFiltered = filteredItems.length;
+    const totalPages = Math.max(1, Math.ceil(totalFiltered / galleryPageSize));
+    if (galleryPage > totalPages) galleryPage = totalPages;
+    if (galleryPage < 1) galleryPage = 1;
+
+    const startIdx = (galleryPage - 1) * galleryPageSize;
+    const pageSlice = filteredItems.slice(startIdx, startIdx + galleryPageSize);
+
+    const selectedItems = galleryItems.filter((it) => selectedGalleryKeys.has(getGalleryItemKey(it)));
+    const deletableSelected = selectedItems.filter((it) => it.source !== 'legacy-server');
+
+    const renderPagerHtml = (posId) => `
+      <div class="hm-gal-pager" data-pager="${posId}">
+        <div class="hm-gal-pager-nav">
+          <button type="button" class="hm-btn hm-btn-sm" data-gpage="1"${galleryPage <= 1 ? ' disabled' : ''}>首页</button>
+          <button type="button" class="hm-btn hm-btn-sm" data-gpage="${galleryPage - 1}"${galleryPage <= 1 ? ' disabled' : ''}>上一页</button>
+          <span class="hm-gal-page-info">第 ${galleryPage} / ${totalPages} 页</span>
+          <button type="button" class="hm-btn hm-btn-sm" data-gpage="${galleryPage + 1}"${galleryPage >= totalPages ? ' disabled' : ''}>下一页</button>
+          <button type="button" class="hm-btn hm-btn-sm" data-gpage="${totalPages}"${galleryPage >= totalPages ? ' disabled' : ''}>末页</button>
+        </div>
+        <select class="hm-select hm-gal-pagesize" aria-label="每页张数" style="width:auto;min-height:30px;font-size:12px;padding:0 22px 0 8px;">
+          ${[24, 48, 96]
+            .map((sz) => `<option value="${sz}"${galleryPageSize === sz ? ' selected' : ''}>${sz} 张/页</option>`)
+            .join('')}
+        </select>
+      </div>
+    `;
 
     contentEl.innerHTML = `
       <div class="hm-page-head">
         <h2 class="hm-page-title">图库与缓存</h2>
-        <p class="hm-page-desc">直连旧版 chatu8_gallery 图库与酒馆存图，老图无需迁移直接看。</p>
+        <p class="hm-page-desc">直连浏览器缓存与旧版酒馆服务端存图，支持分页浏览全部图片、按角色筛选与批量管理。</p>
       </div>
 
       <section class="hm-section">
+        <div class="hm-section-head">
+          <h3 class="hm-section-title">
+            缓存概览与存储设置
+            ${renderHelpBtn(
+              '浏览器缓存（IndexedDB chatu8_gallery）加载最快、不占酒馆硬盘；存到酒馆服务端可在手机与电脑间同步查看。\n旧版 st-chatu8 保存在酒馆服务端（图片缓存列表.png）的历史老图会自动以只读方式载入浏览，绝不破坏旧版数据。\n点数消耗：图库浏览、整理、设为画风预览与本地删除全部 0 点数（免费）。',
+              '图库与缓存说明'
+            )}
+          </h3>
+        </div>
         <div class="hm-stats-line">
           <span>共 <strong class="hm-stats-num">${galleryStats.totalCount}</strong> 张</span>
           <span class="hm-stats-sep">·</span>
@@ -1064,13 +1428,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <button type="button" class="hm-seg-btn${cfg.storage.target === 'browser' ? ' is-active' : ''}" data-val="browser">存到浏览器</button>
             <button type="button" class="hm-seg-btn${cfg.storage.target === 'server' ? ' is-active' : ''}" data-val="server">存到酒馆服务端</button>
           </div>
-          <span class="hm-hint">浏览器缓存最快不占酒馆硬盘；存到酒馆可在手机和电脑间同步看到图。</span>
         </div>
 
         ${renderToggleHtml({
           id: 'hm-gal-jpeg',
           title: '转成 JPEG 压缩保存',
-          desc: '单张体积减少约 65%，画质几乎无感损失，手机强烈建议开启',
+          help: '单张体积减少约 65%，画质几乎无感损失，手机端强烈建议开启。',
           checked: cfg.storage.convertToJpeg,
         })}
 
@@ -1094,15 +1457,65 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">已缓存插图</h3>
-          <span class="hm-section-sub">点击查看大图、提示词或删除</span>
+          <h3 class="hm-section-title">
+            全部插图（${totalFiltered} 张）
+            ${renderHelpBtn(
+              '普通模式下点击任意图片打开单张控制台（可看完整参数、下载原图、设为画风预览或删除）。\n开启「多选批量删」后可勾选多张图片一次性批量删除（旧版酒馆服务端老图为只读保护，不会被误删）。',
+              '插图整理说明'
+            )}
+          </h3>
+          <button type="button" class="hm-btn hm-btn-sm ${gallerySelectMode ? 'hm-btn-primary' : ''}" id="hm-gal-toggle-select">
+            ${gallerySelectMode ? '退出多选' : '多选管理'}
+          </button>
         </div>
+
+        <!-- 范围筛选：全部 vs 仅当前角色 -->
+        <div class="hm-seg" id="hm-gal-filter" style="margin-bottom:10px;">
+          <button type="button" class="hm-seg-btn${galleryFilter === 'all' ? ' is-active' : ''}" data-filter="all">全部图片（${galleryItems.length}）</button>
+          <button type="button" class="hm-seg-btn${galleryFilter === 'current' ? ' is-active' : ''}" data-filter="current">仅当前角色${currentCharName ? `·${escapeHtml(currentCharName.slice(0, 6))}` : ''}（${currentCharItems.length}）</button>
+        </div>
+
+        ${
+          gallerySelectMode
+            ? `
+          <div class="hm-gal-toolbar">
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-select-page">全选本页</button>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-select-clear">清空已选</button>
+              <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-batch-del"${deletableSelected.length === 0 ? ' disabled' : ''}>
+                批量删除（${deletableSelected.length}）
+              </button>
+            </div>
+            ${
+              selectedItems.length > deletableSelected.length
+                ? `<div class="hm-hint" style="margin-top:4px;">已选 ${selectedItems.length} 张，其中 ${selectedItems.length - deletableSelected.length} 张为旧版服务端只读老图将自动跳过。</div>`
+                : ''
+            }
+            ${
+              inlineMode === 'confirm-batch-delete'
+                ? `<div class="hm-inline-bar" style="margin-top:8px;">
+                     <span style="font-size:12.5px;color:#fca5a5;">确认永久删除已选中的 ${deletableSelected.length} 张缓存图？</span>
+                     <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-batch-confirm">确认删除</button>
+                     <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-batch-cancel">取消</button>
+                   </div>`
+                : ''
+            }
+          </div>`
+            : ''
+        }
+
         ${
           galleryLoading
             ? `<div class="hm-empty">正在读取图库缓存...</div>`
-            : galleryItems.length === 0
-              ? `<div class="hm-empty">图库里还没有缓存图片。<br/>去聊天里生成一张，或使用已有旧版缓存的酒馆浏览器打开即可立即看到。</div>`
-              : `<div class="hm-gallery-grid" id="hm-gal-grid"></div>`
+            : totalFiltered === 0
+              ? `<div class="hm-empty">${
+                  galleryFilter === 'current'
+                    ? '当前角色聊天里还没有匹配到缓存图片。<br/>可以切换到「全部图片」查看所有角色的历史插图。'
+                    : '图库里还没有缓存图片。<br/>去聊天里生成一张，或点「刷新图库」读取已有缓存。'
+                }</div>`
+              : `${renderPagerHtml('top')}
+                 <div class="hm-gallery-grid" id="hm-gal-grid"></div>
+                 ${totalPages > 1 ? renderPagerHtml('bottom') : ''}`
         }
       </section>
     `;
@@ -1151,18 +1564,105 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       loadGalleryAndRender();
     });
 
-    // 异步填充两列缩略图
+    // 全部 / 仅当前角色 筛选切换
+    contentEl.querySelectorAll('#hm-gal-filter .hm-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        galleryFilter = btn.dataset.filter;
+        galleryPage = 1;
+        inlineMode = null;
+        renderGalleryPageShell();
+      });
+    });
+
+    // 多选管理事件
+    contentEl.querySelector('#hm-gal-toggle-select')?.addEventListener('click', () => {
+      gallerySelectMode = !gallerySelectMode;
+      if (!gallerySelectMode) {
+        selectedGalleryKeys.clear();
+        if (inlineMode === 'confirm-batch-delete') inlineMode = null;
+      }
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-select-page')?.addEventListener('click', () => {
+      pageSlice.forEach((it) => selectedGalleryKeys.add(getGalleryItemKey(it)));
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-select-clear')?.addEventListener('click', () => {
+      selectedGalleryKeys.clear();
+      if (inlineMode === 'confirm-batch-delete') inlineMode = null;
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-batch-del')?.addEventListener('click', () => {
+      if (deletableSelected.length === 0) return;
+      inlineMode = 'confirm-batch-delete';
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-batch-cancel')?.addEventListener('click', () => {
+      inlineMode = null;
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-batch-confirm')?.addEventListener('click', async () => {
+      const toDelete = deletableSelected;
+      inlineMode = null;
+      try {
+        const res = await deleteCachedImagesBatch(toDelete);
+        toDelete.forEach((it) => selectedGalleryKeys.delete(getGalleryItemKey(it)));
+        showToast(
+          res.skipped > 0
+            ? `已批量删除 ${res.deleted} 张（跳过 ${res.skipped} 张只读老图）`
+            : `已批量删除 ${res.deleted} 张图片`,
+          'success'
+        );
+      } catch (err) {
+        showToast(err?.message || '批量删除失败', 'error');
+      }
+      loadGalleryAndRender();
+    });
+
+    // 分页导航事件
+    contentEl.querySelectorAll('[data-gpage]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = Number(btn.dataset.gpage);
+        if (!Number.isFinite(target) || target < 1 || target > totalPages || target === galleryPage) return;
+        galleryPage = target;
+        renderGalleryPageShell();
+        contentEl.scrollTop = 0;
+      });
+    });
+
+    contentEl.querySelectorAll('.hm-gal-pagesize').forEach((sel) => {
+      sel.addEventListener('change', (e) => {
+        galleryPageSize = Number(e.target.value) || 24;
+        galleryPage = 1;
+        renderGalleryPageShell();
+      });
+    });
+
+    // 异步填充当前页缩略图（全量分页，不再硬截断 60 张）
     const gridEl = contentEl.querySelector('#hm-gal-grid');
-    if (gridEl && galleryItems.length > 0) {
-      const slice = galleryItems.slice(0, 60);
-      slice.forEach((item) => {
+    if (gridEl && pageSlice.length > 0) {
+      pageSlice.forEach((item) => {
+        const key = getGalleryItemKey(item);
+        const isSelected = selectedGalleryKeys.has(key);
         const card = document.createElement('div');
-        card.className = 'hm-thumb-card';
+        card.className = `hm-thumb-card${isSelected ? ' is-selected' : ''}`;
         card.innerHTML = `
-          <div class="hm-thumb-media"><span style="font-size:11px;color:#848b99;">加载中...</span></div>
+          <div class="hm-thumb-media">
+            ${
+              gallerySelectMode
+                ? `<span class="hm-thumb-check${isSelected ? ' is-checked' : ''}">${isSelected ? '✓' : ''}</span>`
+                : ''
+            }
+            <span class="hm-thumb-loading" style="font-size:11px;color:var(--hm-text-muted);">加载中...</span>
+          </div>
           <div class="hm-thumb-meta">
             <span class="hm-thumb-prompt">${escapeHtml(item.rawTag || item.md5.slice(0, 10))}</span>
-            <span>${formatTime(item.date).slice(0, 11)} · ${item.size ? formatBytes(item.size) : '图'}</span>
+            <span>${formatTime(item.date).slice(0, 11)} · ${item.size ? formatBytes(item.size) : item.source === 'legacy-server' ? '旧版图' : '图'}</span>
           </div>
         `;
         gridEl.appendChild(card);
@@ -1170,14 +1670,27 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         resolveImageDataUrl(item, true).then((thumbSrc) => {
           const media = card.querySelector('.hm-thumb-media');
           if (!media) return;
+          const loader = media.querySelector('.hm-thumb-loading');
           if (thumbSrc) {
-            media.innerHTML = `<img src="${escapeHtml(thumbSrc)}" alt="缓存缩略图" loading="lazy" referrerPolicy="no-referrer" />`;
-          } else {
-            media.innerHTML = `<span style="font-size:11px;color:#848b99;">无法加载</span>`;
+            const img = document.createElement('img');
+            img.src = thumbSrc;
+            img.alt = '缓存缩略图';
+            img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
+            if (loader) loader.replaceWith(img);
+            else media.appendChild(img);
+          } else if (loader) {
+            loader.textContent = '无法加载';
           }
         });
 
         card.addEventListener('click', async () => {
+          if (gallerySelectMode) {
+            if (selectedGalleryKeys.has(key)) selectedGalleryKeys.delete(key);
+            else selectedGalleryKeys.add(key);
+            renderGalleryPageShell();
+            return;
+          }
           const fullSrc = await resolveImageDataUrl(item, false);
           if (!fullSrc) return showToast('读取原图失败', 'error');
           openLightbox({
@@ -1205,12 +1718,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">从旧版 st-chatu8 一键导入</h3>
+          <h3 class="hm-section-title">
+            从旧版 st-chatu8 一键导入
+            ${renderHelpBtn(
+              '一键复制旧版的 NovelAI Key、模型参数档案、画风预设、Vibe 分组方案、角色预设、标记与替换词到绘梦。\n全程只读，绝不修改或删除旧版插件的任何数据。',
+              '旧版一键导入说明'
+            )}
+          </h3>
         </div>
         <div class="hm-notice">
           <div class="hm-notice-title">${legacy ? '已检测到旧版 st-chatu8 配置' : '当前环境暂未检测到旧版配置'}</div>
-          <div>可一键复制旧版的 NovelAI Key、模型参数档案、画风预设、Vibe 参考、角色预设、标记与替换词到绘梦；仅读取，绝不修改或破坏旧版设置。</div>
-          <div class="hm-btn-group" style="margin-top:10px;">
+          <div class="hm-btn-group" style="margin-top:8px;">
             <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-l-import-legacy">从旧版 st-chatu8 一键导入设置</button>
           </div>
         </div>
@@ -1218,14 +1736,19 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       <section class="hm-section">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">配置 JSON 备份与恢复</h3>
+          <h3 class="hm-section-title">
+            配置 JSON 备份与恢复
+            ${renderHelpBtn(
+              '导出文件包含画室参数、画风预设、词替换表、角色、触发器与总控设置，方便换设备或重装酒馆时一键恢复。',
+              '配置备份说明'
+            )}
+          </h3>
         </div>
         <div class="hm-btn-group">
           <button type="button" class="hm-btn hm-btn-sm" id="hm-l-export">导出配置 JSON</button>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-l-import">导入配置 JSON</button>
           <input type="file" id="hm-l-import-file" accept=".json,application/json" style="display:none;" />
         </div>
-        <p class="hm-hint" style="margin:8px 0 0;">导出文件包含画室参数、画风预设、替换表与总控设置，方便换设备或重装酒馆时恢复。</p>
       </section>
 
       <section class="hm-section">
