@@ -15,10 +15,12 @@ import {
   encodeVibeWithNovelAI,
   getVibeEncodingKeyForModel,
   formatVibeEncodingKeyLabel,
-  importVibeFileText,
+  importVibeFileOrGroupText,
+  exportVibeGroupAsJson,
   exportVibeItemAsFile,
   importLegacyVibes,
   resolveVibeItemThumbnail,
+  hydrateVibeGroupMetadata,
   ensureVibeGroups,
 } from '../../core/references.js';
 import { renderHelpBtn } from '../helpTip.js';
@@ -66,8 +68,10 @@ function countLegacyVibes(legacy) {
 
 let refSubTab = 'vibe'; // vibe | charRef
 let groupEditorMode = ''; // '' | 'create' | 'rename' | 'delete'
+let vibeRenderToken = 0;
 
 export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
+  const renderToken = ++vibeRenderToken;
   const cfg = getConfig();
   const trigCfg = cfg.triggers || (cfg.triggers = { enabled: false, rules: [] });
   const { groups: vibeGroups, activeGroupId, activeGroup } = ensureVibeGroups(cfg);
@@ -82,7 +86,27 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   const legacy = getLegacyChatu8Settings();
   const legacyVibeCount = countLegacyVibes(legacy);
 
-  const enabledVibeCount = activeVibes.filter((v) => v && v.enabled !== false).length;
+  const enabledVibes = activeVibes.filter((v) => v && v.enabled !== false);
+  const enabledVibeCount = enabledVibes.length;
+
+  // 检测当前生图通道与模型是否会导致 Vibe 无法生效，给用户直观提醒
+  const isTavernClient = cfg.novelai?.client === 'jiuguan';
+  const mismatchedEnabledVibes = enabledVibes.filter((v) => {
+    const avail =
+      Array.isArray(v.availableModels) && v.availableModels.length > 0
+        ? v.availableModels
+        : Object.keys(v.encodings || {});
+    if (avail.length === 0) return false;
+    return !avail.includes(currentEncKey) && !v.imageId;
+  });
+  const suggestedModels = Array.from(
+    new Set(
+      mismatchedEnabledVibes
+        .flatMap((v) => (Array.isArray(v.availableModels) ? v.availableModels : Object.keys(v.encodings || {})))
+        .map(formatVibeEncodingKeyLabel)
+        .filter(Boolean)
+    )
+  );
 
   containerEl.innerHTML = `
     <!-- 场景自动换画风（触发器） -->
@@ -176,8 +200,24 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         refSubTab === 'vibe'
           ? `
         <div class="hm-cost-tag">
-          点数：导入 .naiv4vibe / 复用缓存 <b>0 点数（免费）</b> · 上传图片编码 <b>2 付费/订阅点数 (Anlas)</b> · Opus 常规出图 <b>0 额外点数</b>
+          点数：导入 .naiv4vibe / 分组 JSON / 复用缓存 <b>0 点数（免费）</b> · 上传图片编码 <b>2 付费/订阅点数 (Anlas)</b> · Opus 常规出图 <b>0 额外点数</b>
         </div>
+
+        ${
+          refCfg.vibeEnabled && isTavernClient && enabledVibeCount > 0
+            ? `<div class="hm-notice" style="border-color:var(--hm-warn, #d97706);margin-bottom:8px;">
+                 当前连接方式为「酒馆后端代理」，不支持画风参考（Vibe）。请到上方「生图通道」切换为<b>浏览器直连</b>，Vibe 才会生效。
+               </div>`
+            : ''
+        }
+
+        ${
+          refCfg.vibeEnabled && !isTavernClient && mismatchedEnabledVibes.length > 0
+            ? `<div class="hm-notice" style="border-color:var(--hm-warn, #d97706);margin-bottom:8px;">
+                 模型不匹配：当前模型为 <b>${escapeHtml(formatVibeEncodingKeyLabel(currentEncKey))}</b>，但有 ${mismatchedEnabledVibes.length} 条已启用的 Vibe 仅含 <b>${escapeHtml(suggestedModels.join(' / '))}</b> 编码，生图时会自动跳过。请切换到对应模型即可立即生效。
+               </div>`
+            : ''
+        }
 
         <div class="hm-toggle-row">
           <div class="hm-toggle-text">
@@ -217,7 +257,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             <span class="hm-label" style="margin:0;">
               当前方案分组（已启用 ${enabledVibeCount}/${activeVibes.length}）
               ${renderHelpBtn(
-                '可以把不同画师/题材的 Vibe 分门别类放到不同分组里（如「厚涂」「赛璐璐」「水彩」），平时一键切换方案即可。\n删除分组不会破坏从旧版继承的底层缓存数据。',
+                '可以把不同画师/题材的 Vibe 分门别类放到不同分组里（如「厚涂」「赛璐璐」「水彩」），平时一键切换方案即可。\n支持直接导入原版插件导出的 Vibe 分组 .json，也支持将当前分组导出为兼容旧版的 .json。\n删除分组不会破坏从旧版继承的底层缓存数据。',
                 'Vibe 分组方案说明'
               )}
             </span>
@@ -234,6 +274,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             </select>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-create">新建</button>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-rename">改名</button>
+            ${
+              activeVibes.length > 0
+                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vg-export">导出组</button>`
+                : ''
+            }
             <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-vg-del"${groupNames.length <= 1 ? ' disabled' : ''}>删组</button>
           </div>
 
@@ -257,8 +302,8 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         </div>
 
         <div class="hm-btn-group" style="margin:10px 0;">
-          <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-file-btn">+ 上传 .naiv4vibe</button>
-          <input type="file" id="hm-vibe-naiv4-input" accept=".naiv4vibe,.naiv4vibebundle,.json,application/json" multiple style="display:none;" />
+          <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-file-btn">+ 导入 Vibe / 分组</button>
+          <input type="file" id="hm-vibe-naiv4-input" multiple style="display:none;" />
           <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-upload">+ 上传图片编码（2 Anlas）</button>
           <input type="file" id="hm-vibe-file" accept="image/*" style="display:none;" />
           ${
@@ -277,7 +322,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         <div style="display:flex;flex-direction:column;gap:8px;" id="hm-vibe-list">
           ${
             activeVibes.length === 0
-              ? `<div class="hm-notice">当前分组「${escapeHtml(activeGroupId)}」暂无 Vibe。可上传官方 <code>.naiv4vibe</code> / <code>.naiv4vibebundle</code> 文件、上传图片在线编码，或从旧版一键继承。</div>`
+              ? `<div class="hm-notice">当前分组「${escapeHtml(activeGroupId)}」暂无 Vibe。点上方「+ 导入 Vibe / 分组」可导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或原版插件导出的分组 <code>.json</code>；也可以上传图片编码或从旧版一键继承。</div>`
               : activeVibes
                   .map((v, i) => {
                     const isEnabled = v.enabled !== false;
@@ -431,20 +476,45 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </section>
   `;
 
-  // 异步加载 Vibe 缩略图
+  // 异步加载 Vibe 缩略图，并校验真实编码模型与底层数据可读性（兼容旧版服务端存储）
   containerEl.querySelectorAll('[data-vibe-thumb-idx]').forEach((box) => {
     const idx = Number(box.dataset.vibeThumbIdx);
     const item = activeVibes[idx];
     if (!item) return;
     resolveVibeItemThumbnail(item)
       .then((url) => {
+        if (renderToken !== vibeRenderToken) return;
         if (url) box.innerHTML = `<img src="${escapeHtml(url)}" alt="Vibe 预览" />`;
         else box.textContent = 'Vibe';
       })
       .catch(() => {
-        box.textContent = 'Vibe';
+        if (renderToken === vibeRenderToken) box.textContent = 'Vibe';
       });
   });
+
+  if (refSubTab === 'vibe' && activeVibes.length > 0) {
+    hydrateVibeGroupMetadata(activeVibes)
+      .then(({ changed, statusById }) => {
+        if (renderToken !== vibeRenderToken) return;
+        if (changed) {
+          saveConfig('references');
+          renderStudioExtras(containerEl, { showToast });
+          return;
+        }
+        // 对确实读不到底层数据的旧版 Vibe 给出直观提示，避免默默不生效
+        activeVibes.forEach((item, idx) => {
+          const st = statusById.get(item.id);
+          if (st && !st.readable) {
+            const card = containerEl.querySelector(`[data-vidx="${idx}"]`);
+            const hint = card?.querySelector('.hm-hint');
+            if (hint && !hint.textContent.includes('未读取到编码数据')) {
+              hint.textContent = `${hint.textContent} · ⚠️ 未读取到编码数据`;
+            }
+          }
+        });
+      })
+      .catch(() => {});
+  }
 
   // 异步加载人物参考图缩略图
   containerEl.querySelectorAll('[data-ref-thumb]').forEach((box) => {
@@ -598,6 +668,15 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       showToast(`已删除分组「${oldName}」`);
     });
 
+    containerEl.querySelector('#hm-vg-export')?.addEventListener('click', async () => {
+      try {
+        await exportVibeGroupAsJson(activeGroupId, cfg);
+        showToast(`已导出分组「${activeGroupId}」(.json)`, 'success');
+      } catch (err) {
+        showToast(err?.message || '导出分组失败', 'error');
+      }
+    });
+
     containerEl.querySelector('#hm-vibe-all-on')?.addEventListener('click', () => {
       activeVibes.forEach((v) => {
         if (v) v.enabled = true;
@@ -615,30 +694,41 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       showToast('已停用本组全部 Vibe');
     });
 
-    // 上传 .naiv4vibe / .naiv4vibebundle / .json 文件
+    // 导入 .naiv4vibe / .naiv4vibebundle / 原版 Vibe 分组与预设 .json 文件
     const naiv4Input = containerEl.querySelector('#hm-vibe-naiv4-input');
     containerEl.querySelector('#hm-vibe-file-btn').addEventListener('click', () => naiv4Input.click());
     naiv4Input.addEventListener('change', async (e) => {
       const files = Array.from(e.target.files || []);
       if (files.length === 0) return;
-      let totalAdded = 0;
+      let totalVibes = 0;
+      let totalGroups = 0;
+      let lastGroupName = activeGroupId;
       const errs = [];
       try {
         for (const file of files) {
           try {
             const text = await readFileAsText(file);
-            const items = await importVibeFileText(text, file.name);
-            activeVibes.push(...items);
-            totalAdded += items.length;
+            const res = await importVibeFileOrGroupText(text, {
+              fileName: file.name,
+              cfg,
+              targetGroupId: refCfg.activeVibeGroupId,
+            });
+            totalVibes += res.vibeCount || 0;
+            totalGroups += res.groupCount || 0;
+            if (res.firstGroupName) lastGroupName = res.firstGroupName;
           } catch (err) {
             errs.push(`${file.name}：${err?.message || '解析失败'}`);
           }
         }
-        if (totalAdded > 0) {
+        if (totalVibes > 0) {
           refCfg.vibeEnabled = true;
           saveConfig('references', true);
           renderStudioExtras(containerEl, { showToast });
-          showToast(`已导入 ${totalAdded} 个 Vibe 到分组「${activeGroupId}」`, 'success');
+          if (totalGroups > 0) {
+            showToast(`已导入 ${totalGroups} 个分组共 ${totalVibes} 条 Vibe（已切至「${lastGroupName}」）`, 'success');
+          } else {
+            showToast(`已导入 ${totalVibes} 条 Vibe 到分组「${lastGroupName}」`, 'success');
+          }
         }
         if (errs.length > 0) {
           showToast(errs[0], 'error');
@@ -680,16 +770,24 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       }
     });
 
-    // 从旧版 st-chatu8 按分组继承 Vibe
-    containerEl.querySelector('#hm-vibe-inherit-legacy')?.addEventListener('click', () => {
+    // 从旧版 st-chatu8 按分组继承 Vibe（并补齐历史继承条目的名称/原图与真实模型标签）
+    containerEl.querySelector('#hm-vibe-inherit-legacy')?.addEventListener('click', async () => {
       const latestLegacy = getLegacyChatu8Settings();
       const res = importLegacyVibes(latestLegacy, cfg);
+      const { groups: allGroups } = ensureVibeGroups(cfg);
+      for (const grp of Object.values(allGroups)) {
+        if (grp && Array.isArray(grp.vibes) && grp.vibes.length > 0) {
+          await hydrateVibeGroupMetadata(grp.vibes).catch(() => {});
+        }
+      }
       saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
       if (res.importedCount > 0) {
         showToast(`已继承 ${res.groupCount || 1} 个分组共 ${res.importedCount} 条 Vibe`, 'success');
+      } else if (res.repairedCount > 0) {
+        showToast(`已同步补全 ${res.repairedCount} 条旧版 Vibe 的名称与预览图`, 'success');
       } else {
-        showToast('旧版 Vibe 分组已全部继承过了，没有新增项');
+        showToast('旧版 Vibe 分组已全部同步完成，无新增项');
       }
     });
 

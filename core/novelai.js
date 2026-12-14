@@ -17,7 +17,11 @@ import { extractImageBase64FromResponse } from './zip.js';
 import { saveImageToCache, normalizeTagForKey } from './storage.js';
 import { expandCharacterPrompts, parseMultiCharacterPrompt } from './characters.js';
 import { applyPromptTriggers } from './triggers.js';
-import { resolveVibePayloadForModel, resolveDirectorRefPayloadForModel } from './references.js';
+import {
+  resolveVibePayloadForModel,
+  resolveDirectorRefPayloadForModel,
+  getActiveVibeList,
+} from './references.js';
 
 export const NAI_MODELS = [
   { id: 'nai-diffusion-5-full', label: 'NAI V5 Full（最新主力）', family: 'v5' },
@@ -774,6 +778,14 @@ export function generateImageWithNovelAI(
         if (cfg.novelai.siteMode === 'custom') {
           throw new Error('酒馆后端模式暂不支持自定义反代站点，请切到「浏览器直连」');
         }
+        if (
+          cfg.references?.vibeEnabled &&
+          getActiveVibeList(cfg).some((v) => v && v.enabled !== false)
+        ) {
+          const msg = '酒馆后端代理不支持 Vibe 画风参考（请切为「浏览器直连」）';
+          runtimeNotes.push(msg);
+          console.warn(`[绘梦] ${msg}`);
+        }
         const ctx = getStContext();
         await syncTavernSecretKey(apiKey, cfg);
         const resp = await fetch('/api/novelai/generate-image', {
@@ -791,11 +803,16 @@ export function generateImageWithNovelAI(
         // 浏览器直连模式：装配画风参考（Vibe）与人物长相参考（Director Ref）
         const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg);
         if (vibePayload) {
-          const { count, ...vibeFields } = vibePayload;
-          vibeCount = count || 0;
-          Object.assign(req.directBody.parameters, vibeFields);
-          runtimeNotes.push(`画风参考 ${count} 张`);
-          saveConfig('vibe-cache');
+          const { count, appliedNames: _appliedNames, skippedReasons = [], ...vibeFields } = vibePayload;
+          if (count > 0) {
+            vibeCount = count;
+            Object.assign(req.directBody.parameters, vibeFields);
+            runtimeNotes.push(`画风参考 ${count} 张`);
+            saveConfig('vibe-cache');
+          }
+          if (skippedReasons.length > 0) {
+            runtimeNotes.push(`Vibe 跳过：${skippedReasons.join('；')}`);
+          }
         }
 
         const dirPayload = await resolveDirectorRefPayloadForModel(req.actualModel, req.boundRefImageIds, cfg);
