@@ -102,6 +102,9 @@ const SLOT_INLINE_CSS = `
   line-height: 0;
   background: transparent;
 }
+.hm-img-frame.hm-has-multi {
+  touch-action: pan-y;
+}
 .hm-img-frame img {
   display: block;
   width: 100%;
@@ -112,6 +115,11 @@ const SLOT_INLINE_CSS = `
   cursor: zoom-in;
   user-select: none;
   -webkit-user-drag: none;
+  transition: transform 0.16s ease-out;
+  will-change: transform;
+}
+.hm-img-frame img.is-swiping {
+  transition: none;
 }
 .hm-img-kebab {
   position: absolute;
@@ -133,27 +141,6 @@ const SLOT_INLINE_CSS = `
   padding: 0;
 }
 .hm-img-kebab:hover { background: rgba(16,18,26,0.82); }
-.hm-img-pager-btn {
-  position: absolute;
-  bottom: 8px;
-  z-index: 4;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  border: 1px solid rgba(255,255,255,0.22);
-  background: rgba(16,18,26,0.52);
-  color: #ffffff;
-  font-size: 16px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  padding: 0;
-}
-.hm-img-pager-btn:hover { background: rgba(16,18,26,0.82); }
-.hm-img-pager-btn.is-prev { left: 8px; }
-.hm-img-pager-btn.is-next { right: 8px; }
 .hm-img-page-badge {
   position: absolute;
   left: 8px;
@@ -206,13 +193,27 @@ let onInpaintRequest = null;
 const pregenTriggeredMd5 = new Set();
 const autoGenTriggeredSlots = new WeakSet();
 const autoExtProcessedMessages = new WeakSet();
+const slotStateByWrap = new WeakMap();
 
-// 顶层共享浮动菜单实例
+// 顶层共享迷你浮动工具栏实例
 let activePopMenu = null;
 let activePopBackdrop = null;
 let activePopAnchor = null;
 let activePopCleanup = null;
 let suppressImgClickUntil = 0;
+
+const MINI_ICONS = {
+  download:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  edit:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  inpaint:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9.06 11.9 8.07-8.06a2.85 2.85 0 1 1 4.03 4.03l-8.06 8.08"/><path d="M7.07 14.94c-1.66 0-3 1.35-3 3.02 0 1.33-2.5 1.52-2 2.02 1.08 1.1 2.49 2.02 4 2.02 2.2 0 4-1.8 4-4.04a3.01 3.01 0 0 0-3-3.02z"/></svg>',
+  regen:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
+  collapse:
+    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/></svg>',
+};
 
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -333,6 +334,8 @@ function getTopViewportAnchorRect(btnEl) {
     bottom: rect.bottom + offsetY,
     left: rect.left + offsetX,
     right: rect.right + offsetX,
+    width: rect.width,
+    height: rect.height,
   };
 }
 
@@ -344,6 +347,87 @@ function stopBubbleOnly(el) {
   });
 }
 
+/**
+ * 零抖动原地翻页：先预解码目标图片，并锁定容器高度后仅替换 img.src 与角标文本，绝不销毁 DOM
+ */
+async function flipSlotPageInPlace(wrapEl, delta) {
+  const state = slotStateByWrap.get(wrapEl);
+  if (!state || state.flipping || !state.cached || state.cached.total <= 1) return null;
+
+  state.flipping = true;
+  try {
+    const next = await setActiveImageIndex(state.md5Key, state.cached.index + delta);
+    if (!next || !next.src) return null;
+
+    // 预加载并解码目标图，避免 src 切换瞬间闪白或高度塌陷
+    await new Promise((resolve) => {
+      const pre = new Image();
+      pre.onload = () => {
+        if (typeof pre.decode === 'function') {
+          pre.decode().then(resolve).catch(resolve);
+        } else {
+          resolve();
+        }
+      };
+      pre.onerror = resolve;
+      pre.src = next.src;
+      setTimeout(resolve, 350);
+    });
+
+    const { frameEl, imgEl, pageBadgeEl } = state;
+    if (frameEl && imgEl && frameEl.isConnected) {
+      const lockedHeight = Math.round(frameEl.getBoundingClientRect().height);
+      if (lockedHeight > 0) {
+        frameEl.style.minHeight = `${lockedHeight}px`;
+      }
+
+      const releaseLock = () => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (frameEl) frameEl.style.minHeight = '';
+          });
+        });
+      };
+
+      const fallbackTimer = setTimeout(releaseLock, 260);
+      imgEl.addEventListener(
+        'load',
+        () => {
+          clearTimeout(fallbackTimer);
+          releaseLock();
+        },
+        { once: true }
+      );
+      imgEl.addEventListener(
+        'error',
+        () => {
+          clearTimeout(fallbackTimer);
+          releaseLock();
+        },
+        { once: true }
+      );
+
+      imgEl.src = next.src;
+      if (imgEl.complete) {
+        clearTimeout(fallbackTimer);
+        releaseLock();
+      }
+    }
+
+    state.cached = next;
+    if (pageBadgeEl) {
+      pageBadgeEl.textContent = `${next.index + 1}/${next.total}`;
+      pageBadgeEl.title = `第 ${next.index + 1} 页，共 ${next.total} 页`;
+    }
+    return next;
+  } finally {
+    state.flipping = false;
+  }
+}
+
+/**
+ * 迷你单行图标悬浮工具栏（紧贴 ⋮ 左侧/下方展开，极小占地不挡画面）
+ */
 function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
   if (activePopMenu && activePopAnchor === anchorBtn) {
     suppressImgClickUntil = Date.now() + 450;
@@ -352,9 +436,9 @@ function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
   }
   closeActiveImageMenu();
 
-  let currentCached = cached;
+  const getCurrentCached = () => slotStateByWrap.get(wrapEl)?.cached || cached;
 
-  // 透明防穿透遮罩层：拦截菜单外的所有点击/触摸，彻底防止误触底层图片
+  // 透明防穿透遮罩层：拦截工具栏外的所有点击/触摸，彻底防止误触底层图片
   const backdrop = document.createElement('div');
   backdrop.className = 'hm-pop-backdrop';
   const dismissFromBackdrop = (e) => {
@@ -368,158 +452,168 @@ function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
     e.preventDefault();
     e.stopPropagation();
   });
-  backdrop.addEventListener('touchstart', (e) => {
-    e.stopPropagation();
-  }, { passive: true });
+  backdrop.addEventListener(
+    'touchstart',
+    (e) => {
+      e.stopPropagation();
+    },
+    { passive: true }
+  );
   backdrop.addEventListener('click', dismissFromBackdrop);
 
-  const menu = document.createElement('div');
-  menu.className = 'hm-pop-menu';
-  menu.setAttribute('role', 'menu');
-  stopBubbleOnly(menu);
-  menu.addEventListener('click', (e) => e.stopPropagation());
+  const bar = document.createElement('div');
+  bar.className = 'hm-pop-menu hm-mini-bar';
+  bar.setAttribute('role', 'toolbar');
+  bar.setAttribute('aria-label', '图片快捷操作');
+  stopBubbleOnly(bar);
+  bar.addEventListener('click', (e) => e.stopPropagation());
 
-  const rebuildMenuContent = () => {
-    menu.innerHTML = '';
+  const initCached = getCurrentCached();
 
-    // 多张历史图切换行
-    if (currentCached && currentCached.total > 1) {
-      const histRow = document.createElement('div');
-      histRow.className = 'hm-pop-history';
+  // 多图时：超迷你内联翻页箭头 [‹] 1/3 [›]，零冗余文字
+  if (initCached && initCached.total > 1) {
+    const navWrap = document.createElement('div');
+    navWrap.className = 'hm-mini-nav';
 
-      const prevBtn = document.createElement('button');
-      prevBtn.type = 'button';
-      prevBtn.className = 'hm-pop-nav-btn';
-      prevBtn.textContent = '◀ 上一张';
-      stopBubbleOnly(prevBtn);
-      prevBtn.addEventListener('click', async (e) => {
+    const prevBtn = document.createElement('button');
+    prevBtn.type = 'button';
+    prevBtn.className = 'hm-mini-btn hm-mini-arrow';
+    prevBtn.textContent = '‹';
+    prevBtn.title = '上一张';
+    prevBtn.setAttribute('aria-label', '上一张');
+
+    const counter = document.createElement('span');
+    counter.className = 'hm-mini-count';
+    counter.textContent = `${initCached.index + 1}/${initCached.total}`;
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.className = 'hm-mini-btn hm-mini-arrow';
+    nextBtn.textContent = '›';
+    nextBtn.title = '下一张';
+    nextBtn.setAttribute('aria-label', '下一张');
+
+    const bindNav = (btn, delta) => {
+      stopBubbleOnly(btn);
+      btn.addEventListener('click', async (e) => {
         e.preventDefault();
         e.stopPropagation();
         suppressImgClickUntil = Date.now() + 500;
-        const next = await setActiveImageIndex(md5Key, currentCached.index - 1);
+        const next = await flipSlotPageInPlace(wrapEl, delta);
         if (next) {
-          currentCached = next;
-          renderSlotContent(wrapEl, tag, md5Key, next);
-          rebuildMenuContent();
+          counter.textContent = `${next.index + 1}/${next.total}`;
         }
       });
-
-      const counter = document.createElement('span');
-      counter.textContent = `${currentCached.index + 1}/${currentCached.total}`;
-
-      const nextBtn = document.createElement('button');
-      nextBtn.type = 'button';
-      nextBtn.className = 'hm-pop-nav-btn';
-      nextBtn.textContent = '下一张 ▶';
-      stopBubbleOnly(nextBtn);
-      nextBtn.addEventListener('click', async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        suppressImgClickUntil = Date.now() + 500;
-        const next = await setActiveImageIndex(md5Key, currentCached.index + 1);
-        if (next) {
-          currentCached = next;
-          renderSlotContent(wrapEl, tag, md5Key, next);
-          rebuildMenuContent();
-        }
-      });
-
-      histRow.append(prevBtn, counter, nextBtn);
-      menu.appendChild(histRow);
-    }
-
-    const addAction = (label, onClick, { accent = false } = {}) => {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = `hm-pop-item${accent ? ' is-accent' : ''}`;
-      item.textContent = label;
-      stopBubbleOnly(item);
-      item.addEventListener('click', async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        suppressImgClickUntil = Date.now() + 500;
-        closeActiveImageMenu();
-        await onClick();
-      });
-      menu.appendChild(item);
     };
+    bindNav(prevBtn, -1);
+    bindNav(nextBtn, 1);
 
-    addAction('纯净下载', async () => {
-      try {
-        await downloadCleanImage(currentCached.src, `huimeng_${md5Key.slice(0, 8)}_${Date.now()}.png`);
-        notify('已纯净下载（已剥离提示词元数据与隐写信息）', 'success');
-      } catch (err) {
-        notify(`下载失败：${err?.message || err}`, 'error');
-      }
+    const sep = document.createElement('span');
+    sep.className = 'hm-mini-sep';
+
+    navWrap.append(prevBtn, counter, nextBtn);
+    bar.append(navWrap, sep);
+  }
+
+  const addIconAction = (title, iconSvg, onClick, { accent = false } = {}) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `hm-mini-btn${accent ? ' is-accent' : ''}`;
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.innerHTML = iconSvg;
+    stopBubbleOnly(btn);
+    btn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      suppressImgClickUntil = Date.now() + 500;
+      closeActiveImageMenu();
+      await onClick();
     });
-
-    addAction('编辑 Tag', () => {
-      if (typeof onEditTagRequest === 'function') {
-        onEditTagRequest({
-          rawTag: tag,
-          md5: md5Key,
-          entry: currentCached.entry,
-          slotEl: wrapEl,
-          messageText: getMessageContextText(wrapEl),
-          onUpdated: () => refreshSlotByElement(wrapEl),
-        });
-      }
-    });
-
-    addAction('局部重绘', () => {
-      if (typeof onInpaintRequest === 'function') {
-        onInpaintRequest({
-          rawTag: tag,
-          md5: md5Key,
-          src: currentCached.src,
-          entry: currentCached.entry,
-          slotEl: wrapEl,
-          messageText: getMessageContextText(wrapEl),
-          onUpdated: () => refreshSlotByElement(wrapEl),
-        });
-      }
-    });
-
-    addAction(
-      '重新生成',
-      () => {
-        triggerSlotGenerate(wrapEl, tag, md5Key);
-      },
-      { accent: true }
-    );
-
-    addAction('折叠图片', () => {
-      wrapEl.dataset.hmCollapsed = 'true';
-      renderSlotContent(wrapEl, tag, md5Key, currentCached);
-    });
+    bar.appendChild(btn);
   };
 
-  rebuildMenuContent();
-  document.body.append(backdrop, menu);
+  addIconAction('纯净下载（去除元数据）', MINI_ICONS.download, async () => {
+    const cur = getCurrentCached();
+    if (!cur?.src) return;
+    try {
+      await downloadCleanImage(cur.src, `huimeng_${md5Key.slice(0, 8)}_${Date.now()}.png`);
+      notify('已纯净下载（已剥离提示词元数据与隐写信息）', 'success');
+    } catch (err) {
+      notify(`下载失败：${err?.message || err}`, 'error');
+    }
+  });
+
+  addIconAction('编辑 Tag', MINI_ICONS.edit, () => {
+    const cur = getCurrentCached();
+    if (typeof onEditTagRequest === 'function') {
+      onEditTagRequest({
+        rawTag: tag,
+        md5: md5Key,
+        entry: cur?.entry,
+        slotEl: wrapEl,
+        messageText: getMessageContextText(wrapEl),
+        onUpdated: () => refreshSlotByElement(wrapEl),
+      });
+    }
+  });
+
+  addIconAction('局部重绘', MINI_ICONS.inpaint, () => {
+    const cur = getCurrentCached();
+    if (typeof onInpaintRequest === 'function') {
+      onInpaintRequest({
+        rawTag: tag,
+        md5: md5Key,
+        src: cur?.src,
+        entry: cur?.entry,
+        slotEl: wrapEl,
+        messageText: getMessageContextText(wrapEl),
+        onUpdated: () => refreshSlotByElement(wrapEl),
+      });
+    }
+  });
+
+  addIconAction(
+    '重新生成',
+    MINI_ICONS.regen,
+    () => {
+      triggerSlotGenerate(wrapEl, tag, md5Key);
+    },
+    { accent: true }
+  );
+
+  addIconAction('折叠图片', MINI_ICONS.collapse, () => {
+    const cur = getCurrentCached();
+    wrapEl.dataset.hmCollapsed = 'true';
+    renderSlotContent(wrapEl, tag, md5Key, cur);
+  });
+
+  document.body.append(backdrop, bar);
   activePopBackdrop = backdrop;
-  activePopMenu = menu;
+  activePopMenu = bar;
   activePopAnchor = anchorBtn;
 
-  // 智能防裁切定位（适配 360px 窄屏）
+  // 优先紧贴 ⋮ 按钮左侧同行展开（几乎零遮挡图片主体）；空间不足时回落到 ⋮ 正下方右对齐
   const anchor = getTopViewportAnchorRect(anchorBtn);
-  const menuRect = menu.getBoundingClientRect();
+  const barRect = bar.getBoundingClientRect();
   const margin = 8;
   const vw = window.innerWidth;
   const vh = window.innerHeight;
 
-  let left = anchor.right - menuRect.width;
-  if (left < margin) left = margin;
-  if (left + menuRect.width > vw - margin) {
-    left = Math.max(margin, vw - menuRect.width - margin);
-  }
+  let left = anchor.left - barRect.width - 6;
+  let top = anchor.top + (anchor.height - barRect.height) / 2;
 
-  let top = anchor.bottom + 6;
-  if (top + menuRect.height > vh - margin) {
-    top = Math.max(margin, anchor.top - menuRect.height - 6);
+  if (left < margin) {
+    left = Math.max(margin, Math.min(anchor.right - barRect.width, vw - barRect.width - margin));
+    top = anchor.bottom + 6;
   }
+  if (top + barRect.height > vh - margin) {
+    top = Math.max(margin, anchor.top - barRect.height - 6);
+  }
+  if (top < margin) top = margin;
 
-  menu.style.left = `${Math.round(left)}px`;
-  menu.style.top = `${Math.round(top)}px`;
+  bar.style.left = `${Math.round(left)}px`;
+  bar.style.top = `${Math.round(top)}px`;
 
   const onKeyDown = (e) => {
     if (e.key === 'Escape') closeActiveImageMenu();
@@ -533,6 +627,121 @@ function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
     document.removeEventListener('keydown', onKeyDown, true);
     window.removeEventListener('resize', onResize);
   };
+}
+
+/**
+ * 为多图容器绑定横向滑动翻页（拦截冒泡 + preventDefault 防止触发酒馆楼层左右滑重 roll，保留纵向滚动）
+ */
+function attachMultiImageSwipe(frame, img, wrapEl) {
+  const doc = frame.ownerDocument || document;
+  let tracking = false;
+  let startX = 0;
+  let startY = 0;
+  let lastDx = 0;
+  let axis = '';
+
+  frame.addEventListener(
+    'touchstart',
+    (e) => {
+      const state = slotStateByWrap.get(wrapEl);
+      if (!state || !state.cached || state.cached.total <= 1) return;
+      if (e.touches.length !== 1) return;
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      // 阻止事件冒泡给酒馆消息楼层（彻底屏蔽酒馆左右滑重 roll）
+      e.stopPropagation();
+      tracking = true;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      lastDx = 0;
+      axis = '';
+    },
+    { passive: true }
+  );
+
+  frame.addEventListener(
+    'touchmove',
+    (e) => {
+      if (!tracking || e.touches.length !== 1) return;
+      const dx = e.touches[0].clientX - startX;
+      const dy = e.touches[0].clientY - startY;
+      if (!axis && (Math.abs(dx) >= 10 || Math.abs(dy) >= 10)) {
+        axis = Math.abs(dx) > Math.abs(dy) * 1.08 ? 'x' : 'y';
+      }
+      if (axis === 'x') {
+        e.stopPropagation();
+        e.preventDefault();
+        lastDx = dx;
+        img.classList.add('is-swiping');
+        const damped = Math.max(-44, Math.min(44, dx * 0.32));
+        img.style.transform = `translateX(${damped}px)`;
+      } else if (axis === 'y') {
+        tracking = false;
+      }
+    },
+    { passive: false }
+  );
+
+  const finishTouch = (e) => {
+    if (!tracking) return;
+    if (axis === 'x') {
+      e.stopPropagation();
+    }
+    const finalAxis = axis;
+    const finalDx = lastDx;
+    tracking = false;
+    axis = '';
+    lastDx = 0;
+    img.classList.remove('is-swiping');
+    img.style.transform = '';
+
+    if (finalAxis === 'x' && Math.abs(finalDx) >= 34) {
+      suppressImgClickUntil = Date.now() + 450;
+      flipSlotPageInPlace(wrapEl, finalDx < 0 ? 1 : -1);
+    }
+  };
+
+  frame.addEventListener('touchend', finishTouch, { passive: true });
+  frame.addEventListener('touchcancel', finishTouch, { passive: true });
+
+  // 桌面端鼠标横向拖拽翻页（仅在按下时临时挂监听，零内存泄漏，不干扰单击预览 / 双击重绘）
+  frame.addEventListener('mousedown', (e) => {
+    const state = slotStateByWrap.get(wrapEl);
+    if (!state || !state.cached || state.cached.total <= 1) return;
+    if (e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    const mStartX = e.clientX;
+    const mStartY = e.clientY;
+    let mAxis = '';
+    let mLastDx = 0;
+
+    const onMouseMove = (ev) => {
+      const dx = ev.clientX - mStartX;
+      const dy = ev.clientY - mStartY;
+      if (!mAxis && (Math.abs(dx) >= 12 || Math.abs(dy) >= 12)) {
+        mAxis = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'x' : 'y';
+      }
+      if (mAxis === 'x') {
+        mLastDx = dx;
+        img.classList.add('is-swiping');
+        const damped = Math.max(-44, Math.min(44, dx * 0.32));
+        img.style.transform = `translateX(${damped}px)`;
+      }
+    };
+
+    const onMouseUp = () => {
+      doc.removeEventListener('mousemove', onMouseMove);
+      doc.removeEventListener('mouseup', onMouseUp);
+      img.classList.remove('is-swiping');
+      img.style.transform = '';
+      if (mAxis === 'x' && Math.abs(mLastDx) >= 42) {
+        suppressImgClickUntil = Date.now() + 450;
+        flipSlotPageInPlace(wrapEl, mLastDx < 0 ? 1 : -1);
+      }
+    };
+
+    doc.addEventListener('mousemove', onMouseMove);
+    doc.addEventListener('mouseup', onMouseUp);
+  });
 }
 
 function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
@@ -549,6 +758,7 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
 
   // 尚未出图：显示极简生成按钮
   if (!cached || !cached.src) {
+    slotStateByWrap.delete(wrapEl);
     const btn = doc.createElement('button');
     btn.type = 'button';
     btn.className = 'hm-gen-btn';
@@ -569,6 +779,7 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   // 折叠态：仅显示一条精致的折叠小条，点击即展开
   const collapsed = wrapEl.dataset.hmCollapsed === 'true';
   if (collapsed) {
+    slotStateByWrap.delete(wrapEl);
     const pill = doc.createElement('button');
     pill.type = 'button';
     pill.className = 'hm-collapse-pill';
@@ -582,9 +793,9 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     return;
   }
 
-  // 展开态：只保留干净图片本体 + 右上角半透明悬浮 ⋮ 按钮
+  // 展开态：干净图片本体 + 右上角悬浮 ⋮ 按钮（多图时左上角迷你页码，支持直接左右滑动翻页）
   const frame = doc.createElement('div');
-  frame.className = 'hm-img-frame';
+  frame.className = cached.total > 1 ? 'hm-img-frame hm-has-multi' : 'hm-img-frame';
 
   const img = doc.createElement('img');
   img.src = cached.src;
@@ -592,7 +803,19 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   img.loading = 'lazy';
   img.referrerPolicy = 'no-referrer';
 
-  // 单击打开单张图片控制台 & 双击直接重画（防冲突 + 防菜单穿透）
+  const slotState = {
+    wrapEl,
+    tag,
+    md5Key,
+    cached,
+    imgEl: img,
+    frameEl: frame,
+    pageBadgeEl: null,
+    flipping: false,
+  };
+  slotStateByWrap.set(wrapEl, slotState);
+
+  // 单击打开单张图片控制台 & 双击直接重画（读取实时 slotState.cached，翻页后点击始终指向当前图）
   let clickTimer = null;
   img.addEventListener('click', () => {
     if (Date.now() < suppressImgClickUntil || activePopMenu) return;
@@ -603,14 +826,15 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     clickTimer = setTimeout(() => {
       clickTimer = null;
       if (Date.now() < suppressImgClickUntil || activePopMenu) return;
-      if (typeof onPreviewRequest === 'function') {
+      const cur = slotState.cached;
+      if (typeof onPreviewRequest === 'function' && cur) {
         onPreviewRequest({
-          src: cached.src,
+          src: cur.src,
           rawTag: tag,
           md5: md5Key,
-          entry: cached.entry,
-          index: cached.index,
-          total: cached.total,
+          entry: cur.entry,
+          index: cur.index,
+          total: cur.total,
           slotEl: wrapEl,
         });
       }
@@ -633,7 +857,7 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   kebabBtn.type = 'button';
   kebabBtn.className = 'hm-img-kebab';
   kebabBtn.title = '图片操作';
-  kebabBtn.setAttribute('aria-label', '图片操作菜单');
+  kebabBtn.setAttribute('aria-label', '图片快捷操作栏');
   kebabBtn.textContent = '⋮';
   ['pointerdown', 'mousedown', 'touchstart'].forEach((evt) => {
     kebabBtn.addEventListener(evt, (e) => {
@@ -645,53 +869,20 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     e.preventDefault();
     e.stopPropagation();
     suppressImgClickUntil = Date.now() + 500;
-    openImageActionMenu(kebabBtn, { wrapEl, tag, md5Key, cached });
+    openImageActionMenu(kebabBtn, { wrapEl, tag, md5Key, cached: slotState.cached });
   });
 
   frame.append(img, kebabBtn);
 
-  // 多张历史图时：角落轻量左右翻页箭头 + 当前页码角标（不遮挡主体）
+  // 多张历史图时：仅保留左上角极小页码角标 + 图片本体直接左右滑动翻页（拦截酒馆楼层滑屏重 roll）
   if (cached.total > 1) {
     const pageBadge = doc.createElement('span');
     pageBadge.className = 'hm-img-page-badge';
     pageBadge.textContent = `${cached.index + 1}/${cached.total}`;
-    pageBadge.title = `第 ${cached.index + 1} 页，共 ${cached.total} 页`;
-
-    const bindPagerBtn = (btn, delta) => {
-      ['pointerdown', 'mousedown', 'touchstart'].forEach((evt) => {
-        btn.addEventListener(evt, (e) => {
-          e.stopPropagation();
-          suppressImgClickUntil = Date.now() + 500;
-        });
-      });
-      btn.addEventListener('click', async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        suppressImgClickUntil = Date.now() + 500;
-        const next = await setActiveImageIndex(md5Key, cached.index + delta);
-        if (next) {
-          renderSlotContent(wrapEl, tag, md5Key, next);
-        }
-      });
-    };
-
-    const prevBtn = doc.createElement('button');
-    prevBtn.type = 'button';
-    prevBtn.className = 'hm-img-pager-btn is-prev';
-    prevBtn.title = '上一张';
-    prevBtn.setAttribute('aria-label', '上一张');
-    prevBtn.textContent = '‹';
-    bindPagerBtn(prevBtn, -1);
-
-    const nextBtn = doc.createElement('button');
-    nextBtn.type = 'button';
-    nextBtn.className = 'hm-img-pager-btn is-next';
-    nextBtn.title = '下一张';
-    nextBtn.setAttribute('aria-label', '下一张');
-    nextBtn.textContent = '›';
-    bindPagerBtn(nextBtn, 1);
-
-    frame.append(pageBadge, prevBtn, nextBtn);
+    pageBadge.title = `第 ${cached.index + 1} 页，共 ${cached.total} 页（左右滑动翻页）`;
+    slotState.pageBadgeEl = pageBadge;
+    frame.appendChild(pageBadge);
+    attachMultiImageSwipe(frame, img, wrapEl);
   }
 
   if (isLoading) {

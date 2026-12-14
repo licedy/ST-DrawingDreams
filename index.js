@@ -15,6 +15,7 @@ import { syncHuimengTheme } from './ui/themeSync.js';
 import { openEditTagModal } from './ui/editModal.js';
 import { openInpaintModal } from './ui/inpaintModal.js';
 import { initGlobalHelpTips } from './ui/helpTip.js';
+import { HUIMENG_VERSION } from './core/version.js';
 
 const STYLE_LINK_ID = 'huimeng-main-stylesheet';
 
@@ -109,7 +110,7 @@ export async function bootstrapHuimeng(options = {}) {
   setTimeout(() => registerSillyTavernMenuButtons(() => panelApi.openPanel()), 1800);
 
   const api = {
-    version: '0.2.0',
+    version: HUIMENG_VERSION,
     openPanel: (tab) => panelApi.openPanel(tab),
     closePanel: () => panelApi.closePanel(),
     togglePanel: () => panelApi.togglePanel(),

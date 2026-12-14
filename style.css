@@ -172,6 +172,18 @@
   white-space: nowrap;
 }
 
+.hm-brand-ver {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hm-text-soft);
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
 .hm-header-actions {
   display: flex;
   align-items: center;
@@ -1194,6 +1206,10 @@
   background: transparent;
 }
 
+.hm-img-frame.hm-has-multi {
+  touch-action: pan-y;
+}
+
 .hm-img-frame img {
   display: block;
   width: 100%;
@@ -1204,6 +1220,12 @@
   cursor: zoom-in;
   user-select: none;
   -webkit-user-drag: none;
+  transition: transform 0.16s ease-out;
+  will-change: transform;
+}
+
+.hm-img-frame img.is-swiping {
+  transition: none;
 }
 
 .hm-img-kebab {
@@ -1232,35 +1254,6 @@
   background: rgba(16, 18, 26, 0.82);
   transform: scale(1.05);
 }
-
-.hm-img-pager-btn {
-  position: absolute;
-  bottom: 8px;
-  z-index: 4;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(16, 18, 26, 0.52);
-  backdrop-filter: blur(5px);
-  color: #ffffff;
-  font-size: 16px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  padding: 0;
-  transition: background 0.14s ease, transform 0.14s var(--hm-ease);
-}
-
-.hm-img-pager-btn:hover {
-  background: rgba(16, 18, 26, 0.84);
-  transform: scale(1.06);
-}
-
-.hm-img-pager-btn.is-prev { left: 8px; }
-.hm-img-pager-btn.is-next { right: 8px; }
 
 .hm-img-page-badge {
   position: absolute;
@@ -1315,7 +1308,7 @@
   color: var(--hm-text);
 }
 
-/* 浮动 ⋮ 弹出菜单防穿透遮罩与菜单本体（挂载于顶层 body，防裁切防溢出 360px 屏幕） */
+/* 浮动 ⋮ 超迷你单行图标快捷栏（挂载于顶层 body，极低高度不遮挡图片主体） */
 .hm-pop-backdrop {
   position: fixed;
   inset: 0;
@@ -1324,79 +1317,81 @@
   touch-action: none;
 }
 
-.hm-pop-menu {
+.hm-pop-menu.hm-mini-bar {
   position: fixed;
   z-index: 99992;
-  min-width: 196px;
-  max-width: min(244px, calc(100vw - 16px));
-  padding: 6px;
-  border-radius: 13px;
+  max-width: calc(100vw - 16px);
+  padding: 4px 5px;
+  border-radius: 999px;
   background: var(--hm-menu-bg);
   border: 1px solid var(--hm-border-strong);
   box-shadow: var(--hm-shadow-pop);
   color: var(--hm-text);
   font-family: var(--hm-font);
-  display: flex;
-  flex-direction: column;
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
   gap: 2px;
+  white-space: nowrap;
 }
 
-.hm-pop-history {
-  display: flex;
+.hm-mini-nav {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 4px 4px 6px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--hm-border);
-  font-size: 12px;
+  gap: 1px;
+}
+
+.hm-mini-count {
+  font-size: 11px;
+  line-height: 1;
+  padding: 0 3px;
   color: var(--hm-text-soft);
   font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 
-.hm-pop-nav-btn {
-  min-height: 28px;
-  padding: 0 7px;
-  border-radius: 7px;
-  border: 1px solid var(--hm-border);
-  background: var(--hm-surface-alt);
-  color: var(--hm-text);
-  font-size: 11.5px;
-  cursor: pointer;
-  white-space: nowrap;
+.hm-mini-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--hm-border-strong);
+  flex-shrink: 0;
 }
 
-.hm-pop-nav-btn:hover {
-  border-color: var(--hm-accent);
-}
-
-.hm-pop-item {
-  width: 100%;
-  min-height: 36px;
-  padding: 0 10px;
+.hm-mini-btn {
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border: none;
-  border-radius: 8px;
+  border-radius: 50%;
   background: transparent;
   color: var(--hm-text);
-  font-size: 13px;
-  font-family: inherit;
-  text-align: left;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  justify-content: center;
   cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.12s ease;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.12s ease;
 }
 
-.hm-pop-item:hover {
+.hm-mini-btn:hover {
   background: var(--hm-surface-alt);
 }
 
-.hm-pop-item.is-accent {
+.hm-mini-btn:active {
+  transform: scale(0.92);
+}
+
+.hm-mini-btn.hm-mini-arrow {
+  width: 24px;
+  height: 28px;
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 600;
+}
+
+.hm-mini-btn.is-accent {
   color: var(--hm-accent);
-  font-weight: 500;
 }
 
 /* ==================== 弹窗通用（编辑 Tag / 局部重绘） ==================== */
@@ -2099,6 +2094,136 @@
 
 .hm-switch-sm input:checked + .hm-switch-track::after {
   transform: translateX(16px);
+}
+
+/* Vibe 滤镜库快速挑入面板与所属分组标签 */
+.hm-vg-picker {
+  margin: 0 0 10px;
+  padding: 9px;
+  border-radius: var(--hm-radius-sm);
+  background: var(--hm-surface-alt);
+  border: 1px solid var(--hm-border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hm-vg-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hm-text);
+}
+
+.hm-vg-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.hm-vg-pick-item {
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+  color: var(--hm-text);
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.hm-vg-pick-item:hover {
+  border-color: var(--hm-accent);
+}
+
+.hm-vg-pick-item.is-picked {
+  border-color: var(--hm-accent);
+  background: var(--hm-accent-soft);
+}
+
+.hm-vg-pick-thumb {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  background: var(--hm-input-bg);
+  border: 1px solid var(--hm-border);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  color: var(--hm-text-muted);
+  flex-shrink: 0;
+}
+
+.hm-vg-pick-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.hm-vg-pick-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hm-vg-pick-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hm-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-vg-pick-sub {
+  font-size: 11px;
+  color: var(--hm-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-vg-pick-mark {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hm-accent);
+  flex-shrink: 0;
+}
+
+.hm-vibe-group-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.hm-vibe-gtag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--hm-accent-soft);
+  border: 1px solid var(--hm-border-strong);
+  color: var(--hm-accent);
+}
+
+.hm-vibe-gtag.is-empty {
+  background: var(--hm-input-bg);
+  border-color: var(--hm-border);
+  color: var(--hm-text-muted);
 }
 
 /* ==================== 画风预览条与预览整理弹窗 ==================== */

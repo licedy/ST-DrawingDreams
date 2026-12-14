@@ -1,15 +1,14 @@
 /**
- * 「绘梦」参考图工坊引擎（100% 兼容旧版 chatu8_config_images 数据库、旧版酒馆服务端存储与 .naiv4vibe / 分组 JSON 格式）
+ * 「绘梦」画风参考（Vibe 滤镜库 + 方案分组）与角色绑图参考引擎
  * - 存储读取兼容：
  *   1) 自动兼容读取旧版酒馆服务端配置存储（extension_settings['st-chatu8'].configImageStorage[id].path）
- *   2) 直连 IndexedDB chatu8_config_images（版本 2，store: config_images，keyPath: "id"），兼容嵌套 data 结构与 dataURL/base64 文本
- * - Vibe Transfer：
- *   1) 支持导入官方 .naiv4vibe / .naiv4vibebundle、旧版 st-chatu8 导出的 Vibe 分组 .json 与预设 .json
- *   2) 支持导出单条 .naiv4vibe 与导出整组兼容旧版的分组 .json
- *   3) 支持上传普通图片调用 /ai/encode-vibe 编码并以标准 .naiv4vibe 格式缓存在 chatu8_config_images
- *   4) 支持按原分组完整继承旧版 st-chatu8 的 vibeGroups 与 vibePresets（通过 vibeDataId 精准回溯预设名与缩略图）
- *   5) 按模型（V3 / V4 / V4.5 / V5）组装 reference_image_multiple / reference_image_multiple_cached / reference_strength_multiple
- * - 人物长相参考（NAI v4.5 / v5）：合并简化为统一卡片列表 + 自动接收角色绑定的立绘参考图
+ *   2) 直连 IndexedDB chatu8_config_images（版本 2，store: config_images，keyPath: "id"）
+ * - Vibe 架构（滤镜库 + 方案分组分离）：
+ *   1) vibeLibrary：统一保管所有导入的 .naiv4vibe / .naiv4vibebundle、图片编码与旧版预设
+ *   2) vibeGroups：每个方案分组只保存引用清单 items: [{ vibeId, enabled, strength }]，可自由组合与单独开关/调强度
+ *   3) 100% 无损自动迁移旧结构（vibeGroups[].vibes / ref.vibes）
+ *   4) 支持导入官方 .naiv4vibe / .naiv4vibebundle、旧版 Vibe 分组 .json 与预设 .json，并支持导出单条与整组
+ * - 角色参考图（NAI v4.5 / v5）：直接服务「角色与换装」页绑定的立绘参考图
  */
 
 import { getConfig } from './config.js';
@@ -23,7 +22,6 @@ export const CONFIG_IDB_STORE = 'config_images';
 let configDbInstance = null;
 let configDbPromise = null;
 
-// 运行期内存缓存：避免每次渲染重复拉取服务端大 JSON
 const vibeTextRuntimeCache = new Map();
 
 function genUUID() {
@@ -85,7 +83,6 @@ function normalizeDecodedConfigText(raw) {
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     return trimmed;
   }
-  // 兼容旧版酒馆服务端存储为纯 base64 文本的情况
   if (/^[A-Za-z0-9+/=\r\n]+$/.test(trimmed) && trimmed.length >= 16) {
     try {
       const decoded = decodeBase64ToUtf8(trimmed).replace(/^\uFEFF/, '').trim();
@@ -207,7 +204,6 @@ export async function saveConfigImage(dataUrl, existingId = '') {
 export async function getConfigImage(id) {
   if (!id) return null;
 
-  // 1) 优先兼容读取旧版酒馆服务端存储（configImageStorage[id].path）
   const serverEntry = getLegacyServerConfigStorage()[id];
   if (serverEntry && serverEntry.path && typeof fetch === 'function') {
     try {
@@ -223,7 +219,6 @@ export async function getConfigImage(id) {
     }
   }
 
-  // 2) 回退读取浏览器 IndexedDB（兼容旧版嵌套 data.data 与 Blob/ArrayBuffer/string）
   try {
     const db = await openConfigImagesDB();
     const rec = await new Promise((resolve, reject) => {
@@ -278,7 +273,6 @@ export async function getConfigText(id) {
     return vibeTextRuntimeCache.get(id);
   }
 
-  // 1) 优先兼容读取旧版酒馆服务端配置存储（extension_settings['st-chatu8'].configImageStorage[id].path）
   const serverEntry = getLegacyServerConfigStorage()[id];
   if (serverEntry && serverEntry.path && typeof fetch === 'function') {
     try {
@@ -296,7 +290,6 @@ export async function getConfigText(id) {
     }
   }
 
-  // 2) 回退读取浏览器 IndexedDB（兼容旧版嵌套 data.data、ArrayBuffer、Blob、dataURL）
   try {
     const db = await openConfigImagesDB();
     const rec = await new Promise((resolve, reject) => {
@@ -378,9 +371,6 @@ function selectBucket(w, h, buckets) {
   return best;
 }
 
-/**
- * 将参考图缩放到 NovelAI 标准分桶（V5 等比白底填充，V4.5/V3 适配尺寸），返回纯 base64
- */
 export async function processReferenceImageForNai(dataUrl, model = 'nai-diffusion-4-5-full') {
   const isV5 = String(model).includes('nai-diffusion-5');
   const buckets = isV5 ? REFERENCE_BUCKETS.v5 : REFERENCE_BUCKETS.v4_5;
@@ -449,17 +439,18 @@ function readEncodingString(val) {
   if (val && typeof val === 'object') {
     if (typeof val.data === 'string' && val.data.length > 20) return val.data;
     if (typeof val.encoding === 'string' && val.encoding.length > 20) return val.encoding;
-    if (val.encoding && typeof val.encoding === 'object' && typeof val.encoding.data === 'string' && val.encoding.data.length > 20) {
+    if (
+      val.encoding &&
+      typeof val.encoding === 'object' &&
+      typeof val.encoding.data === 'string' &&
+      val.encoding.data.length > 20
+    ) {
       return val.encoding.data;
     }
   }
   return null;
 }
 
-/**
- * 解析单个/多个 .naiv4vibe / .naiv4vibebundle / 旧版 data:base64 URL / 简易缓存 JSON
- * 始终返回标准 vibe 对象数组
- */
 export function parseVibeFileContent(rawInput) {
   if (!rawInput) return [];
 
@@ -489,12 +480,10 @@ export function parseVibeFileContent(rawInput) {
     );
   }
 
-  // 官方 bundle 文件（包含多条 vibe）
   if (parsed.identifier === 'novelai-vibe-transfer-bundle' && Array.isArray(parsed.vibes)) {
     return parsed.vibes.filter((v) => v && typeof v === 'object');
   }
 
-  // 单个官方 .naiv4vibe 或兼容格式
   if (
     parsed.identifier === 'novelai-vibe-transfer' ||
     (parsed.encodings && typeof parsed.encodings === 'object') ||
@@ -506,9 +495,6 @@ export function parseVibeFileContent(rawInput) {
   return [];
 }
 
-/**
- * 列出单个 vibe JSON 内已包含有效编码的模型键（如 ['v4-5full', 'v5full']）
- */
 export function listAvailableVibeEncodingKeys(vibeObj) {
   if (!vibeObj || typeof vibeObj !== 'object') return [];
   const keys = new Set();
@@ -533,9 +519,6 @@ export function listAvailableVibeEncodingKeys(vibeObj) {
   return Array.from(keys);
 }
 
-/**
- * 从 vibe JSON 中按指定模型键提取 base64 编码字符串
- */
 export function extractEncodingFromVibeJson(vibeObj, encKey) {
   if (!vibeObj || typeof vibeObj !== 'object') return null;
 
@@ -562,7 +545,6 @@ export function extractEncodingFromVibeJson(vibeObj, encKey) {
     }
   }
 
-  // 兼容旧简易缓存格式
   const topStr = readEncodingString(vibeObj.encoding);
   if (topStr) {
     const storedKey = vibeObj.encodingKey || getVibeEncodingKeyForModel(vibeObj.model || '');
@@ -577,9 +559,6 @@ export function extractEncodingFromVibeJson(vibeObj, encKey) {
   return null;
 }
 
-/**
- * 从 vibe JSON 提取预览图 DataURL（优先 thumbnail，其次内置 image）
- */
 export function extractVibePreviewDataUrl(vibeObj) {
   if (!vibeObj || typeof vibeObj !== 'object') return null;
   const candidate = vibeObj.thumbnail || vibeObj.image;
@@ -592,9 +571,6 @@ export function extractVibePreviewDataUrl(vibeObj) {
   return null;
 }
 
-/**
- * 异步读取某条 Vibe 卡片的预览缩略图（兼容 imageId / vibeDataId / 旧版服务端存储 / thumbnail）
- */
 export async function resolveVibeItemThumbnail(vibeItem) {
   if (!vibeItem) return null;
   if (typeof vibeItem.thumbnail === 'string' && vibeItem.thumbnail.startsWith('data:image/')) {
@@ -616,17 +592,330 @@ export async function resolveVibeItemThumbnail(vibeItem) {
   return null;
 }
 
+/* ==================== Vibe 滤镜库 + 方案分组核心存储层 ==================== */
+
+function clampStrength(v, fallback = 0.6) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(1, Math.max(0.05, Number(n.toFixed(2))));
+}
+
+function clampInfo(v, fallback = 1) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(1, Math.max(0.05, Number(n.toFixed(2))));
+}
+
 /**
- * 异步核验一组 Vibe 的真实编码模型与数据可读性（兼容旧版服务端存储与 IndexedDB）
- * 会原地补全 item.availableModels 与 item.encodings，返回 { changed, statusById }
+ * 内部辅助：向 vibeLibrary 写入或复用一条滤镜（按 id / vibeDataId / imageId 去重并补齐缺失信息）
+ */
+export function upsertFilterIntoLibrary(library, raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!raw.vibeDataId && !raw.imageId && !(raw.encodings && Object.keys(raw.encodings).length > 0)) {
+    return null;
+  }
+
+  const existing = library.find(
+    (item) =>
+      item &&
+      ((raw.id && item.id === raw.id) ||
+        (raw.vibeDataId && item.vibeDataId === raw.vibeDataId) ||
+        (!raw.vibeDataId && raw.imageId && item.imageId === raw.imageId))
+  );
+
+  if (existing) {
+    let repaired = false;
+    if (!existing.imageId && raw.imageId) {
+      existing.imageId = String(raw.imageId);
+      repaired = true;
+    }
+    if (!existing.vibeDataId && raw.vibeDataId) {
+      existing.vibeDataId = String(raw.vibeDataId);
+      repaired = true;
+    }
+    if (
+      !existing.thumbnail &&
+      typeof raw.thumbnail === 'string' &&
+      raw.thumbnail.startsWith('data:image/') &&
+      raw.thumbnail.length <= 28000
+    ) {
+      existing.thumbnail = raw.thumbnail;
+      repaired = true;
+    }
+    if (raw.encodings && typeof raw.encodings === 'object') {
+      if (!existing.encodings || typeof existing.encodings !== 'object') existing.encodings = {};
+      for (const [k, v] of Object.entries(raw.encodings)) {
+        if (v && !existing.encodings[k]) {
+          existing.encodings[k] = v;
+          repaired = true;
+        }
+      }
+    }
+    if (Array.isArray(raw.availableModels) && raw.availableModels.length > 0) {
+      const merged = Array.from(new Set([...(existing.availableModels || []), ...raw.availableModels]));
+      if (merged.length !== (existing.availableModels || []).length) {
+        existing.availableModels = merged;
+        repaired = true;
+      }
+    }
+    if (
+      raw.name &&
+      existing.name !== raw.name &&
+      (!existing.name || /^.+ #\d+$/.test(existing.name) || existing.name === '旧版 Vibe')
+    ) {
+      existing.name = String(raw.name).trim().slice(0, 28);
+      repaired = true;
+    }
+    return { filter: existing, added: false, repaired };
+  }
+
+  const smallThumb =
+    typeof raw.thumbnail === 'string' && raw.thumbnail.startsWith('data:image/') && raw.thumbnail.length <= 28000
+      ? raw.thumbnail
+      : '';
+
+  const filter = {
+    id: raw.id || `vibe_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    name: String(raw.name || '画风滤镜').trim().slice(0, 28),
+    imageId: String(raw.imageId || ''),
+    vibeDataId: String(raw.vibeDataId || ''),
+    thumbnail: smallThumb,
+    defaultStrength: clampStrength(raw.defaultStrength ?? raw.strength, 0.6),
+    infoExtracted: clampInfo(raw.infoExtracted ?? raw.infoExtract, 1),
+    encodings: raw.encodings && typeof raw.encodings === 'object' ? { ...raw.encodings } : {},
+    availableModels: Array.isArray(raw.availableModels) ? [...raw.availableModels] : [],
+    source: raw.source || 'vibe-file',
+    legacyKey: raw.legacyKey || '',
+  };
+
+  library.push(filter);
+  return { filter, added: true, repaired: false };
+}
+
+/**
+ * 确保 references.vibeLibrary 与 references.vibeGroups 结构完整，并 100% 无损自动迁移旧版嵌入式 vibes 结构
+ */
+export function ensureVibeStore(cfg = getConfig()) {
+  if (!cfg.references || typeof cfg.references !== 'object') {
+    cfg.references = {
+      vibeEnabled: false,
+      normalizeStrength: true,
+      activeVibeGroupId: '默认分组',
+      vibeLibrary: [],
+      vibeGroups: {},
+      vibes: [],
+      charRefEnabled: false,
+      charRefs: [],
+    };
+  }
+  const ref = cfg.references;
+  if (!Array.isArray(ref.vibeLibrary)) ref.vibeLibrary = [];
+  if (!ref.vibeGroups || typeof ref.vibeGroups !== 'object') ref.vibeGroups = {};
+
+  // 原地清洗 vibeLibrary（保持数组引用稳定）
+  for (let i = ref.vibeLibrary.length - 1; i >= 0; i--) {
+    const f = ref.vibeLibrary[i];
+    if (!f || typeof f !== 'object' || !f.id) {
+      ref.vibeLibrary.splice(i, 1);
+    }
+  }
+
+  // 1) 若存在更早期平铺 ref.vibes，迁移进 vibeLibrary + 默认分组
+  if (Array.isArray(ref.vibes) && ref.vibes.length > 0) {
+    if (!ref.vibeGroups['默认分组']) {
+      ref.vibeGroups['默认分组'] = { name: '默认分组', items: [] };
+    }
+    const defGrp = ref.vibeGroups['默认分组'];
+    if (!Array.isArray(defGrp.items)) defGrp.items = [];
+    for (const oldV of ref.vibes) {
+      const res = upsertFilterIntoLibrary(ref.vibeLibrary, oldV);
+      if (res && !defGrp.items.some((it) => it.vibeId === res.filter.id)) {
+        defGrp.items.push({
+          vibeId: res.filter.id,
+          enabled: oldV.enabled !== false,
+          strength: clampStrength(oldV.strength, res.filter.defaultStrength),
+        });
+      }
+    }
+    ref.vibes = [];
+  }
+
+  // 2) 遍历所有分组：将旧结构 grp.vibes 自动无损迁移到 vibeLibrary + grp.items
+  for (const [gKey, grp] of Object.entries(ref.vibeGroups)) {
+    if (!grp || typeof grp !== 'object') {
+      delete ref.vibeGroups[gKey];
+      continue;
+    }
+    if (!grp.name) grp.name = gKey;
+    if (!Array.isArray(grp.items)) grp.items = [];
+
+    if (Array.isArray(grp.vibes) && grp.vibes.length > 0) {
+      for (const oldV of grp.vibes) {
+        const res = upsertFilterIntoLibrary(ref.vibeLibrary, oldV);
+        if (res && !grp.items.some((it) => it.vibeId === res.filter.id)) {
+          grp.items.push({
+            vibeId: res.filter.id,
+            enabled: oldV.enabled !== false,
+            strength: clampStrength(oldV.strength, res.filter.defaultStrength),
+          });
+        }
+      }
+      delete grp.vibes;
+    }
+  }
+
+  if (Object.keys(ref.vibeGroups).length === 0) {
+    ref.vibeGroups['默认分组'] = { name: '默认分组', items: [] };
+  }
+
+  // 建立滤镜库索引并清理失效引用
+  const libMap = new Map();
+  for (const f of ref.vibeLibrary) {
+    libMap.set(f.id, f);
+  }
+  for (const grp of Object.values(ref.vibeGroups)) {
+    const seen = new Set();
+    for (let i = 0; i < grp.items.length; ) {
+      const it = grp.items[i];
+      if (!it || typeof it !== 'object' || !it.vibeId || !libMap.has(it.vibeId) || seen.has(it.vibeId)) {
+        grp.items.splice(i, 1);
+        continue;
+      }
+      seen.add(it.vibeId);
+      it.enabled = it.enabled !== false;
+      it.strength = clampStrength(it.strength, libMap.get(it.vibeId)?.defaultStrength ?? 0.6);
+      i++;
+    }
+  }
+
+  if (!ref.activeVibeGroupId || !ref.vibeGroups[ref.activeVibeGroupId]) {
+    ref.activeVibeGroupId = Object.keys(ref.vibeGroups)[0];
+  }
+
+  const activeGroupId = ref.activeVibeGroupId;
+  const activeGroup = ref.vibeGroups[activeGroupId];
+  return {
+    library: ref.vibeLibrary,
+    groups: ref.vibeGroups,
+    activeGroupId,
+    activeGroup,
+    libMap,
+  };
+}
+
+// 兼容别名
+export function ensureVibeGroups(cfg = getConfig()) {
+  return ensureVibeStore(cfg);
+}
+
+/**
+ * 将某个分组内的引用项解析为完整展示/生图对象数组
+ */
+export function resolveGroupVibeEntries(groupId, cfg = getConfig()) {
+  const { groups, libMap } = ensureVibeStore(cfg);
+  const grp = groups[groupId];
+  if (!grp || !Array.isArray(grp.items)) return [];
+  const out = [];
+  for (const item of grp.items) {
+    const filter = libMap.get(item.vibeId);
+    if (!filter) continue;
+    out.push({
+      ...filter,
+      vibeId: filter.id,
+      enabled: item.enabled !== false,
+      strength: clampStrength(item.strength, filter.defaultStrength),
+      _filterRef: filter,
+      _groupItem: item,
+    });
+  }
+  return out;
+}
+
+/**
+ * 获取当前激活方案分组的完整 Vibe 条目列表
+ */
+export function getActiveVibeList(cfg = getConfig()) {
+  const { activeGroupId } = ensureVibeStore(cfg);
+  return resolveGroupVibeEntries(activeGroupId, cfg);
+}
+
+/**
+ * 返回引用了某个滤镜的所有分组名列表
+ */
+export function getGroupsContainingVibe(vibeId, cfg = getConfig()) {
+  const { groups } = ensureVibeStore(cfg);
+  const names = [];
+  for (const [gName, grp] of Object.entries(groups)) {
+    if (grp.items.some((it) => it.vibeId === vibeId)) {
+      names.push(gName);
+    }
+  }
+  return names;
+}
+
+/**
+ * 将滤镜库中的一条滤镜加入指定分组
+ */
+export function addVibeToGroup(groupId, vibeId, cfg = getConfig(), strengthOverride = null) {
+  const { groups, libMap } = ensureVibeStore(cfg);
+  const grp = groups[groupId];
+  const filter = libMap.get(vibeId);
+  if (!grp || !filter) return false;
+  if (grp.items.some((it) => it.vibeId === vibeId)) return false;
+  grp.items.push({
+    vibeId,
+    enabled: true,
+    strength: clampStrength(strengthOverride ?? filter.defaultStrength, 0.6),
+  });
+  return true;
+}
+
+/**
+ * 仅将某条滤镜从指定分组移出（滤镜本身仍保留在滤镜库中）
+ */
+export function removeVibeFromGroup(groupId, vibeId, cfg = getConfig()) {
+  const { groups } = ensureVibeStore(cfg);
+  const grp = groups[groupId];
+  if (!grp) return false;
+  const before = grp.items.length;
+  grp.items = grp.items.filter((it) => it.vibeId !== vibeId);
+  return grp.items.length !== before;
+}
+
+/**
+ * 从滤镜库彻底删除某条滤镜，并清理所有分组对它的引用（旧版继承不删底层共享库）
+ */
+export async function deleteVibeFromLibrary(vibeId, cfg = getConfig()) {
+  const { library, groups } = ensureVibeStore(cfg);
+  const idx = library.findIndex((f) => f.id === vibeId);
+  if (idx === -1) return false;
+  const target = library[idx];
+
+  library.splice(idx, 1);
+  for (const grp of Object.values(groups)) {
+    grp.items = grp.items.filter((it) => it.vibeId !== vibeId);
+  }
+
+  if (target.source !== 'legacy') {
+    const stillUsedImg = target.imageId && library.some((f) => f.imageId === target.imageId);
+    const stillUsedData = target.vibeDataId && library.some((f) => f.vibeDataId === target.vibeDataId);
+    if (target.imageId && !stillUsedImg) await deleteConfigImage(target.imageId);
+    if (target.vibeDataId && !stillUsedData) await deleteConfigImage(target.vibeDataId);
+  }
+  return true;
+}
+
+/**
+ * 异步核验滤镜库中条目的真实编码模型与底层数据可读性
  */
 export async function hydrateVibeGroupMetadata(vibeList) {
   const statusById = new Map();
   let changed = false;
   if (!Array.isArray(vibeList)) return { changed: false, statusById };
 
-  for (const item of vibeList) {
-    if (!item || typeof item !== 'object') continue;
+  for (const rawItem of vibeList) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem._filterRef || rawItem;
     const textId = item.vibeDataId || (item.encodings ? Object.values(item.encodings)[0] : '');
     if (!textId) {
       statusById.set(item.id, { readable: Boolean(item.imageId), availableModels: [], hasData: false });
@@ -665,9 +954,9 @@ export async function hydrateVibeGroupMetadata(vibeList) {
 }
 
 /**
- * 将单条 vibeObj 写入 chatu8_config_images 并构造绘梦标准 Vibe 卡片条目
+ * 将单条 vibeObj 写入 chatu8_config_images 并构造滤镜库标准条目
  */
-async function persistVibeObjectAsItem(
+async function persistVibeObjectAsFilter(
   vibeObj,
   {
     name = '',
@@ -703,27 +992,17 @@ async function persistVibeObjectAsItem(
     encodings[mk] = vibeDataId;
   }
 
-  const finalStrength = Math.min(
-    1,
-    Math.max(0.05, Number(strength ?? vibeObj.importInfo?.strength) || 0.6)
-  );
-  const finalInfo = Math.min(
-    1,
-    Math.max(0.05, Number(infoExtracted ?? vibeObj.importInfo?.information_extracted) || 1)
-  );
-
   const preview = thumbnail || extractVibePreviewDataUrl(vibeObj);
   const smallThumb = preview && preview.length <= 28000 ? preview : '';
 
   return {
     id: `vibe_${Date.now()}_${idxSeed}_${Math.random().toString(36).slice(2, 6)}`,
-    name: String(name || vibeObj.name || `画风 Vibe ${idxSeed + 1}`).trim().slice(0, 28),
+    name: String(name || vibeObj.name || `画风滤镜 ${idxSeed + 1}`).trim().slice(0, 28),
     imageId: resolvedImageId,
     vibeDataId,
     thumbnail: smallThumb,
-    enabled: true,
-    strength: finalStrength,
-    infoExtracted: finalInfo,
+    defaultStrength: clampStrength(strength ?? vibeObj.importInfo?.strength, 0.6),
+    infoExtracted: clampInfo(infoExtracted ?? vibeObj.importInfo?.information_extracted, 1),
     encodings,
     availableModels,
     source,
@@ -731,16 +1010,15 @@ async function persistVibeObjectAsItem(
 }
 
 /**
- * 导入用户上传的 .naiv4vibe / .naiv4vibebundle 文本，存入 chatu8_config_images
- * 返回可直接加入某分组 vibes 的条目数组
+ * 导入单文件 .naiv4vibe / .naiv4vibebundle 为滤镜条目数组
  */
-export async function importVibeFileText(rawText, fallbackName = '画风 Vibe') {
+export async function importVibeFileText(rawText, fallbackName = '画风滤镜') {
   const list = parseVibeFileContent(rawText);
   if (list.length === 0) {
     throw new Error('不支持的文件格式：请上传 .naiv4vibe、.naiv4vibebundle 或旧版导出的 Vibe 分组/预设 .json');
   }
 
-  const baseName = String(fallbackName || '画风 Vibe')
+  const baseName = String(fallbackName || '画风滤镜')
     .replace(/\.(naiv4vibe|naiv4vibebundle|json|txt)$/i, '')
     .trim();
 
@@ -749,13 +1027,13 @@ export async function importVibeFileText(rawText, fallbackName = '画风 Vibe') 
     const vibeObj = list[i];
     const itemName =
       String(vibeObj.name || '').trim() ||
-      (list.length > 1 ? `${baseName} #${i + 1}` : baseName || `画风 Vibe ${i + 1}`);
-    const item = await persistVibeObjectAsItem(vibeObj, {
+      (list.length > 1 ? `${baseName} #${i + 1}` : baseName || `画风滤镜 ${i + 1}`);
+    const filter = await persistVibeObjectAsFilter(vibeObj, {
       name: itemName,
       source: 'vibe-file',
       idxSeed: i,
     });
-    if (item) created.push(item);
+    if (filter) created.push(filter);
   }
 
   if (created.length === 0) {
@@ -766,14 +1044,13 @@ export async function importVibeFileText(rawText, fallbackName = '画风 Vibe') 
 }
 
 /**
- * 统一导入入口：同时支持
- * 1) 旧版 st-chatu8 导出的 Vibe 分组 JSON（{ groups, vibeData, vibePresets?, presetImages? }）
- * 2) 旧版 st-chatu8 导出的 Vibe 预设 JSON（{ presets, images?, vibeData? } 或平铺预设对象）
- * 3) 官方 .naiv4vibe / .naiv4vibebundle / Vibe JSON 数组
+ * 统一导入入口：
+ * - 官方 .naiv4vibe / .naiv4vibebundle / 旧版预设 .json：默认只导入到「滤镜库」（不强制塞进分组；若指定 addToGroupId 才同步加入该组）
+ * - 旧版 Vibe 分组 .json（{ groups, vibeData, ... }）：同时导入滤镜到「滤镜库」并还原对应的「方案分组」
  */
 export async function importVibeFileOrGroupText(
   rawText,
-  { fileName = '画风 Vibe', cfg = getConfig(), targetGroupId = '' } = {}
+  { fileName = '画风滤镜', cfg = getConfig(), addToGroupId = '' } = {}
 ) {
   const normalized = normalizeDecodedConfigText(String(rawText || ''));
   if (!normalized) {
@@ -791,10 +1068,9 @@ export async function importVibeFileOrGroupText(
     throw new Error('不支持的文件格式');
   }
 
-  const { groups: targetGroups, activeGroupId } = ensureVibeGroups(cfg);
-  const destGroupId = targetGroupId && targetGroups[targetGroupId] ? targetGroupId : activeGroupId;
+  const { library, groups: targetGroups } = ensureVibeStore(cfg);
 
-  // 情况 1：旧版 st-chatu8 导出的 Vibe 分组 JSON（exportVibeGroup / exportAllVibeGroups）
+  // 情况 1：旧版 st-chatu8 导出的 Vibe 分组 JSON（{ groups, vibeData, vibePresets?, presetImages? }）
   if (
     !Array.isArray(parsed) &&
     parsed.groups &&
@@ -817,7 +1093,6 @@ export async function importVibeFileOrGroupText(
       }
     }
 
-    // 建立 vibeDataId -> 预设信息索引，恢复原预设名与图片
     const presetByVibeId = new Map();
     if (parsed.vibePresets && typeof parsed.vibePresets === 'object') {
       for (const [pName, preset] of Object.entries(parsed.vibePresets)) {
@@ -827,32 +1102,28 @@ export async function importVibeFileOrGroupText(
       }
     }
 
-    // 保存全部 vibeData 到 chatu8_config_images
-    const savedVibeMap = new Map();
+    // 先把所有 vibeData 保存入「滤镜库」
+    const oldVdToFilter = new Map();
+    let idx = 0;
     for (const [oldVdId, rawVd] of Object.entries(parsed.vibeData)) {
       const vibeObj = parseVibeFileContent(rawVd)[0];
       if (!vibeObj) continue;
-      const availableModels = listAvailableVibeEncodingKeys(vibeObj);
-      if (availableModels.length === 0 && !vibeObj.image) continue;
-      const newVdId = await saveConfigText(JSON.stringify(vibeObj));
-      let embeddedImgId = '';
-      if (typeof vibeObj.image === 'string' && vibeObj.image.length > 64) {
-        try {
-          const dataUrl = vibeObj.image.startsWith('data:')
-            ? vibeObj.image
-            : `data:image/png;base64,${vibeObj.image}`;
-          embeddedImgId = await saveConfigImage(dataUrl);
-        } catch {
-          embeddedImgId = '';
-        }
-      }
-      savedVibeMap.set(oldVdId, {
-        newVdId,
-        vibeObj,
-        availableModels,
-        embeddedImgId,
-        preview: extractVibePreviewDataUrl(vibeObj),
+      const presetHit = presetByVibeId.get(oldVdId);
+      const oldImgId = presetHit?.preset?.imageId || '';
+      const mappedImgId = (oldImgId && presetImagesMap[oldImgId]) || '';
+      const filter = await persistVibeObjectAsFilter(vibeObj, {
+        name: presetHit?.presetName || vibeObj.name || `导入滤镜 #${idx + 1}`,
+        strength: presetHit?.preset?.strength,
+        infoExtracted: presetHit?.preset?.infoExtract ?? presetHit?.preset?.infoExtracted,
+        imageId: mappedImgId,
+        thumbnail: presetHit?.preset?.thumbnail || '',
+        source: 'vibe-file',
+        idxSeed: idx++,
       });
+      if (filter) {
+        const up = upsertFilterIntoLibrary(library, filter);
+        if (up) oldVdToFilter.set(oldVdId, up.filter);
+      }
     }
 
     let groupCount = 0;
@@ -863,85 +1134,52 @@ export async function importVibeFileOrGroupText(
       if (!grpData || !Array.isArray(grpData.vibes)) continue;
       const baseTitle = String(grpData.name || rawGroupName || '导入分组').trim() || '导入分组';
       let finalGroupName = baseTitle;
-      if (targetGroups[finalGroupName] && targetGroups[finalGroupName].vibes.length > 0) {
+      if (targetGroups[finalGroupName] && targetGroups[finalGroupName].items.length > 0) {
         let counter = 2;
         while (targetGroups[`${baseTitle} (${counter})`]) counter++;
         finalGroupName = `${baseTitle} (${counter})`;
       }
       if (!targetGroups[finalGroupName]) {
-        targetGroups[finalGroupName] = { name: finalGroupName, vibes: [] };
+        targetGroups[finalGroupName] = { name: finalGroupName, items: [] };
       }
 
-      const items = [];
-      grpData.vibes.forEach((vRef, idx) => {
+      let addedInGroup = 0;
+      grpData.vibes.forEach((vRef) => {
         if (!vRef || typeof vRef !== 'object' || !vRef.vibeDataId) return;
-        const saved = savedVibeMap.get(vRef.vibeDataId);
-        if (!saved) return;
-
-        const presetHit = presetByVibeId.get(vRef.vibeDataId);
-        const oldImgId = vRef.imageId || presetHit?.preset?.imageId || '';
-        const mappedImgId = (oldImgId && presetImagesMap[oldImgId]) || saved.embeddedImgId || '';
-        const preview =
-          vRef.thumbnail || presetHit?.preset?.thumbnail || saved.preview || '';
-        const smallThumb =
-          typeof preview === 'string' && preview.startsWith('data:image/') && preview.length <= 28000
-            ? preview
-            : '';
-
-        const encodings = {};
-        for (const mk of saved.availableModels) {
-          encodings[mk] = saved.newVdId;
+        const libFilter = oldVdToFilter.get(vRef.vibeDataId);
+        if (!libFilter) return;
+        if (vRef.name && /^导入滤镜 #\d+$/.test(libFilter.name)) {
+          libFilter.name = String(vRef.name).trim().slice(0, 28);
         }
-
-        const itemName =
-          String(
-            vRef.name ||
-              presetHit?.presetName ||
-              saved.vibeObj.name ||
-              `${finalGroupName} #${idx + 1}`
-          )
-            .trim()
-            .slice(0, 28);
-
-        items.push({
-          id: `vibe_grp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
-          name: itemName,
-          imageId: mappedImgId,
-          vibeDataId: saved.newVdId,
-          thumbnail: smallThumb,
-          enabled: vRef.enabled !== false,
-          strength: Math.min(1, Math.max(0.05, Number(vRef.strength ?? presetHit?.preset?.strength) || 0.6)),
-          infoExtracted: Math.min(
-            1,
-            Math.max(0.05, Number(vRef.infoExtract ?? vRef.infoExtracted ?? saved.vibeObj.importInfo?.information_extracted) || 1)
-          ),
-          encodings,
-          availableModels: [...saved.availableModels],
-          source: 'vibe-file',
-        });
+        if (!targetGroups[finalGroupName].items.some((it) => it.vibeId === libFilter.id)) {
+          targetGroups[finalGroupName].items.push({
+            vibeId: libFilter.id,
+            enabled: vRef.enabled !== false,
+            strength: clampStrength(vRef.strength, libFilter.defaultStrength),
+          });
+          addedInGroup++;
+        }
       });
 
-      if (items.length > 0) {
-        targetGroups[finalGroupName].vibes.push(...items);
+      if (addedInGroup > 0) {
         groupCount++;
-        vibeCount += items.length;
+        vibeCount += addedInGroup;
         if (!firstGroupName) firstGroupName = finalGroupName;
       }
     }
 
-    if (vibeCount === 0) {
+    if (vibeCount === 0 && oldVdToFilter.size === 0) {
       throw new Error('该 Vibe 分组 JSON 中没有找到有效的 Vibe 编码数据');
     }
 
     if (firstGroupName) {
       cfg.references.activeVibeGroupId = firstGroupName;
     }
-    cfg.references.vibeEnabled = true;
 
-    return { mode: 'groups', groupCount, vibeCount, firstGroupName };
+    return { mode: 'groups', groupCount, vibeCount: vibeCount || oldVdToFilter.size, firstGroupName };
   }
 
-  // 情况 2：旧版 st-chatu8 导出的 Vibe 预设 JSON（{ presets, images?, vibeData? }）
+  // 情况 2：旧版 st-chatu8 导出的 Vibe 预设 JSON（{ presets, images?, vibeData? }）→ 导入滤镜库
   if (
     !Array.isArray(parsed) &&
     parsed.presets &&
@@ -962,7 +1200,6 @@ export async function importVibeFileOrGroupText(
     }
 
     const vibeDataDict = parsed.vibeData && typeof parsed.vibeData === 'object' ? parsed.vibeData : {};
-    const destList = targetGroups[destGroupId].vibes;
     let vibeCount = 0;
     let idx = 0;
 
@@ -972,8 +1209,9 @@ export async function importVibeFileOrGroupText(
       const rawVd = preset.vibeDataId ? vibeDataDict[preset.vibeDataId] : null;
       const vibeObj = rawVd ? parseVibeFileContent(rawVd)[0] : null;
 
+      let filter = null;
       if (vibeObj) {
-        const item = await persistVibeObjectAsItem(vibeObj, {
+        filter = await persistVibeObjectAsFilter(vibeObj, {
           name: preset.name || pName,
           strength: preset.strength,
           infoExtracted: preset.infoExtract ?? preset.infoExtracted,
@@ -982,25 +1220,29 @@ export async function importVibeFileOrGroupText(
           source: 'vibe-file',
           idxSeed: idx++,
         });
-        if (item) {
-          destList.push(item);
-          vibeCount++;
-        }
       } else if (mappedImgId) {
-        destList.push({
+        filter = {
           id: `vibe_preset_${Date.now()}_${idx++}_${Math.random().toString(36).slice(2, 6)}`,
           name: String(preset.name || pName).slice(0, 28),
           imageId: mappedImgId,
           vibeDataId: '',
           thumbnail: '',
-          enabled: true,
-          strength: Math.min(1, Math.max(0.05, Number(preset.strength) || 0.6)),
-          infoExtracted: Math.min(1, Math.max(0.05, Number(preset.infoExtract ?? preset.infoExtracted) || 1)),
+          defaultStrength: clampStrength(preset.strength, 0.6),
+          infoExtracted: clampInfo(preset.infoExtract ?? preset.infoExtracted, 1),
           encodings: {},
           availableModels: [],
           source: 'image',
-        });
-        vibeCount++;
+        };
+      }
+
+      if (filter) {
+        const up = upsertFilterIntoLibrary(library, filter);
+        if (up) {
+          vibeCount++;
+          if (addToGroupId && targetGroups[addToGroupId]) {
+            addVibeToGroup(addToGroupId, up.filter.id, cfg, up.filter.defaultStrength);
+          }
+        }
       }
     }
 
@@ -1008,24 +1250,30 @@ export async function importVibeFileOrGroupText(
       throw new Error('该预设 JSON 中没有找到可用的 Vibe 数据或参考图');
     }
 
-    cfg.references.vibeEnabled = true;
-    return { mode: 'presets', groupCount: 0, vibeCount, firstGroupName: destGroupId };
+    return { mode: 'presets', groupCount: 0, vibeCount, firstGroupName: addToGroupId || '' };
   }
 
-  // 情况 3：官方 .naiv4vibe / .naiv4vibebundle / Vibe 对象数组
-  const items = await importVibeFileText(normalized, fileName);
-  targetGroups[destGroupId].vibes.push(...items);
-  cfg.references.vibeEnabled = true;
-  return { mode: 'vibes', groupCount: 0, vibeCount: items.length, firstGroupName: destGroupId };
+  // 情况 3：官方 .naiv4vibe / .naiv4vibebundle / Vibe 对象数组 → 导入滤镜库
+  const filters = await importVibeFileText(normalized, fileName);
+  let vibeCount = 0;
+  for (const f of filters) {
+    const up = upsertFilterIntoLibrary(library, f);
+    if (up) {
+      vibeCount++;
+      if (addToGroupId && targetGroups[addToGroupId]) {
+        addVibeToGroup(addToGroupId, up.filter.id, cfg, up.filter.defaultStrength);
+      }
+    }
+  }
+  return { mode: 'vibes', groupCount: 0, vibeCount, firstGroupName: addToGroupId || '' };
 }
 
 /**
- * 将当前 Vibe 分组导出为兼容旧版 st-chatu8 的分组 JSON（可互相导入）
+ * 将当前方案分组导出为兼容旧版 st-chatu8 的分组 JSON
  */
 export async function exportVibeGroupAsJson(groupId, cfg = getConfig()) {
-  const { groups } = ensureVibeGroups(cfg);
-  const group = groups[groupId];
-  if (!group || !Array.isArray(group.vibes) || group.vibes.length === 0) {
+  const entries = resolveGroupVibeEntries(groupId, cfg);
+  if (entries.length === 0) {
     throw new Error('当前分组内没有可导出的 Vibe');
   }
 
@@ -1034,9 +1282,8 @@ export async function exportVibeGroupAsJson(groupId, cfg = getConfig()) {
   const vibePresets = {};
   const presetImages = {};
 
-  for (let i = 0; i < group.vibes.length; i++) {
-    const v = group.vibes[i];
-    if (!v) continue;
+  for (let i = 0; i < entries.length; i++) {
+    const v = entries[i];
     const textId = v.vibeDataId || (v.encodings ? Object.values(v.encodings)[0] : '');
     if (!textId) continue;
 
@@ -1102,13 +1349,13 @@ export async function exportVibeGroupAsJson(groupId, cfg = getConfig()) {
 }
 
 /**
- * 将某条已编码的 Vibe 导出为官方 .naiv4vibe 文件下载
+ * 将滤镜库中的单条已编码 Vibe 导出为官方 .naiv4vibe 文件下载
  */
 export async function exportVibeItemAsFile(vibeItem) {
   if (!vibeItem) throw new Error('无效的 Vibe 条目');
   const textId = vibeItem.vibeDataId || (vibeItem.encodings ? Object.values(vibeItem.encodings)[0] : '');
   if (!textId) {
-    throw new Error('该参考图尚未编码，请先点「编码 Vibe」后再导出 .naiv4vibe 文件');
+    throw new Error('该滤镜尚未编码，请先点「编码」后再导出 .naiv4vibe 文件');
   }
   const raw = await getConfigText(textId);
   const parsed = parseVibeFileContent(raw)[0];
@@ -1135,7 +1382,7 @@ export async function exportVibeItemAsFile(vibeItem) {
       importInfo: {
         model: outObj.model || 'nai-diffusion-4-5-full',
         information_extracted: Number(vibeItem.infoExtracted ?? 1),
-        strength: Number(vibeItem.strength ?? 0.6),
+        strength: Number(vibeItem.defaultStrength ?? vibeItem.strength ?? 0.6),
       },
     };
   }
@@ -1155,186 +1402,71 @@ export async function exportVibeItemAsFile(vibeItem) {
 }
 
 /**
- * 确保 references.vibeGroups 与 activeVibeGroupId 结构完整，自动兼容旧平铺 vibes 数组
- */
-export function ensureVibeGroups(cfg = getConfig()) {
-  if (!cfg.references || typeof cfg.references !== 'object') {
-    cfg.references = {
-      vibeEnabled: false,
-      normalizeStrength: true,
-      activeVibeGroupId: '默认分组',
-      vibeGroups: {},
-      vibes: [],
-      charRefEnabled: false,
-      charRefs: [],
-    };
-  }
-  const ref = cfg.references;
-  if (!ref.vibeGroups || typeof ref.vibeGroups !== 'object') {
-    ref.vibeGroups = {};
-  }
-
-  if (Array.isArray(ref.vibes) && ref.vibes.length > 0) {
-    if (!ref.vibeGroups['默认分组']) {
-      ref.vibeGroups['默认分组'] = { name: '默认分组', vibes: [] };
-    }
-    const target = ref.vibeGroups['默认分组'].vibes;
-    const seen = new Set(target.map((v) => v?.id).filter(Boolean));
-    for (const v of ref.vibes) {
-      if (v && typeof v === 'object' && (!v.id || !seen.has(v.id))) {
-        target.push(v);
-        if (v.id) seen.add(v.id);
-      }
-    }
-    ref.vibes = [];
-  }
-
-  for (const [k, grp] of Object.entries(ref.vibeGroups)) {
-    if (!grp || typeof grp !== 'object') {
-      delete ref.vibeGroups[k];
-      continue;
-    }
-    if (!grp.name) grp.name = k;
-    if (!Array.isArray(grp.vibes)) grp.vibes = [];
-  }
-
-  if (Object.keys(ref.vibeGroups).length === 0) {
-    ref.vibeGroups['默认分组'] = { name: '默认分组', vibes: [] };
-  }
-
-  if (!ref.activeVibeGroupId || !ref.vibeGroups[ref.activeVibeGroupId]) {
-    ref.activeVibeGroupId = Object.keys(ref.vibeGroups)[0];
-  }
-
-  const activeGroupId = ref.activeVibeGroupId;
-  const activeGroup = ref.vibeGroups[activeGroupId];
-  return { groups: ref.vibeGroups, activeGroupId, activeGroup };
-}
-
-/**
- * 获取当前激活分组的 Vibe 列表
- */
-export function getActiveVibeList(cfg = getConfig()) {
-  return ensureVibeGroups(cfg).activeGroup.vibes;
-}
-
-/**
- * 从旧版 st-chatu8 配置继承 Vibe 分组与预设（完整保留分组结构，按 vibeDataId 关联原预设名/缩略图，只读复用底层存储，绝不改动旧版）
+ * 从旧版 st-chatu8 配置继承：
+ * - 所有 vibePresets → 存入「滤镜库」
+ * - 所有 vibeGroups → 存入「方案分组」并引用滤镜库中的对应滤镜（保留原分组强度与启用状态）
  */
 export function importLegacyVibes(legacy, cfg = getConfig()) {
   if (!legacy || typeof legacy !== 'object') {
     return { importedCount: 0, repairedCount: 0, groupCount: 0, activeCount: 0 };
   }
-  const { groups: targetGroups } = ensureVibeGroups(cfg);
+  const { library, groups: targetGroups } = ensureVibeStore(cfg);
 
   const presets = legacy.vibePresets && typeof legacy.vibePresets === 'object' ? legacy.vibePresets : {};
   const legacyGroups = legacy.vibeGroups && typeof legacy.vibeGroups === 'object' ? legacy.vibeGroups : {};
   const legacyActiveGroupId = String(legacy.vibeGroupId || '');
 
-  // 按 vibeDataId 建立旧版预设反向索引（因为旧版 vibeGroups 里每条通常只存 { vibeDataId, strength }）
-  const presetByVibeDataId = new Map();
-  for (const [pName, preset] of Object.entries(presets)) {
-    if (preset && typeof preset === 'object' && preset.vibeDataId) {
-      presetByVibeDataId.set(preset.vibeDataId, { presetName: pName, preset });
-    }
-  }
-
-  const makeVibeItem = ({
-    name,
-    vibeDataId = '',
-    imageId = '',
-    thumbnail = '',
-    model = '',
-    strength = 0.6,
-    infoExtracted = 1,
-    enabled = true,
-    legacyKey = '',
-    idxSeed = 0,
-  }) => {
-    const encKey = model ? getVibeEncodingKeyForModel(model) : '';
-    const encodings = {};
-    const availableModels = [];
-    if (vibeDataId && encKey) {
-      encodings[encKey] = vibeDataId;
-      availableModels.push(encKey);
-    }
-    const smallThumb =
-      typeof thumbnail === 'string' && thumbnail.startsWith('data:image/') && thumbnail.length <= 28000
-        ? thumbnail
-        : '';
-
-    return {
-      id: `vibe_legacy_${Date.now()}_${idxSeed}_${Math.random().toString(36).slice(2, 5)}`,
-      name: String(name || '旧版 Vibe').slice(0, 28),
-      imageId: String(imageId || ''),
-      vibeDataId: String(vibeDataId || ''),
-      thumbnail: smallThumb,
-      enabled: Boolean(enabled),
-      strength: Math.min(1, Math.max(0.05, Number(strength) || 0.6)),
-      infoExtracted: Math.min(1, Math.max(0.05, Number(infoExtracted) || 1)),
-      encodings,
-      availableModels,
-      source: 'legacy',
-      legacyKey,
-    };
-  };
-
   let importedCount = 0;
   let repairedCount = 0;
 
-  const pushOrRepairInGroup = (groupName, itemData) => {
-    if (!itemData.vibeDataId && !itemData.imageId) return false;
-    const cleanGroupName = String(groupName || '默认分组').trim() || '默认分组';
-    if (!targetGroups[cleanGroupName]) {
-      targetGroups[cleanGroupName] = { name: cleanGroupName, vibes: [] };
-    }
-    const list = targetGroups[cleanGroupName].vibes;
-    const existing = list.find(
-      (v) =>
-        (itemData.legacyKey && v.legacyKey === itemData.legacyKey) ||
-        (itemData.vibeDataId && v.vibeDataId === itemData.vibeDataId) ||
-        (!itemData.vibeDataId && itemData.imageId && v.imageId === itemData.imageId)
-    );
-    if (existing) {
-      // 如果旧条目此前导入时缺失名称/缩略图/原图 ID，顺手补齐修复
-      let patched = false;
-      if ((!existing.imageId || existing.imageId === '') && itemData.imageId) {
-        existing.imageId = String(itemData.imageId);
-        patched = true;
-      }
-      if (
-        !existing.thumbnail &&
-        typeof itemData.thumbnail === 'string' &&
-        itemData.thumbnail.startsWith('data:image/') &&
-        itemData.thumbnail.length <= 28000
-      ) {
-        existing.thumbnail = itemData.thumbnail;
-        patched = true;
-      }
-      if (
-        itemData.name &&
-        existing.name !== itemData.name &&
-        (/^.+ #\d+$/.test(existing.name || '') || existing.name === '旧版 Vibe')
-      ) {
-        existing.name = String(itemData.name).slice(0, 28);
-        patched = true;
-      }
-      if (patched) repairedCount++;
-      return false;
-    }
-    list.push(makeVibeItem({ ...itemData, idxSeed: list.length }));
-    return true;
-  };
+  const presetByVibeDataId = new Map();
+  const filterByVibeDataId = new Map();
 
+  // 1) 先把旧版全部 vibePresets 汇入「滤镜库」
+  for (const [pName, preset] of Object.entries(presets)) {
+    if (!preset || typeof preset !== 'object') continue;
+    if (preset.vibeDataId) {
+      presetByVibeDataId.set(preset.vibeDataId, { presetName: pName, preset });
+    }
+    const encKey = preset.model || legacy.novelaimode ? getVibeEncodingKeyForModel(preset.model || legacy.novelaimode) : '';
+    const encodings = {};
+    const availableModels = [];
+    if (preset.vibeDataId && encKey) {
+      encodings[encKey] = preset.vibeDataId;
+      availableModels.push(encKey);
+    }
+    const up = upsertFilterIntoLibrary(library, {
+      name: preset.name || pName,
+      vibeDataId: preset.vibeDataId || '',
+      imageId: preset.imageId || '',
+      thumbnail: preset.thumbnail || '',
+      defaultStrength: preset.strength ?? 0.6,
+      infoExtracted: preset.infoExtract ?? preset.infoExtracted ?? 1,
+      encodings,
+      availableModels,
+      source: 'legacy',
+      legacyKey: `preset:${pName}`,
+    });
+    if (up) {
+      if (up.added) importedCount++;
+      if (up.repaired) repairedCount++;
+      if (up.filter.vibeDataId) filterByVibeDataId.set(up.filter.vibeDataId, up.filter);
+    }
+  }
+
+  // 2) 按原分组完整继承 legacy.vibeGroups，并在分组中引用滤镜库条目
   const importedGroupNames = new Set();
-  const importedPresetKeys = new Set();
   let resolvedActiveGroupName = '';
 
-  // 1) 按原分组完整继承 legacy.vibeGroups
   for (const [gKey, grp] of Object.entries(legacyGroups)) {
     if (!grp || !Array.isArray(grp.vibes) || grp.vibes.length === 0) continue;
     const groupTitle = String(grp.name || gKey || '').trim() || gKey;
+    if (!targetGroups[groupTitle]) {
+      targetGroups[groupTitle] = { name: groupTitle, items: [] };
+    }
+    const targetGrp = targetGroups[groupTitle];
     let addedInGroup = 0;
+
     grp.vibes.forEach((gv, idx) => {
       if (!gv || typeof gv !== 'object') return;
       const byName = gv.presetName && presets[gv.presetName]
@@ -1344,58 +1476,60 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
       const matched = byName || byId;
       const presetRef = matched?.preset || null;
 
-      const ok = pushOrRepairInGroup(groupTitle, {
-        name: gv.name || matched?.presetName || `${groupTitle} #${idx + 1}`,
-        vibeDataId: gv.vibeDataId || presetRef?.vibeDataId || '',
-        imageId: gv.imageId || presetRef?.imageId || '',
-        thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
-        model: gv.model || presetRef?.model || legacy.novelaimode || '',
-        strength: gv.strength ?? presetRef?.strength ?? 0.6,
-        infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
-        enabled: gv.enabled !== false,
-        legacyKey: `group:${gKey}:${idx}`,
-      });
-      if (ok) {
-        importedCount++;
+      const vdId = gv.vibeDataId || presetRef?.vibeDataId || '';
+      const imgId = gv.imageId || presetRef?.imageId || '';
+      if (!vdId && !imgId) return;
+
+      let libFilter = vdId ? filterByVibeDataId.get(vdId) : null;
+      if (!libFilter) {
+        const modelStr = gv.model || presetRef?.model || legacy.novelaimode || '';
+        const encKey = modelStr ? getVibeEncodingKeyForModel(modelStr) : '';
+        const encodings = {};
+        const availableModels = [];
+        if (vdId && encKey) {
+          encodings[encKey] = vdId;
+          availableModels.push(encKey);
+        }
+        const up = upsertFilterIntoLibrary(library, {
+          name: gv.name || matched?.presetName || `${groupTitle} #${idx + 1}`,
+          vibeDataId: vdId,
+          imageId: imgId,
+          thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
+          defaultStrength: gv.strength ?? presetRef?.strength ?? 0.6,
+          infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
+          encodings,
+          availableModels,
+          source: 'legacy',
+          legacyKey: `group:${gKey}:${idx}`,
+        });
+        if (up) {
+          libFilter = up.filter;
+          if (up.added) importedCount++;
+          if (up.repaired) repairedCount++;
+          if (vdId) filterByVibeDataId.set(vdId, libFilter);
+        }
+      }
+
+      if (libFilter && !targetGrp.items.some((it) => it.vibeId === libFilter.id)) {
+        targetGrp.items.push({
+          vibeId: libFilter.id,
+          enabled: gv.enabled !== false,
+          strength: clampStrength(gv.strength ?? presetRef?.strength, libFilter.defaultStrength),
+        });
         addedInGroup++;
       }
-      if (matched?.presetName) importedPresetKeys.add(matched.presetName);
-      if (gv.vibeDataId) importedPresetKeys.add(`vd:${gv.vibeDataId}`);
     });
+
     if (addedInGroup > 0) importedGroupNames.add(groupTitle);
     if (gKey === legacyActiveGroupId && targetGroups[groupTitle]) {
       resolvedActiveGroupName = groupTitle;
     }
   }
 
-  // 2) 导入未被分组涵盖的独立 vibePresets
-  const standaloneGroupName = Object.keys(legacyGroups).length > 0 ? '旧版预设' : '默认分组';
-  for (const [pName, preset] of Object.entries(presets)) {
-    if (!preset || typeof preset !== 'object') continue;
-    if (importedPresetKeys.has(pName) || (preset.vibeDataId && importedPresetKeys.has(`vd:${preset.vibeDataId}`))) {
-      continue;
-    }
-    const ok = pushOrRepairInGroup(standaloneGroupName, {
-      name: preset.name || pName,
-      vibeDataId: preset.vibeDataId || '',
-      imageId: preset.imageId || '',
-      thumbnail: preset.thumbnail || '',
-      model: preset.model || legacy.novelaimode || '',
-      strength: preset.strength ?? 0.6,
-      infoExtracted: preset.infoExtract ?? preset.infoExtracted ?? 1,
-      enabled: true,
-      legacyKey: `preset:${pName}`,
-    });
-    if (ok) {
-      importedCount++;
-      importedGroupNames.add(standaloneGroupName);
-    }
-  }
-
   if (resolvedActiveGroupName && targetGroups[resolvedActiveGroupName]) {
     cfg.references.activeVibeGroupId = resolvedActiveGroupName;
   } else if (
-    targetGroups[cfg.references.activeVibeGroupId]?.vibes?.length === 0 &&
+    targetGroups[cfg.references.activeVibeGroupId]?.items?.length === 0 &&
     importedGroupNames.size > 0
   ) {
     cfg.references.activeVibeGroupId = Array.from(importedGroupNames)[0];
@@ -1412,8 +1546,7 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
     (isSettingTrue(legacy.enableVibeGroupTransfer) ||
       isSettingTrue(legacy.enableVibeTransfer) ||
       isSettingTrue(legacy.nai3VibeTransfer) ||
-      legacy.vibeGroupId ||
-      Object.keys(presets).length > 0)
+      legacy.vibeGroupId)
   ) {
     cfg.references.vibeEnabled = true;
   }
@@ -1429,9 +1562,6 @@ function getNaiEndpoint(cfg, path) {
   return `https://image.novelai.net${path}`;
 }
 
-/**
- * 调用 NovelAI /ai/encode-vibe 编码画风参考图，并以官方 .naiv4vibe 格式缓存在 chatu8_config_images 中
- */
 export async function encodeVibeWithNovelAI({
   imageId,
   model,
@@ -1516,7 +1646,6 @@ export async function encodeVibeWithNovelAI({
     information_extracted: infoNum,
   };
 
-  // 如果原本是旧版只读 ID，写新副本到 IndexedDB，绝不覆盖旧版数据
   const isLegacyServerId = Boolean(existingVibeDataId && getLegacyServerConfigStorage()[existingVibeDataId]);
   const vibeDataId = await saveConfigText(
     JSON.stringify(baseObj),
@@ -1527,8 +1656,7 @@ export async function encodeVibeWithNovelAI({
 }
 
 /**
- * 为当前模型组装 Vibe Transfer 请求参数（支持 .naiv4vibe 文件、旧版服务端与 IndexedDB 缓存、V3 直传、V4/V4.5/V5 自动按需编码）
- * 返回：{ ...apiFields, count, appliedNames, skippedReasons } 或 null（未启用时）
+ * 为当前模型组装 Vibe Transfer 请求参数（读取当前激活分组中已启用的滤镜）
  */
 export async function resolveVibePayloadForModel(actualModel, cfg = getConfig()) {
   const refCfg = cfg.references || {};
@@ -1578,11 +1706,11 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
     };
   }
 
-  // V4 / V4.5 / V5：优先读 .naiv4vibe 或缓存编码（兼容旧版服务端与本地库），缺失时若有原图则自动编码并写回缓存
   const cachedList = [];
   const rawStrengths = [];
 
   for (const v of activeVibes) {
+    const libTarget = v._filterRef || v;
     let encodedStr = null;
     let embeddedImage = null;
     let foundAnyData = false;
@@ -1616,9 +1744,8 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
       if (encodedStr) break;
     }
 
-    // 顺手更新准确的 availableModels，方便界面显示
     if (foundModelKeys.size > 0) {
-      v.availableModels = Array.from(foundModelKeys);
+      libTarget.availableModels = Array.from(foundModelKeys);
     }
 
     if (!encodedStr && (v.imageId || embeddedImage)) {
@@ -1632,10 +1759,10 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
           existingVibeDataId: v.vibeDataId || '',
           cfg,
         });
-        if (!v.encodings) v.encodings = {};
-        v.encodings[encKey] = encoded.vibeDataId;
-        v.vibeDataId = encoded.vibeDataId;
-        v.availableModels = encoded.availableModels;
+        if (!libTarget.encodings) libTarget.encodings = {};
+        libTarget.encodings[encKey] = encoded.vibeDataId;
+        libTarget.vibeDataId = encoded.vibeDataId;
+        libTarget.availableModels = encoded.availableModels;
         encodedStr = encoded.encodedBase64;
       } catch (err) {
         skippedReasons.push(`「${v.name || 'Vibe'}」自动编码失败：${err?.message || '未知错误'}`);
@@ -1686,26 +1813,17 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
 }
 
 /**
- * 为 NAI v4.5 / v5 组装人物长相参考（合并画室卡片 + 角色卡自动绑定的参考图）
+ * 为 NAI v4.5 / v5 组装角色绑定的精准人物参考图（来自「角色与换装」页）
  */
-export async function resolveDirectorRefPayloadForModel(actualModel, extraBoundRefs = [], cfg = getConfig()) {
+export async function resolveDirectorRefPayloadForModel(actualModel, extraBoundRefs = [], _cfg = getConfig()) {
   const m = String(actualModel || '');
   if (!m.includes('4-5') && !m.includes('nai-diffusion-5')) return null;
   if (m.includes('medium')) return null;
 
   const isV5 = m.includes('nai-diffusion-5');
-  const refCfg = cfg.references || {};
   const list = [];
   const seenIds = new Set();
 
-  if (refCfg.charRefEnabled && Array.isArray(refCfg.charRefs)) {
-    for (const item of refCfg.charRefs) {
-      if (item && item.enabled !== false && item.imageId && !seenIds.has(item.imageId)) {
-        seenIds.add(item.imageId);
-        list.push(item);
-      }
-    }
-  }
   for (const item of extraBoundRefs || []) {
     if (item && item.imageId && !seenIds.has(item.imageId)) {
       seenIds.add(item.imageId);

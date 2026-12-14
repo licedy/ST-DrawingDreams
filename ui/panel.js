@@ -43,6 +43,7 @@ import { renderHelpBtn } from './helpTip.js';
 import { renderCharactersTab } from './tabs/characters.js';
 import { renderAssistantTab } from './tabs/assistant.js';
 import { renderStudioExtras } from './tabs/studioExtras.js';
+import { HUIMENG_VERSION } from '../core/version.js';
 
 const TABS = [
   { id: 'general', short: '总控', full: '总控与出图' },
@@ -154,6 +155,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </svg>
           </div>
           <span class="hm-brand-title">绘梦</span>
+          <span class="hm-brand-ver" title="当前插件版本（与 manifest.json 同步）">v${HUIMENG_VERSION}</span>
         </div>
         <div class="hm-header-actions">
           ${embedded ? '' : `<button type="button" class="hm-icon-btn" data-action="close-panel" aria-label="关闭面板" title="关闭面板">✕</button>`}

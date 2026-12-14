@@ -98,17 +98,18 @@ export function createDefaultConfig() {
       enabled: false,
       rules: [], // { id, enabled, keyword, action, value, removeKeyword }
     },
-    // 参考图工坊（画风参考 Vibe 分组方案 + 人物长相参考 NAI v4.5/v5）
+    // 画风参考（Vibe 滤镜库 + 方案分组）
     references: {
       vibeEnabled: false,
       normalizeStrength: true,
       activeVibeGroupId: '默认分组',
+      vibeLibrary: [], // { id, name, imageId, vibeDataId, thumbnail, defaultStrength, infoExtracted, encodings, availableModels, source, legacyKey }
       vibeGroups: {
-        '默认分组': { name: '默认分组', vibes: [] },
+        '默认分组': { name: '默认分组', items: [] }, // items: [{ vibeId, enabled, strength }]
       },
-      vibes: [], // 兼容旧平铺结构，会自动迁入默认分组
+      vibes: [], // 兼容更早版本平铺结构，会自动迁入 vibeLibrary + 默认分组
       charRefEnabled: false,
-      charRefs: [], // { id, name, imageId, enabled, strength, type, preferSameOutfit }
+      charRefs: [],
     },
     // 角色与换装（角色卡片 + 衣柜 + 三重触发）
     characters: {
@@ -219,20 +220,14 @@ export function getConfig() {
     if (!Array.isArray(merged.styles.replacements)) merged.styles.replacements = [];
     if (!Array.isArray(merged.logs)) merged.logs = [];
 
-    // 确保 Vibe 分组结构完整，并将旧平铺 vibes 自动迁入默认分组
+    // 确保 Vibe 滤镜库与方案分组结构完整（兼容旧版 vibeGroups[].vibes 与平铺 vibes）
+    if (!Array.isArray(merged.references.vibeLibrary)) {
+      merged.references.vibeLibrary = [];
+    }
     if (!isPlainObject(merged.references.vibeGroups) || Object.keys(merged.references.vibeGroups).length === 0) {
       merged.references.vibeGroups = {
-        '默认分组': { name: '默认分组', vibes: [] },
+        '默认分组': { name: '默认分组', items: [] },
       };
-    }
-    if (Array.isArray(merged.references.vibes) && merged.references.vibes.length > 0) {
-      const defGrp =
-        merged.references.vibeGroups['默认分组'] ||
-        merged.references.vibeGroups[Object.keys(merged.references.vibeGroups)[0]];
-      if (defGrp && Array.isArray(defGrp.vibes) && defGrp.vibes.length === 0) {
-        defGrp.vibes = merged.references.vibes.slice();
-      }
-      merged.references.vibes = [];
     }
     if (!merged.references.vibeGroups[merged.references.activeVibeGroupId]) {
       merged.references.activeVibeGroupId = Object.keys(merged.references.vibeGroups)[0];
