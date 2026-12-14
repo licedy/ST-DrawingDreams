@@ -4,6 +4,7 @@
 
 import { getConfig, saveConfig, getLegacyChatu8Settings } from '../../core/config.js';
 import {
+  NO_OUTFIT_LOCK_ID,
   createCharacterItem,
   getActiveOutfit,
   buildInlinePromptRulesCopy,
@@ -41,15 +42,15 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
   containerEl.innerHTML = `
     <div class="hm-page-head">
       <h2 class="hm-page-title">角色与换装</h2>
-      <p class="hm-page-desc">给角色建好外貌卡片和专属衣柜，同层写 <code>$角色名$</code> 或直接出现名字都能自动补全特征不走形。</p>
+      <p class="hm-page-desc">同层与非同层共用：用 <code>$角色名$</code> 或 <code>$角色名|兜底外貌$</code> 精准替换固定发型/外貌，默认不锁定衣服，保留正文里的衣着首饰。</p>
     </div>
 
     <section class="hm-section" data-sec-id="chars_switches" data-sec-summary="${cCfg.enabled ? '已启用' : '已关闭'}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
-          触发开关与快捷操作
+          触发开关与防污染规则
           ${renderHelpBtn(
-            '角色库会自动把 $角色名$、角色别名或正文里提到的角色展开成固定外貌 + 当前穿着的服装词。\n点数消耗：纯文字外貌/换装替换 0 点数（免费）；若给角色绑定了「立绘参考图」并开启自动关联，每次带图出图会消耗 NovelAI 付费/订阅点数（Anlas）。',
+            '支持同层与非同层统一匹配 $角色名$（中文名/英文名/拼音别名均可命中）。\n支持 $角色名|兜底外貌$：命中角色库时用角色卡替换并丢弃竖线后的兜底词；未命中时剥离 $名字| 保留兜底外貌。\n衣柜默认「不锁定服装」，只替换精准外貌/发型，不覆盖正文里写的衣服和首饰。\n点数消耗：纯文字替换 0 点数（免费）；绑定角色参考图带图生图消耗付费/订阅点数（Anlas）。',
             '角色与换装说明'
           )}
         </h3>
@@ -59,7 +60,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         <div class="hm-toggle-text">
           <label class="hm-toggle-title" for="hm-ch-enabled">
             启用角色库
-            ${renderHelpBtn('开启后，出图前会自动展开命中的角色外貌与当前服装（0 点数）。', '启用角色库')}
+            ${renderHelpBtn('开启后，出图前会自动展开命中的角色外貌（以及选中的锁定服装），0 点数。', '启用角色库')}
           </label>
         </div>
         <label class="hm-switch">
@@ -70,9 +71,35 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
+          <label class="hm-toggle-title" for="hm-ch-stripUnmatched">
+            未命中 $名字$ 自动整段清除（防污染）
+            ${renderHelpBtn('无论角色库开没开，发给 NovelAI 前都会兜底剥离 $名字|兜底外貌$ 的符号、未命中的 $路人$ 以及漏写闭合 $ 的残片，保证 NovelAI 永远只收到干净英文标签。', '未命中清除说明')}
+          </label>
+        </div>
+        <label class="hm-switch">
+          <input type="checkbox" id="hm-ch-stripUnmatched" ${cCfg.stripUnmatchedTokens !== false ? 'checked' : ''} />
+          <span class="hm-switch-track"></span>
+        </label>
+      </div>
+
+      <div class="hm-toggle-row">
+        <div class="hm-toggle-text">
+          <label class="hm-toggle-title" for="hm-ch-dedupe">
+            命中角色时本地自动清理冲突外貌/服装词
+            ${renderHelpBtn('纯本地规则判断（无需副 AI、0 点数）：\n• 角色「不锁服装」时：只清理外部冲突的发色/瞳色/发长，绝不碰衣服和首饰；\n• 角色「锁定服装（如礼服）」时：顺带清理该角色括号/分段内外部冲突的英文服装词，防止两套衣服打架，且不误伤同框其他角色和首饰。', '智能去重说明')}
+          </label>
+        </div>
+        <label class="hm-switch">
+          <input type="checkbox" id="hm-ch-dedupe" ${cCfg.dedupeConflictingTraits ? 'checked' : ''} />
+          <span class="hm-switch-track"></span>
+        </label>
+      </div>
+
+      <div class="hm-toggle-row">
+        <div class="hm-toggle-text">
           <label class="hm-toggle-title" for="hm-ch-autoMatch">
             自动匹配名字（不写 $ 也生效）
-            ${renderHelpBtn('提示词里直接写角色名或别名时，自动替换为完整外貌与服装词。', '自动匹配名字')}
+            ${renderHelpBtn('提示词里直接写角色名或别名时，也自动替换为角色设定词。', '自动匹配名字')}
           </label>
         </div>
         <label class="hm-switch">
@@ -94,9 +121,9 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         </label>
       </div>
 
-      <div class="hm-btn-group" style="margin-top:12px;">
+      <div class="hm-btn-group" style="margin-top:10px;">
         <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-ch-add">+ 新建角色</button>
-        <button type="button" class="hm-btn hm-btn-sm" id="hm-ch-copy-rules">一键复制同层提示词规则</button>
+        <button type="button" class="hm-btn hm-btn-sm" id="hm-ch-copy-rules">复制同层提示词规则</button>
         ${
           legacy
             ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-ch-import-legacy">从旧版导入角色</button>`
@@ -108,12 +135,12 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
     <section class="hm-section">
       <div class="hm-section-head">
         <h3 class="hm-section-title">角色卡片（${items.length}）</h3>
-        <span class="hm-section-sub">点击卡片展开编辑与换装</span>
+        <span class="hm-section-sub">点击展开编辑</span>
       </div>
 
       ${
         items.length === 0
-          ? `<div class="hm-empty">还没有角色卡片。<br/>点击上方「+ 新建角色」，填好角色名字、外貌和几套衣服，以后只需写 <code>$角色名$</code> 或 <code>$角色名:礼服$</code> 就能稳定出图。</div>`
+          ? `<div class="hm-empty">还没有角色卡片。<br/>点击上方「+ 新建角色」，填好名字/中英拼音别名和精准发型外貌，就能用 <code>$角色名$</code> 或 <code>$角色名|兜底外貌$</code> 稳定出图。</div>`
           : `<div class="hm-char-list" id="hm-ch-list"></div>`
       }
     </section>
@@ -124,6 +151,16 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
   // 顶部开关与按钮事件
   containerEl.querySelector('#hm-ch-enabled').addEventListener('change', (e) => {
     cCfg.enabled = e.target.checked;
+    saveConfig('characters');
+  });
+
+  containerEl.querySelector('#hm-ch-stripUnmatched').addEventListener('change', (e) => {
+    cCfg.stripUnmatchedTokens = e.target.checked;
+    saveConfig('characters');
+  });
+
+  containerEl.querySelector('#hm-ch-dedupe').addEventListener('change', (e) => {
+    cCfg.dedupeConflictingTraits = e.target.checked;
     saveConfig('characters');
   });
 
@@ -144,7 +181,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
     expandedCharId = item.id;
     saveConfig('characters', true);
     renderCharactersTab(containerEl, { showToast });
-    showToast('已新建角色卡片，请填写外貌和服装', 'success');
+    showToast('已新建角色卡片（默认不锁服装，仅替换精准外貌/发型）', 'success');
   });
 
   containerEl.querySelector('#hm-ch-copy-rules').addEventListener('click', async () => {
@@ -175,6 +212,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
   items.forEach((char, idx) => {
     const isExpanded = expandedCharId === char.id;
     const activeOutfit = getActiveOutfit(char);
+    const isNoOutfitLock = !activeOutfit;
     const card = document.createElement('div');
     card.className = 'hm-char-card';
 
@@ -183,7 +221,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         <div class="hm-char-avatar" data-avatar-box="${escapeHtml(char.id)}">${escapeHtml((char.name || '角').slice(0, 1))}</div>
         <div class="hm-char-info">
           <div class="hm-char-name">${escapeHtml(char.name)}</div>
-          <div class="hm-char-sub">当前穿着：${escapeHtml(activeOutfit?.name || '未选')} · 暗号：$${escapeHtml(char.name)}$${char.aliases ? `（${escapeHtml(char.aliases)}）` : ''}</div>
+          <div class="hm-char-sub">${activeOutfit ? `锁定服装：${escapeHtml(activeOutfit.name)}` : '不锁服装（仅换外貌/发型）'} · $${escapeHtml(char.name)}$${char.aliases ? `（${escapeHtml(char.aliases)}）` : ''}</div>
         </div>
         <label class="hm-switch" data-stop="1">
           <input type="checkbox" class="hm-ch-item-enable" ${char.enabled !== false ? 'checked' : ''} />
@@ -200,14 +238,14 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
               <input class="hm-input hm-cf-name" value="${escapeHtml(char.name)}" placeholder="如：林晚" />
             </div>
             <div class="hm-field">
-              <label class="hm-label">别名（用 | 分隔）</label>
-              <input class="hm-input hm-cf-aliases" value="${escapeHtml(char.aliases)}" placeholder="晚晚|Lin Wan" />
+              <label class="hm-label">别名（中文/英文/拼音，用 | 分隔）</label>
+              <input class="hm-input hm-cf-aliases" value="${escapeHtml(char.aliases)}" placeholder="晚晚|Lin Wan|linwan" />
             </div>
           </div>
 
           <div class="hm-field">
-            <label class="hm-label">固定外貌特征（英文标签）</label>
-            <textarea class="hm-textarea hm-mono hm-cf-appearance" rows="2" placeholder="1girl, silver hair, long hair, blue eyes, mole under eye">${escapeHtml(char.appearance)}</textarea>
+            <label class="hm-label">固定外貌与发型（英文标签，替换 $名字$ 时插入）</label>
+            <textarea class="hm-textarea hm-mono hm-cf-appearance" rows="2" placeholder="1girl, silver hair, long hair, hime cut, blue eyes, mole under eye">${escapeHtml(char.appearance)}</textarea>
           </div>
 
           <div class="hm-field">
@@ -241,21 +279,27 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
           <div class="hm-field">
             <div class="hm-section-head" style="margin-bottom:6px;">
-              <span class="hm-label" style="margin:0;">TA 的衣柜（${(char.outfits || []).length} 套）</span>
-              <button type="button" class="hm-btn hm-btn-sm hm-cf-add-outfit">+ 添一套衣服</button>
+              <span class="hm-label" style="margin:0;">TA 的衣柜（可选，默认不锁定服装）</span>
+              <button type="button" class="hm-btn hm-btn-xs hm-cf-add-outfit">+ 添一套</button>
             </div>
             <div class="hm-wardrobe-list">
+              <div class="hm-outfit-row${isNoOutfitLock ? ' is-active' : ''}">
+                <div class="hm-outfit-head">
+                  <span style="flex:1;font-size:12px;color:var(--hm-text-soft);">不锁定服装（仅替换外貌/发型，衣服首饰随正文）</span>
+                  <button type="button" class="hm-btn hm-btn-xs ${isNoOutfitLock ? 'hm-btn-primary' : ''} hm-of-unlock">${isNoOutfitLock ? '当前模式' : '切换为不锁'}</button>
+                </div>
+              </div>
               ${(char.outfits || [])
                 .map((o, oIdx) => {
-                  const active = o.id === (activeOutfit && activeOutfit.id);
+                  const active = Boolean(activeOutfit && o.id === activeOutfit.id);
                   return `
                   <div class="hm-outfit-row${active ? ' is-active' : ''}" data-oidx="${oIdx}">
                     <div class="hm-outfit-head">
                       <input class="hm-input hm-of-name" value="${escapeHtml(o.name)}" placeholder="服装名（如：校服/睡衣）" />
-                      <button type="button" class="hm-btn hm-btn-sm ${active ? 'hm-btn-primary' : ''} hm-of-wear">${active ? '正穿着' : '穿上这套'}</button>
+                      <button type="button" class="hm-btn hm-btn-xs ${active ? 'hm-btn-primary' : ''} hm-of-wear">${active ? '锁定中' : '锁定这套'}</button>
                       ${(char.outfits || []).length > 1 ? `<button type="button" class="hm-rep-del hm-of-del" title="删除这套服装">×</button>` : ''}
                     </div>
-                    <input class="hm-input hm-mono hm-of-prompt" value="${escapeHtml(o.prompt)}" placeholder="英文服装词，如：white shirt, pleated skirt, ribbon" />
+                    <input class="hm-input hm-mono hm-of-prompt" value="${escapeHtml(o.prompt)}" placeholder="英文服装词（留空则不注入衣服），如：white shirt, pleated skirt" />
                   </div>`;
                 })
                 .join('')}
@@ -367,7 +411,14 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       renderCharactersTab(containerEl, { showToast });
     });
 
-    card.querySelectorAll('.hm-outfit-row').forEach((row) => {
+    card.querySelector('.hm-of-unlock')?.addEventListener('click', () => {
+      char.activeOutfitId = NO_OUTFIT_LOCK_ID;
+      saveConfig('characters', true);
+      renderCharactersTab(containerEl, { showToast });
+      showToast(`「${char.name}」已设为不锁定服装（仅替换外貌/发型）`, 'success');
+    });
+
+    card.querySelectorAll('.hm-outfit-row[data-oidx]').forEach((row) => {
       const oIdx = Number(row.dataset.oidx);
       const outfit = char.outfits[oIdx];
       if (!outfit) return;
@@ -381,15 +432,19 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         saveConfig('characters');
       });
       row.querySelector('.hm-of-wear').addEventListener('click', () => {
+        if (!outfit.prompt || !outfit.prompt.trim()) {
+          showToast('请先填写这套服装的英文提示词，再锁定服装', 'info');
+          return;
+        }
         char.activeOutfitId = outfit.id;
         saveConfig('characters', true);
         renderCharactersTab(containerEl, { showToast });
-        showToast(`「${char.name}」已换上「${outfit.name}」`, 'success');
+        showToast(`「${char.name}」已锁定服装「${outfit.name}」`, 'success');
       });
       row.querySelector('.hm-of-del')?.addEventListener('click', () => {
         char.outfits.splice(oIdx, 1);
-        if (char.activeOutfitId === outfit.id && char.outfits[0]) {
-          char.activeOutfitId = char.outfits[0].id;
+        if (char.activeOutfitId === outfit.id) {
+          char.activeOutfitId = NO_OUTFIT_LOCK_ID;
         }
         saveConfig('characters');
         renderCharactersTab(containerEl, { showToast });

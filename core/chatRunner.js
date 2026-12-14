@@ -1057,12 +1057,61 @@ export async function scanElementForImageTags(rootElement) {
   return replacedCount;
 }
 
+function getCleanSourceTextForExternal(mesEl) {
+  const mesRoot = mesEl.closest?.('.mes');
+  const mesIdStr = mesRoot?.getAttribute?.('mesid');
+  if (mesIdStr !== null && mesIdStr !== undefined && mesIdStr !== '') {
+    const mesId = Number(mesIdStr);
+    const ctx = getStContext();
+    const msg = Number.isFinite(mesId) && Array.isArray(ctx.chat) ? ctx.chat[mesId] : null;
+    if (msg && typeof msg.mes === 'string' && msg.mes.trim()) {
+      return msg.mes;
+    }
+  }
+  const clone = mesEl.cloneNode(true);
+  clone.querySelectorAll('.hm-slot-wrap, .hm-ext-bar, .image-tag-button, .st-chatu8-image-span').forEach((n) => n.remove());
+  return (clone.innerText || clone.textContent || '').trim();
+}
+
+function persistExternalTagToChatExtra(mesEl, normalizedTag) {
+  const mesRoot = mesEl.closest?.('.mes');
+  const mesIdStr = mesRoot?.getAttribute?.('mesid');
+  if (mesIdStr === null || mesIdStr === undefined || mesIdStr === '') return;
+  const mesId = Number(mesIdStr);
+  if (!Number.isFinite(mesId)) return;
+
+  const ctx = getStContext();
+  const msg = Array.isArray(ctx.chat) ? ctx.chat[mesId] : null;
+  if (!msg) return;
+
+  if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+  if (!msg.extra.images || typeof msg.extra.images !== 'object') msg.extra.images = {};
+  const swipeKey = String(msg.swipe_id ?? 0);
+  if (!Array.isArray(msg.extra.images[swipeKey])) msg.extra.images[swipeKey] = [];
+
+  const exists = msg.extra.images[swipeKey].some(
+    (item) => normalizeTagForKey(typeof item === 'string' ? item : item?.tag || '') === normalizedTag
+  );
+  if (!exists) {
+    msg.extra.images[swipeKey].push({ tag: normalizedTag, source: 'huimeng-external', date: Date.now() });
+    try {
+      if (typeof ctx.saveChat === 'function') {
+        ctx.saveChat();
+      } else if (typeof window !== 'undefined' && typeof window.saveChatConditional === 'function') {
+        window.saveChatConditional();
+      }
+    } catch {
+      // 忽略保存异常
+    }
+  }
+}
+
 /**
- * 副 AI 非同层配图：为某一条楼层运行「清洗 → 副 AI 写词 → NAI 生图」
+ * 副 AI 非同层配图：为某一条楼层运行「清洗 → 角色预判 → 副 AI 写词 → 持久化挂载 → NAI 生图」
  */
 async function runExternalAssistantForMessage(mesEl, triggerBtn) {
   const doc = mesEl.ownerDocument || document;
-  const rawText = (mesEl.innerText || mesEl.textContent || '').trim();
+  const rawText = getCleanSourceTextForExternal(mesEl);
   if (!rawText) {
     notify('这条消息没有可供配图的文字内容', 'error');
     return;
@@ -1075,30 +1124,46 @@ async function runExternalAssistantForMessage(mesEl, triggerBtn) {
 
   try {
     const res = await generateTagWithAssistant(rawText);
-    const normalizedTag = normalizeTagForKey(res.tag);
+    const rawTag = typeof res === 'string' ? res : res?.tag || '';
+    const normalizedTag = normalizeTagForKey(rawTag);
+    if (!normalizedTag) {
+      throw new Error('副 AI 未生成有效画图提示词');
+    }
     const md5Key = computeTagMd5(normalizedTag);
 
-    const wrap = doc.createElement('div');
-    wrap.className = 'hm-slot-wrap';
-    wrap.dataset.hmTag = normalizedTag;
-    wrap.dataset.hmMd5 = md5Key;
-    applyDisplayPrefsToSlot(wrap, getConfig());
+    persistExternalTagToChatExtra(mesEl, normalizedTag);
 
-    const card = doc.createElement('div');
-    card.className = 'hm-slot-card';
-    card.dataset.scale = String(getConfig().general.imageScale || '100');
-    wrap.appendChild(card);
+    let wrap = mesEl.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`);
+    if (!wrap) {
+      wrap = doc.createElement('div');
+      wrap.className = 'hm-slot-wrap';
+      wrap.dataset.hmTag = normalizedTag;
+      wrap.dataset.hmMd5 = md5Key;
+      applyDisplayPrefsToSlot(wrap, getConfig());
 
-    const bar = mesEl.querySelector('.hm-ext-bar');
-    if (bar) {
-      mesEl.insertBefore(wrap, bar);
-    } else {
-      mesEl.appendChild(wrap);
+      const card = doc.createElement('div');
+      card.className = 'hm-slot-card';
+      card.dataset.scale = String(getConfig().general.imageScale || '100');
+      wrap.appendChild(card);
+
+      const bar = mesEl.querySelector('.hm-ext-bar');
+      if (bar) {
+        mesEl.insertBefore(wrap, bar);
+      } else {
+        mesEl.appendChild(wrap);
+      }
     }
 
     if (triggerBtn) {
       triggerBtn.textContent = '再配一张';
       triggerBtn.disabled = false;
+    }
+
+    const hitNames = Array.isArray(res?.detectedCharacters)
+      ? res.detectedCharacters.map((c) => c.name).filter(Boolean)
+      : [];
+    if (hitNames.length > 0) {
+      notify(`副 AI 写词完成（已识别角色：${hitNames.join('、')}），开始出图...`, 'info');
     }
 
     await triggerSlotGenerate(wrap, normalizedTag, md5Key);

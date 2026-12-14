@@ -574,6 +574,10 @@ export function extractVibePreviewDataUrl(vibeObj) {
 
 export async function resolveVibeItemThumbnail(vibeItem) {
   if (!vibeItem) return null;
+  if (vibeItem.previewImageId) {
+    const customUrl = await getConfigImage(vibeItem.previewImageId).catch(() => null);
+    if (customUrl) return customUrl;
+  }
   if (typeof vibeItem.thumbnail === 'string' && vibeItem.thumbnail.startsWith('data:image/')) {
     return vibeItem.thumbnail;
   }
@@ -679,6 +683,7 @@ export function upsertFilterIntoLibrary(library, raw) {
     id: raw.id || `vibe_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: String(raw.name || '画风滤镜').trim().slice(0, 28),
     imageId: String(raw.imageId || ''),
+    previewImageId: String(raw.previewImageId || ''),
     vibeDataId: String(raw.vibeDataId || ''),
     thumbnail: smallThumb,
     defaultStrength: clampStrength(raw.defaultStrength ?? raw.strength, 0.6),
@@ -701,6 +706,9 @@ export function ensureVibeStore(cfg = getConfig()) {
   if (!cfg.references || typeof cfg.references !== 'object') {
     cfg.references = {
       vibeEnabled: false,
+      vibeGroupEnabled: false,
+      activeSingleVibeId: '',
+      singleVibeStrength: 0.6,
       normalizeStrength: true,
       activeVibeGroupId: VIBE_ALL_GROUP_ID,
       vibeLibrary: [],
@@ -799,6 +807,22 @@ export function ensureVibeStore(cfg = getConfig()) {
     ref.activeVibeGroupId = VIBE_ALL_GROUP_ID;
   }
 
+  // 单条 Vibe 与画风组双模式字段补全
+  if (typeof ref.vibeGroupEnabled !== 'boolean') {
+    const curGrp = ref.activeVibeGroupId === VIBE_ALL_GROUP_ID ? null : ref.vibeGroups[ref.activeVibeGroupId];
+    const hasMultiEnabled = curGrp
+      ? curGrp.items.filter((it) => it && it.enabled !== false).length > 1
+      : false;
+    ref.vibeGroupEnabled = Boolean(ref.vibeEnabled && hasMultiEnabled);
+  }
+  if (!ref.activeSingleVibeId || !libMap.has(ref.activeSingleVibeId)) {
+    ref.activeSingleVibeId = ref.vibeLibrary[0]?.id || '';
+  }
+  ref.singleVibeStrength = clampStrength(
+    ref.singleVibeStrength,
+    libMap.get(ref.activeSingleVibeId)?.defaultStrength ?? 0.6
+  );
+
   const activeGroupId = ref.activeVibeGroupId;
   const activeGroup = activeGroupId === VIBE_ALL_GROUP_ID ? null : ref.vibeGroups[activeGroupId];
   return {
@@ -852,10 +876,28 @@ export function resolveGroupVibeEntries(groupId, cfg = getConfig()) {
 }
 
 /**
- * 获取当前激活方案分组的完整 Vibe 条目列表
+ * 获取当前生效的 Vibe 条目列表：
+ * - 未开启「启用画风组」时：仅返回单选的那 1 条 Vibe
+ * - 开启「启用画风组」时：返回当前所选方案分组（或全部滤镜）的完整列表
  */
 export function getActiveVibeList(cfg = getConfig()) {
-  const { activeGroupId } = ensureVibeStore(cfg);
+  const { activeGroupId, libMap } = ensureVibeStore(cfg);
+  const ref = cfg.references;
+  if (!ref.vibeGroupEnabled) {
+    const single = ref.activeSingleVibeId ? libMap.get(ref.activeSingleVibeId) : null;
+    if (!single) return [];
+    return [
+      {
+        ...single,
+        vibeId: single.id,
+        enabled: true,
+        strength: clampStrength(ref.singleVibeStrength, single.defaultStrength),
+        _filterRef: single,
+        _groupItem: null,
+        _singleMode: true,
+      },
+    ];
+  }
   return resolveGroupVibeEntries(activeGroupId, cfg);
 }
 
@@ -915,7 +957,13 @@ export async function deleteVibeFromLibrary(vibeId, cfg = getConfig()) {
   for (const grp of Object.values(groups)) {
     grp.items = grp.items.filter((it) => it.vibeId !== vibeId);
   }
+  if (cfg.references?.activeSingleVibeId === vibeId) {
+    cfg.references.activeSingleVibeId = library[0]?.id || '';
+  }
 
+  if (target.previewImageId) {
+    await deleteConfigImage(target.previewImageId).catch(() => {});
+  }
   if (target.source !== 'legacy') {
     const stillUsedImg = target.imageId && library.some((f) => f.imageId === target.imageId);
     const stillUsedData = target.vibeDataId && library.some((f) => f.vibeDataId === target.vibeDataId);
@@ -1557,6 +1605,10 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
 
   if (legacy.normalizeRefStrength !== undefined) {
     cfg.references.normalizeStrength = isSettingTrue(legacy.normalizeRefStrength);
+  }
+
+  if (isSettingTrue(legacy.enableVibeGroupTransfer) || (legacy.vibeGroupId && importedGroupNames.size > 0)) {
+    cfg.references.vibeGroupEnabled = true;
   }
 
   const activeList = getActiveVibeList(cfg);

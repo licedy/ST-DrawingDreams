@@ -36,8 +36,11 @@ import {
   formatBytes,
   loadLegacyStegoStorage,
   filterItemsByCurrentCharacter,
+  deleteCachedImage,
   deleteCachedImagesBatch,
 } from '../core/storage.js';
+import { createZipBlob, base64ToUint8 } from '../core/zip.js';
+import { sanitizeImageToCleanPngBlob } from '../core/sanitizer.js';
 import { saveConfigImage, getConfigImage, deleteConfigImage } from '../core/references.js';
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
@@ -139,9 +142,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   let galleryStats = { totalCount: 0, dbCount: 0, serverCount: 0, legacyServerCount: 0, totalBytes: 0 };
   let galleryLoading = false;
   let galleryFilter = 'all'; // 'all' | 'current'
+  let gallerySourceFilter = 'all'; // 'all' | 'db' | 'server' | 'legacy-server'
+  let gallerySort = 'newest'; // 'newest' | 'oldest' | 'largest'
+  let gallerySearch = '';
   let galleryPage = 1;
   let galleryPageSize = 24;
   let gallerySelectMode = false;
+  let galleryPacking = false;
   const selectedGalleryKeys = new Set();
 
   // 创建主容器
@@ -182,9 +189,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     openImageViewerModal({
       ...payload,
       showToast,
-      onDeleted: () => {
-        if (typeof payload.onDeleted === 'function') payload.onDeleted();
-        if (activeTab === 'gallery') loadGalleryAndRender();
+      onDeleted: (deletedEntry) => {
+        if (typeof payload.onDeleted === 'function') payload.onDeleted(deletedEntry);
+        if (activeTab === 'gallery') {
+          if (deletedEntry) {
+            const delKey = getGalleryItemKey(deletedEntry);
+            galleryItems = galleryItems.filter((it) => getGalleryItemKey(it) !== delKey);
+            selectedGalleryKeys.delete(delKey);
+            galleryStats.totalCount = Math.max(0, galleryStats.totalCount - 1);
+            if (deletedEntry.source === 'db') galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
+            else if (deletedEntry.source === 'server') galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+            galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(deletedEntry.size) || 0));
+            renderGalleryPageShell();
+          } else {
+            loadGalleryAndRender();
+          }
+        }
       },
     });
   }
@@ -1529,11 +1549,130 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     }
   }
 
+  async function readImageItemAsZipEntry(item, idx, cleanMetadata) {
+    const src = await resolveImageDataUrl(item, false);
+    if (!src) return null;
+
+    let bytes = null;
+    let ext = 'png';
+    if (cleanMetadata) {
+      const cleanBlob = await sanitizeImageToCleanPngBlob(src);
+      bytes = new Uint8Array(await cleanBlob.arrayBuffer());
+      ext = 'png';
+    } else if (src.startsWith('data:')) {
+      const commaIdx = src.indexOf(',');
+      if (commaIdx === -1) return null;
+      const header = src.slice(0, commaIdx).toLowerCase();
+      const body = src.slice(commaIdx + 1);
+      if (header.includes('jpeg') || header.includes('jpg')) ext = 'jpg';
+      else if (header.includes('webp')) ext = 'webp';
+      else if (header.includes('gif')) ext = 'gif';
+      bytes = base64ToUint8(body);
+    } else {
+      const resp = await fetch(src);
+      if (!resp.ok) return null;
+      const blob = await resp.blob();
+      const mime = (blob.type || '').toLowerCase();
+      if (mime.includes('jpeg') || mime.includes('jpg')) ext = 'jpg';
+      else if (mime.includes('webp')) ext = 'webp';
+      else if (mime.includes('gif')) ext = 'gif';
+      bytes = new Uint8Array(await blob.arrayBuffer());
+    }
+
+    if (!bytes || bytes.length === 0) return null;
+    const seq = String(idx + 1).padStart(3, '0');
+    const shortMd5 = String(item.md5 || 'img').slice(0, 8);
+    const d = item.date ? new Date(item.date) : new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+    return { name: `${seq}_${stamp}_${shortMd5}.${ext}`, bytes };
+  }
+
+  async function packAndDownloadSelected(items, { cleanMetadata = false, btnEl = null } = {}) {
+    if (galleryPacking || !items || items.length === 0) return;
+    galleryPacking = true;
+    const origText = btnEl?.textContent || '';
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const zipEntries = [];
+      let skipped = 0;
+      for (let i = 0; i < items.length; i++) {
+        if (btnEl) btnEl.textContent = `打包 ${i + 1}/${items.length}...`;
+        try {
+          const entry = await readImageItemAsZipEntry(items[i], i, cleanMetadata);
+          if (entry) zipEntries.push(entry);
+          else skipped++;
+        } catch {
+          skipped++;
+        }
+      }
+      if (zipEntries.length === 0) {
+        showToast('未能读取到可打包的图片文件', 'error');
+        return;
+      }
+      if (btnEl) btnEl.textContent = '生成 ZIP...';
+      const zipBlob = createZipBlob(zipEntries);
+      const url = URL.createObjectURL(zipBlob);
+      const a = document.createElement('a');
+      a.href = url;
+      const suffix = cleanMetadata ? 'clean' : 'raw';
+      a.download = `huimeng_${suffix}_${zipEntries.length}imgs_${Date.now()}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2500);
+      showToast(
+        skipped > 0
+          ? `已打包下载 ${zipEntries.length} 张（跳过 ${skipped} 张无法读取）`
+          : `已打包下载 ${zipEntries.length} 张图片（${cleanMetadata ? '纯净无元数据' : '保留原始元数据'}）`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err?.message || '打包下载失败', 'error');
+    } finally {
+      galleryPacking = false;
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = origText;
+      }
+    }
+  }
+
   function renderGalleryPageShell() {
     const cfg = getConfig();
+    const quickDelete = Boolean(cfg.storage?.quickDelete);
+    const packClean = Boolean(cfg.storage?.packClean);
     const currentCharName = getStContext().currentCharacterName?.() || '';
     const currentCharItems = filterItemsByCurrentCharacter(galleryItems);
-    const filteredItems = galleryFilter === 'current' ? currentCharItems : galleryItems;
+    let filteredItems = galleryFilter === 'current' ? [...currentCharItems] : [...galleryItems];
+
+    if (gallerySourceFilter !== 'all') {
+      filteredItems = filteredItems.filter((it) => (it.source || 'db') === gallerySourceFilter);
+    }
+
+    const q = gallerySearch.trim().toLowerCase();
+    if (q) {
+      filteredItems = filteredItems.filter((it) => {
+        const hay = [
+          it.rawTag || '',
+          it.genParams?.styleName || '',
+          it.genParams?.model || '',
+          it.md5 || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      });
+    }
+
+    if (gallerySort === 'oldest') {
+      filteredItems.sort((a, b) => (Number(a.date) || 0) - (Number(b.date) || 0));
+    } else if (gallerySort === 'largest') {
+      filteredItems.sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0));
+    } else {
+      filteredItems.sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
+    }
+
     const totalFiltered = filteredItems.length;
     const totalPages = Math.max(1, Math.ceil(totalFiltered / galleryPageSize));
     if (galleryPage > totalPages) galleryPage = totalPages;
@@ -1548,15 +1687,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     const renderPagerHtml = (posId) => `
       <div class="hm-gal-pager" data-pager="${posId}">
         <div class="hm-gal-pager-nav">
-          <button type="button" class="hm-btn hm-btn-sm" data-gpage="1"${galleryPage <= 1 ? ' disabled' : ''}>首页</button>
-          <button type="button" class="hm-btn hm-btn-sm" data-gpage="${galleryPage - 1}"${galleryPage <= 1 ? ' disabled' : ''}>上一页</button>
-          <span class="hm-gal-page-info">第 ${galleryPage} / ${totalPages} 页</span>
-          <button type="button" class="hm-btn hm-btn-sm" data-gpage="${galleryPage + 1}"${galleryPage >= totalPages ? ' disabled' : ''}>下一页</button>
-          <button type="button" class="hm-btn hm-btn-sm" data-gpage="${totalPages}"${galleryPage >= totalPages ? ' disabled' : ''}>末页</button>
+          <button type="button" class="hm-btn hm-btn-xs" data-gpage="1"${galleryPage <= 1 ? ' disabled' : ''}>首页</button>
+          <button type="button" class="hm-btn hm-btn-xs" data-gpage="${galleryPage - 1}"${galleryPage <= 1 ? ' disabled' : ''}>上页</button>
+          <span class="hm-gal-page-info">${galleryPage} / ${totalPages}</span>
+          <button type="button" class="hm-btn hm-btn-xs" data-gpage="${galleryPage + 1}"${galleryPage >= totalPages ? ' disabled' : ''}>下页</button>
+          <button type="button" class="hm-btn hm-btn-xs" data-gpage="${totalPages}"${galleryPage >= totalPages ? ' disabled' : ''}>末页</button>
         </div>
-        <select class="hm-select hm-gal-pagesize" aria-label="每页张数" style="width:auto;min-height:30px;font-size:12px;padding:0 22px 0 8px;">
+        <select class="hm-select hm-gal-pagesize" aria-label="每页张数" style="width:auto;min-height:26px;font-size:11.5px;padding:0 20px 0 7px;">
           ${[24, 48, 96]
-            .map((sz) => `<option value="${sz}"${galleryPageSize === sz ? ' selected' : ''}>${sz} 张/页</option>`)
+            .map((sz) => `<option value="${sz}"${galleryPageSize === sz ? ' selected' : ''}>${sz}/页</option>`)
             .join('')}
         </select>
       </div>
@@ -1565,7 +1704,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.innerHTML = `
       <div class="hm-page-head">
         <h2 class="hm-page-title">图库与缓存</h2>
-        <p class="hm-page-desc">直连浏览器缓存与旧版酒馆服务端存图，支持分页浏览全部图片、按角色筛选与批量管理。</p>
+        <p class="hm-page-desc">全量整理所有插图：点开任意图即可连续翻阅全部图库，支持多选打包下载 ZIP 与批量删除。</p>
       </div>
 
       <section class="hm-section" data-sec-id="gallery_storage" data-sec-summary="共 ${galleryStats.totalCount} 张 · ${formatBytes(galleryStats.totalBytes)}">
@@ -1573,7 +1712,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <h3 class="hm-section-title">
             缓存概览与存储设置
             ${renderHelpBtn(
-              '浏览器缓存（IndexedDB chatu8_gallery）加载最快、不占酒馆硬盘；存到酒馆服务端可在手机与电脑间同步查看。\n旧版 st-chatu8 保存在酒馆服务端（图片缓存列表.png）的历史老图会自动以只读方式载入浏览，绝不破坏旧版数据。\n点数消耗：图库浏览、整理、设为画风预览与本地删除全部 0 点数（免费）。',
+              '浏览器缓存（IndexedDB chatu8_gallery）加载最快、不占酒馆硬盘；存到酒馆服务端可在手机与电脑间同步查看。\n旧版 st-chatu8 保存在酒馆服务端（图片缓存列表.png）的历史老图会自动以只读方式载入浏览，绝不破坏旧版数据。\n点数消耗：图库浏览、打包下载、设为画风预览与本地删除全部 0 点数（免费）。',
               '图库与缓存说明'
             )}
           </h3>
@@ -1588,7 +1727,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <span>约占 <strong class="hm-stats-num">${formatBytes(galleryStats.totalBytes)}</strong></span>
         </div>
 
-        <div class="hm-field" style="margin-top:12px;">
+        <div class="hm-field" style="margin-top:10px;">
           <span class="hm-label">新图保存位置</span>
           <div class="hm-seg" id="hm-gal-target">
             <button type="button" class="hm-seg-btn${cfg.storage.target === 'browser' ? ' is-active' : ''}" data-val="browser">存到浏览器</button>
@@ -1603,7 +1742,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           checked: cfg.storage.convertToJpeg,
         })}
 
-        <div class="hm-btn-group" style="margin-top:10px;">
+        <div class="hm-btn-group" style="margin-top:8px;">
           <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-refresh">刷新图库</button>
           <button type="button" class="hm-btn hm-btn-sm" data-prune="7">清理 7 天前</button>
           <button type="button" class="hm-btn hm-btn-sm" data-prune="30">清理 30 天前</button>
@@ -1613,9 +1752,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         ${
           inlineMode === 'confirm-prune'
             ? `<div class="hm-inline-bar">
-                 <span style="font-size:12.5px;color:#fca5a5;">${pendingPruneDays === 0 ? '确认清空所有浏览器与绘梦缓存图？旧版酒馆原图不会被删。' : `确认清理 ${pendingPruneDays} 天前的缓存图？`}</span>
-                 <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-prune-confirm">确认清理</button>
-                 <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-prune-cancel">取消</button>
+                 <span style="font-size:12px;color:#fca5a5;">${pendingPruneDays === 0 ? '确认清空所有浏览器与绘梦缓存图？旧版酒馆原图不会被删。' : `确认清理 ${pendingPruneDays} 天前的缓存图？`}</span>
+                 <button type="button" class="hm-btn hm-btn-xs hm-btn-danger" id="hm-gal-prune-confirm">确认清理</button>
+                 <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-prune-cancel">取消</button>
                </div>`
             : ''
         }
@@ -1626,19 +1765,41 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <h3 class="hm-section-title">
             全部插图（${totalFiltered} 张）
             ${renderHelpBtn(
-              '普通模式下点击任意图片打开单张控制台（可看完整参数、下载原图、设为画风预览或删除）。\n开启「多选批量删」后可勾选多张图片一次性批量删除（旧版酒馆服务端老图为只读保护，不会被误删）。',
-              '插图整理说明'
+              '· 单击图片打开全图库预览控制台，左右翻页会按当前筛选顺序连续翻阅图库里的所有图片。\n· 勾选「删除免确认」后，卡片右上角会出现快捷删除 ×，且预览/批量删除均无需二次确认直接删。\n· 点击「多选管理」可批量勾选图片，一键打包下载为 .zip（可选保留原图元数据或去元数据纯净图）或批量删除。',
+              '图库整理功能说明'
             )}
           </h3>
-          <button type="button" class="hm-btn hm-btn-sm ${gallerySelectMode ? 'hm-btn-primary' : ''}" id="hm-gal-toggle-select">
-            ${gallerySelectMode ? '退出多选' : '多选管理'}
-          </button>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <label class="hm-gal-check-pill" title="勾选后删除图片不再二次确认，直接删掉">
+              <input type="checkbox" id="hm-gal-quick-del" ${quickDelete ? 'checked' : ''} />
+              <span>删除免确认</span>
+            </label>
+            <button type="button" class="hm-btn hm-btn-sm ${gallerySelectMode ? 'hm-btn-primary' : ''}" id="hm-gal-toggle-select">
+              ${gallerySelectMode ? '退出多选' : '多选管理'}
+            </button>
+          </div>
         </div>
 
         <!-- 范围筛选：全部 vs 仅当前角色 -->
-        <div class="hm-seg" id="hm-gal-filter" style="margin-bottom:10px;">
+        <div class="hm-seg" id="hm-gal-filter" style="margin-bottom:8px;">
           <button type="button" class="hm-seg-btn${galleryFilter === 'all' ? ' is-active' : ''}" data-filter="all">全部图片（${galleryItems.length}）</button>
           <button type="button" class="hm-seg-btn${galleryFilter === 'current' ? ' is-active' : ''}" data-filter="current">仅当前角色${currentCharName ? `·${escapeHtml(currentCharName.slice(0, 6))}` : ''}（${currentCharItems.length}）</button>
+        </div>
+
+        <!-- 搜索 + 来源 + 排序 -->
+        <div class="hm-gal-filter-row">
+          <input class="hm-input" id="hm-gal-search" style="flex:1;min-width:110px;min-height:30px;font-size:12px;" value="${escapeHtml(gallerySearch)}" placeholder="搜提示词/画风/模型..." />
+          <select class="hm-select" id="hm-gal-source" style="width:auto;min-height:30px;font-size:11.5px;padding:0 20px 0 7px;">
+            <option value="all"${gallerySourceFilter === 'all' ? ' selected' : ''}>全部来源</option>
+            <option value="db"${gallerySourceFilter === 'db' ? ' selected' : ''}>浏览器</option>
+            <option value="server"${gallerySourceFilter === 'server' ? ' selected' : ''}>酒馆</option>
+            <option value="legacy-server"${gallerySourceFilter === 'legacy-server' ? ' selected' : ''}>旧版老图</option>
+          </select>
+          <select class="hm-select" id="hm-gal-sort" style="width:auto;min-height:30px;font-size:11.5px;padding:0 20px 0 7px;">
+            <option value="newest"${gallerySort === 'newest' ? ' selected' : ''}>最新</option>
+            <option value="oldest"${gallerySort === 'oldest' ? ' selected' : ''}>最早</option>
+            <option value="largest"${gallerySort === 'largest' ? ' selected' : ''}>最大</option>
+          </select>
         </div>
 
         ${
@@ -1646,23 +1807,34 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             ? `
           <div class="hm-gal-toolbar">
             <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-select-page">全选本页</button>
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-select-clear">清空已选</button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-select-page">全选本页</button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-invert-page">反选本页</button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-select-all">全选结果(${totalFiltered})</button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-select-clear">清空(${selectedItems.length})</button>
+            </div>
+            <div class="hm-btn-group" style="margin-top:6px;align-items:center;">
+              <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-gal-batch-zip"${selectedItems.length === 0 ? ' disabled' : ''}>
+                打包下载 ZIP（${selectedItems.length}）
+              </button>
+              <label class="hm-gal-check-pill" title="勾选后打包下载的 ZIP 内全部为剥离元数据与隐写的纯净 PNG">
+                <input type="checkbox" id="hm-gal-pack-clean" ${packClean ? 'checked' : ''} />
+                <span>去元数据</span>
+              </label>
               <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-batch-del"${deletableSelected.length === 0 ? ' disabled' : ''}>
-                批量删除（${deletableSelected.length}）
+                ${quickDelete ? '直接删除' : '批量删除'}（${deletableSelected.length}）
               </button>
             </div>
             ${
               selectedItems.length > deletableSelected.length
-                ? `<div class="hm-hint" style="margin-top:4px;">已选 ${selectedItems.length} 张，其中 ${selectedItems.length - deletableSelected.length} 张为旧版服务端只读老图将自动跳过。</div>`
+                ? `<div class="hm-hint" style="margin-top:4px;">已选 ${selectedItems.length} 张，其中 ${selectedItems.length - deletableSelected.length} 张旧版服务端老图可打包下载但删除时自动跳过。</div>`
                 : ''
             }
             ${
-              inlineMode === 'confirm-batch-delete'
-                ? `<div class="hm-inline-bar" style="margin-top:8px;">
-                     <span style="font-size:12.5px;color:#fca5a5;">确认永久删除已选中的 ${deletableSelected.length} 张缓存图？</span>
-                     <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-batch-confirm">确认删除</button>
-                     <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-batch-cancel">取消</button>
+              !quickDelete && inlineMode === 'confirm-batch-delete'
+                ? `<div class="hm-inline-bar" style="margin-top:7px;">
+                     <span style="font-size:12px;color:#fca5a5;">确认永久删除已选中的 ${deletableSelected.length} 张缓存图？</span>
+                     <button type="button" class="hm-btn hm-btn-xs hm-btn-danger" id="hm-gal-batch-confirm">确认删除</button>
+                     <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-batch-cancel">取消</button>
                    </div>`
                 : ''
             }
@@ -1675,9 +1847,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             ? `<div class="hm-empty">正在读取图库缓存...</div>`
             : totalFiltered === 0
               ? `<div class="hm-empty">${
-                  galleryFilter === 'current'
-                    ? '当前角色聊天里还没有匹配到缓存图片。<br/>可以切换到「全部图片」查看所有角色的历史插图。'
-                    : '图库里还没有缓存图片。<br/>去聊天里生成一张，或点「刷新图库」读取已有缓存。'
+                  q
+                    ? '没有找到匹配关键词的图片，换个关键词试试。'
+                    : galleryFilter === 'current'
+                      ? '当前角色聊天里还没有匹配到缓存图片。<br/>可以切换到「全部图片」查看所有角色的历史插图。'
+                      : '图库里还没有缓存图片。<br/>去聊天里生成一张，或点「刷新图库」读取已有缓存。'
                 }</div>`
               : `${renderPagerHtml('top')}
                  <div class="hm-gallery-grid" id="hm-gal-grid"></div>
@@ -1696,6 +1870,18 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     contentEl.querySelector('#hm-gal-jpeg').addEventListener('change', (e) => {
       cfg.storage.convertToJpeg = e.target.checked;
+      saveConfig('storage');
+    });
+
+    contentEl.querySelector('#hm-gal-quick-del')?.addEventListener('change', (e) => {
+      cfg.storage.quickDelete = e.target.checked;
+      if (e.target.checked && inlineMode === 'confirm-batch-delete') inlineMode = null;
+      saveConfig('storage');
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-pack-clean')?.addEventListener('change', (e) => {
+      cfg.storage.packClean = e.target.checked;
       saveConfig('storage');
     });
 
@@ -1740,6 +1926,34 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
 
+    // 搜索 / 来源 / 排序事件
+    let searchTimer = null;
+    const searchInput = contentEl.querySelector('#hm-gal-search');
+    searchInput?.addEventListener('input', (e) => {
+      gallerySearch = e.target.value;
+      galleryPage = 1;
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        const pos = searchInput.selectionStart;
+        renderGalleryPageShell();
+        const nextInp = contentEl.querySelector('#hm-gal-search');
+        if (nextInp) {
+          nextInp.focus();
+          if (typeof pos === 'number') nextInp.setSelectionRange(pos, pos);
+        }
+      }, 220);
+    });
+    contentEl.querySelector('#hm-gal-source')?.addEventListener('change', (e) => {
+      gallerySourceFilter = e.target.value;
+      galleryPage = 1;
+      renderGalleryPageShell();
+    });
+    contentEl.querySelector('#hm-gal-sort')?.addEventListener('change', (e) => {
+      gallerySort = e.target.value;
+      galleryPage = 1;
+      renderGalleryPageShell();
+    });
+
     // 多选管理事件
     contentEl.querySelector('#hm-gal-toggle-select')?.addEventListener('click', () => {
       gallerySelectMode = !gallerySelectMode;
@@ -1755,29 +1969,42 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       renderGalleryPageShell();
     });
 
+    contentEl.querySelector('#hm-gal-invert-page')?.addEventListener('click', () => {
+      pageSlice.forEach((it) => {
+        const k = getGalleryItemKey(it);
+        if (selectedGalleryKeys.has(k)) selectedGalleryKeys.delete(k);
+        else selectedGalleryKeys.add(k);
+      });
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-select-all')?.addEventListener('click', () => {
+      filteredItems.forEach((it) => selectedGalleryKeys.add(getGalleryItemKey(it)));
+      renderGalleryPageShell();
+    });
+
     contentEl.querySelector('#hm-gal-select-clear')?.addEventListener('click', () => {
       selectedGalleryKeys.clear();
       if (inlineMode === 'confirm-batch-delete') inlineMode = null;
       renderGalleryPageShell();
     });
 
-    contentEl.querySelector('#hm-gal-batch-del')?.addEventListener('click', () => {
-      if (deletableSelected.length === 0) return;
-      inlineMode = 'confirm-batch-delete';
-      renderGalleryPageShell();
+    contentEl.querySelector('#hm-gal-batch-zip')?.addEventListener('click', (e) => {
+      packAndDownloadSelected(selectedItems, {
+        cleanMetadata: Boolean(cfg.storage?.packClean),
+        btnEl: e.currentTarget,
+      });
     });
 
-    contentEl.querySelector('#hm-gal-batch-cancel')?.addEventListener('click', () => {
-      inlineMode = null;
-      renderGalleryPageShell();
-    });
-
-    contentEl.querySelector('#hm-gal-batch-confirm')?.addEventListener('click', async () => {
+    const executeBatchDelete = async () => {
       const toDelete = deletableSelected;
+      if (toDelete.length === 0) return;
       inlineMode = null;
       try {
         const res = await deleteCachedImagesBatch(toDelete);
+        const deletedKeys = new Set(toDelete.map(getGalleryItemKey));
         toDelete.forEach((it) => selectedGalleryKeys.delete(getGalleryItemKey(it)));
+        galleryItems = galleryItems.filter((it) => !deletedKeys.has(getGalleryItemKey(it)));
         showToast(
           res.skipped > 0
             ? `已批量删除 ${res.deleted} 张（跳过 ${res.skipped} 张只读老图）`
@@ -1788,7 +2015,24 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         showToast(err?.message || '批量删除失败', 'error');
       }
       loadGalleryAndRender();
+    };
+
+    contentEl.querySelector('#hm-gal-batch-del')?.addEventListener('click', () => {
+      if (deletableSelected.length === 0) return;
+      if (quickDelete) {
+        executeBatchDelete();
+        return;
+      }
+      inlineMode = 'confirm-batch-delete';
+      renderGalleryPageShell();
     });
+
+    contentEl.querySelector('#hm-gal-batch-cancel')?.addEventListener('click', () => {
+      inlineMode = null;
+      renderGalleryPageShell();
+    });
+
+    contentEl.querySelector('#hm-gal-batch-confirm')?.addEventListener('click', executeBatchDelete);
 
     // 分页导航事件
     contentEl.querySelectorAll('[data-gpage]').forEach((btn) => {
@@ -1809,12 +2053,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
 
-    // 异步填充当前页缩略图（全量分页，不再硬截断 60 张）
+    // 异步填充当前页缩略图（全量分页 + 预览时按全部筛选结果连续翻页）
     const gridEl = contentEl.querySelector('#hm-gal-grid');
     if (gridEl && pageSlice.length > 0) {
-      pageSlice.forEach((item) => {
+      pageSlice.forEach((item, sliceIdx) => {
         const key = getGalleryItemKey(item);
         const isSelected = selectedGalleryKeys.has(key);
+        const canQuickDel = quickDelete && !gallerySelectMode && item.source !== 'legacy-server';
         const card = document.createElement('div');
         card.className = `hm-thumb-card${isSelected ? ' is-selected' : ''}`;
         card.innerHTML = `
@@ -1822,6 +2067,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             ${
               gallerySelectMode
                 ? `<span class="hm-thumb-check${isSelected ? ' is-checked' : ''}">${isSelected ? '✓' : ''}</span>`
+                : ''
+            }
+            ${
+              canQuickDel
+                ? `<button type="button" class="hm-thumb-qdel" title="直接删除（免确认）" aria-label="直接删除">×</button>`
                 : ''
             }
             <span class="hm-thumb-loading" style="font-size:11px;color:var(--hm-text-muted);">加载中...</span>
@@ -1850,6 +2100,24 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           }
         });
 
+        card.querySelector('.hm-thumb-qdel')?.addEventListener('click', async (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          try {
+            await deleteCachedImage(item);
+            galleryItems = galleryItems.filter((it) => getGalleryItemKey(it) !== key);
+            selectedGalleryKeys.delete(key);
+            galleryStats.totalCount = Math.max(0, galleryStats.totalCount - 1);
+            if (item.source === 'db') galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
+            else if (item.source === 'server') galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+            galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(item.size) || 0));
+            renderGalleryPageShell();
+            showToast('已直接删除', 'success');
+          } catch (err) {
+            showToast(err?.message || '删除失败', 'error');
+          }
+        });
+
         card.addEventListener('click', async () => {
           if (gallerySelectMode) {
             if (selectedGalleryKeys.has(key)) selectedGalleryKeys.delete(key);
@@ -1864,6 +2132,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             rawTag: item.rawTag,
             md5: item.md5,
             entry: item,
+            galleryList: filteredItems,
+            galleryIndex: startIdx + sliceIdx,
+            quickDelete,
           });
         });
       });

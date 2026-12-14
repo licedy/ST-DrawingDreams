@@ -1,14 +1,20 @@
 /**
- * 「绘梦」Page 6：副 AI 写词 + 酒馆世界书联动 + 正文清洗引擎
+ * 「绘梦」Page 6：副 AI（OpenAI 兼容 + 原生 Google AI Studio）+ 写词调试台 + 酒馆世界书联动 + 正文清洗引擎
  */
 
 import { getConfig, saveConfig } from '../../core/config.js';
 import {
   DEFAULT_ASSISTANT_PROMPT,
+  DEFAULT_GEMINI_BASE_URL,
+  getAssistantProvider,
+  getActiveAssistantModel,
+  normalizeWorldBooksConfig,
   fetchAssistantModels,
   testAssistantConnection,
   getAvailableWorldBooks,
   loadWorldBookEntries,
+  grabLatestChatMessageText,
+  generateTagWithAssistant,
 } from '../../core/assistant.js';
 import {
   DEFAULT_STRIP_TAGS,
@@ -27,83 +33,217 @@ function escapeHtml(s) {
 }
 
 let assistantKeyVisible = false;
-let fetchedModels = [];
+let fetchedModelsByProvider = { openai: [], gemini: [] };
 let assistantConnResult = null; // { ok, text }
+
+let booksLoadedOnce = false;
 let availableBooks = [];
 let activeBookName = '';
 let activeBookEntries = [];
 let wbSearchQuery = '';
+
+let debugSampleText =
+  '夜雨敲打着咖啡馆的落地窗，林晚把雨伞靠在桌边，脱下米色风衣露出里面的深蓝针织衫，轻轻抿了一口热拿铁。';
+let debugRunning = false;
+let debugResult = null; // { ok, data?, error? }
+
 let cleanerSampleInput =
   '<thinking>这里面有 image###should_ignore### 思考内容</thinking>\n<status>体力: 95/100</status>\n夜雨敲打着咖啡馆的落地窗，林晚把伞靠在桌边，轻轻抿了一口热拿铁。';
 let cleanerPreviewOutput = '';
 
+function ensureCleanerLists(clCfg) {
+  if (!Array.isArray(clCfg.preWordMap)) {
+    clCfg.preWordMap = Array.isArray(clCfg.preWordReplacements) ? [...clCfg.preWordReplacements] : [];
+  }
+  if (!Array.isArray(clCfg.postWordMap)) {
+    clCfg.postWordMap = Array.isArray(clCfg.postWordReplacements) ? [...clCfg.postWordReplacements] : [];
+  }
+  if (!Array.isArray(clCfg.regexRules)) {
+    clCfg.regexRules = Array.isArray(clCfg.advancedPreRegex)
+      ? clCfg.advancedPreRegex.map((r) => ({
+          pattern: r.pattern || '',
+          flags: r.flags || 'g',
+          replacement: r.replacement ?? r.replace ?? '',
+          enabled: r.enabled !== false,
+        }))
+      : [];
+  }
+}
+
 export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   const cfg = getConfig();
   const aCfg = cfg.assistant;
-  const wbCfg = aCfg.worldBooks || (aCfg.worldBooks = { enabled: false, selectedBooks: [], entryModes: {} });
+  const wbCfg = normalizeWorldBooksConfig(cfg);
   const clCfg = cfg.cleaner;
-  const stripTags = getConfiguredStripTags(cfg);
+  ensureCleanerLists(clCfg);
 
-  if (availableBooks.length === 0) {
-    availableBooks = getAvailableWorldBooks();
-    if (!activeBookName && availableBooks.length > 0) {
-      activeBookName = wbCfg.selectedBooks[0] || availableBooks[0];
-    }
+  const provider = getAssistantProvider(cfg);
+  const isGemini = provider === 'gemini';
+  const activeModel = getActiveAssistantModel(cfg);
+  const fetchedModels = fetchedModelsByProvider[provider] || [];
+  const stripTags = getConfiguredStripTags(cfg);
+  const isExternalMode = cfg.general.insertMode === 'external';
+
+  // 首次进入异步拉取世界书列表，拉完自动局部刷新，绝不阻塞或抛错
+  if (!booksLoadedOnce) {
+    booksLoadedOnce = true;
+    getAvailableWorldBooks()
+      .then((list) => {
+        availableBooks = Array.isArray(list) ? list : [];
+        if (!activeBookName && availableBooks.length > 0) {
+          const checkedFirst = availableBooks.find((n) => wbCfg.selectedWorlds[n]);
+          activeBookName = checkedFirst || availableBooks[0];
+        }
+        if (containerEl.isConnected && containerEl.querySelector('#hm-ai-root-marker')) {
+          renderAssistantTab(containerEl, { showToast });
+        }
+      })
+      .catch(() => {
+        availableBooks = [];
+      });
   }
 
+  const providerLabel = isGemini ? 'Google AI Studio' : 'OpenAI 兼容';
+  const apiSummary = `${providerLabel} · ${activeModel || '未填模型'}`;
+
   containerEl.innerHTML = `
+    <div id="hm-ai-root-marker" style="display:none;"></div>
     <div class="hm-page-head">
-      <h2 class="hm-page-title">副 AI 与清洗</h2>
-      <p class="hm-page-desc">用独立轻量文本模型帮主 AI 写画图词、联动酒馆世界书，并在同层/非同层自动挡掉思考链与状态栏杂项。</p>
+      <h2 class="hm-page-title">副 AI 与非同层</h2>
+      <p class="hm-page-desc">用独立轻量文本模型读正文写画图词（支持 OpenAI 兼容与原生 Google AI Studio 反代），出图前先预判出场角色并联动世界书。</p>
     </div>
 
-    <!-- 模块 1：副 AI 接口配置 -->
-    <section class="hm-section" data-sec-id="ai_api" data-sec-summary="${escapeHtml(aCfg.model || '未配置模型')}">
+    <!-- 模块 1：非同层开关 + 副 AI 接口配置 -->
+    <section class="hm-section" data-sec-id="ai_api" data-sec-summary="${escapeHtml(apiSummary)}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
-          副 AI 写词接口（OpenAI 兼容）
+          非同层模式与副 AI 接口
           ${renderHelpBtn(
-            '支持任意 OpenAI 兼容中转站、DeepSeek、硅基流动、本地 Ollama 等。\n用于「非同层出图」自动读正文写英文提示词，以及「局部重绘」里把中文修改需求转成英文词。\n点数消耗：不消耗 NovelAI 点数（0 Anlas），仅消耗你这里填写的文本大模型 API 自身 Token 额度。',
-            '副 AI 写词与费用说明'
+            '支持两种接口协议：\n1) OpenAI 兼容：DeepSeek、硅基流动、OneAPI/NewAPI、Ollama 等；\n2) Google AI Studio（Gemini 原生）：直接走官方 /v1beta/models/{model}:generateContent 协议，可填写本地反代地址（留空默认官方地址）。\n\n点数消耗：副 AI 写词不消耗 NovelAI 点数（0 Anlas），仅消耗你填写的文本 API 自身额度。',
+            '副 AI 接口说明'
           )}
         </h3>
       </div>
 
       <div class="hm-field">
-        <label class="hm-label" for="hm-ai-url">接口地址（Base URL）</label>
-        <input class="hm-input" id="hm-ai-url" value="${escapeHtml(aCfg.apiUrl)}" placeholder="https://api.openai.com/v1" />
-      </div>
-
-      <div class="hm-field">
-        <label class="hm-label" for="hm-ai-key">API Key</label>
-        <div class="hm-input-row">
-          <input class="hm-input" id="hm-ai-key" type="${assistantKeyVisible ? 'text' : 'password'}" value="${escapeHtml(aCfg.apiKey)}" placeholder="sk-..." autocomplete="off" />
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-ai-toggle-key">${assistantKeyVisible ? '隐藏' : '显示'}</button>
+        <span class="hm-label">当前出图模式</span>
+        <div class="hm-seg" id="hm-ai-insert-mode">
+          <button type="button" class="hm-seg-btn${!isExternalMode ? ' is-active' : ''}" data-mode="inline">同层默认</button>
+          <button type="button" class="hm-seg-btn${isExternalMode ? ' is-active' : ''}" data-mode="external">副 AI 非同层出图</button>
         </div>
       </div>
 
-      <div class="hm-field">
-        <label class="hm-label" for="hm-ai-model">模型名称</label>
-        <div class="hm-input-row">
-          <input class="hm-input" id="hm-ai-model" value="${escapeHtml(aCfg.model)}" placeholder="如：gpt-4o-mini / deepseek-chat" />
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-ai-fetch-models">拉取列表</button>
+      <div class="hm-toggle-row" style="margin-bottom:10px;">
+        <div class="hm-toggle-text">
+          <label class="hm-toggle-title" for="hm-ai-auto">非同层模式下收到新回复自动配图</label>
+          <span class="hm-toggle-desc">${isExternalMode ? '已开启非同层模式，每楼底部也会出现「副 AI 配图」按钮' : '切换到上方「副 AI 非同层出图」后生效'}</span>
         </div>
-        ${
-          fetchedModels.length > 0
-            ? `<select class="hm-select" id="hm-ai-model-pick" style="margin-top:6px;">
-                 <option value="">-- 从已拉取的 ${fetchedModels.length} 个模型中选择 --</option>
-                 ${fetchedModels
-                   .map((m) => `<option value="${escapeHtml(m)}"${m === aCfg.model ? ' selected' : ''}>${escapeHtml(m)}</option>`)
-                   .join('')}
-               </select>`
-            : ''
-        }
+        <label class="hm-switch">
+          <input type="checkbox" id="hm-ai-auto" ${aCfg.autoWriteOnMessage ? 'checked' : ''} />
+          <span class="hm-switch-track"></span>
+        </label>
       </div>
+
+      <div class="hm-field">
+        <span class="hm-label">副 API 接口协议</span>
+        <div class="hm-seg" id="hm-ai-provider">
+          <button type="button" class="hm-seg-btn${!isGemini ? ' is-active' : ''}" data-provider="openai">OpenAI 兼容</button>
+          <button type="button" class="hm-seg-btn${isGemini ? ' is-active' : ''}" data-provider="gemini">Google AI Studio（原生）</button>
+        </div>
+      </div>
+
+      ${
+        isGemini
+          ? `
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-gemini-url">
+            Google AI Studio 接口地址（支持本地反代）
+            ${renderHelpBtn(
+              '官方地址为 https://generativelanguage.googleapis.com。\n如果你用本地反代（如 http://127.0.0.1:8080 或自定义域名），直接填反代根地址即可，会自动补全 /v1beta。',
+              'Gemini 原生反代地址说明'
+            )}
+          </label>
+          <div class="hm-input-row">
+            <input class="hm-input" id="hm-ai-gemini-url" value="${escapeHtml(aCfg.geminiApiUrl || DEFAULT_GEMINI_BASE_URL)}" placeholder="https://generativelanguage.googleapis.com 或 http://127.0.0.1:8080" />
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-gemini-reset-url">官方地址</button>
+          </div>
+        </div>
+
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-gemini-key">Google AI Studio API Key（若反代内置 Key 可留空）</label>
+          <div class="hm-input-row">
+            <input class="hm-input" id="hm-ai-gemini-key" type="${assistantKeyVisible ? 'text' : 'password'}" value="${escapeHtml(aCfg.geminiApiKey || '')}" placeholder="AIza..." autocomplete="off" />
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-toggle-key">${assistantKeyVisible ? '隐藏' : '显示'}</button>
+          </div>
+        </div>
+
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-gemini-model">Gemini 模型名称</label>
+          <div class="hm-input-row">
+            <input class="hm-input" id="hm-ai-gemini-model" value="${escapeHtml(aCfg.geminiModel || '')}" placeholder="如：gemini-2.5-flash / gemini-2.5-pro" />
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-fetch-models">拉取列表</button>
+          </div>
+          ${
+            fetchedModels.length > 0
+              ? `<select class="hm-select" id="hm-ai-model-pick" style="margin-top:6px;">
+                   <option value="">-- 从已拉取的 ${fetchedModels.length} 个 Gemini 模型中选择 --</option>
+                   ${fetchedModels
+                     .map((m) => `<option value="${escapeHtml(m)}"${m === activeModel ? ' selected' : ''}>${escapeHtml(m)}</option>`)
+                     .join('')}
+                 </select>`
+              : ''
+          }
+        </div>
+      `
+          : `
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-url">接口地址（Base URL）</label>
+          <input class="hm-input" id="hm-ai-url" value="${escapeHtml(aCfg.apiUrl || '')}" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1" />
+        </div>
+
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-key">API Key（本地无鉴权可留空）</label>
+          <div class="hm-input-row">
+            <input class="hm-input" id="hm-ai-key" type="${assistantKeyVisible ? 'text' : 'password'}" value="${escapeHtml(aCfg.apiKey || '')}" placeholder="sk-..." autocomplete="off" />
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-toggle-key">${assistantKeyVisible ? '隐藏' : '显示'}</button>
+          </div>
+        </div>
+
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-model">模型名称</label>
+          <div class="hm-input-row">
+            <input class="hm-input" id="hm-ai-model" value="${escapeHtml(aCfg.model || '')}" placeholder="如：gpt-4o-mini / deepseek-chat" />
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-fetch-models">拉取列表</button>
+          </div>
+          ${
+            fetchedModels.length > 0
+              ? `<select class="hm-select" id="hm-ai-model-pick" style="margin-top:6px;">
+                   <option value="">-- 从已拉取的 ${fetchedModels.length} 个模型中选择 --</option>
+                   ${fetchedModels
+                     .map((m) => `<option value="${escapeHtml(m)}"${m === activeModel ? ' selected' : ''}>${escapeHtml(m)}</option>`)
+                     .join('')}
+                 </select>`
+              : ''
+          }
+        </div>
+      `
+      }
 
       <div class="hm-grid-2">
         <div class="hm-field">
           <label class="hm-label" for="hm-ai-ctx">读取最近几楼上下文</label>
           <input class="hm-input" id="hm-ai-ctx" type="number" min="1" max="12" value="${aCfg.contextFloors || 3}" />
+        </div>
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-temp">创意度（Temperature）</label>
+          <input class="hm-input" id="hm-ai-temp" type="number" min="0" max="2" step="0.1" value="${aCfg.temperature ?? 0.7}" />
+        </div>
+      </div>
+
+      <div class="hm-grid-2">
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-maxtok">最大输出 Token</label>
+          <input class="hm-input" id="hm-ai-maxtok" type="number" min="128" max="8192" step="64" value="${aCfg.maxTokens || 1024}" />
         </div>
         <div class="hm-field" style="justify-content:flex-end;">
           <button type="button" class="hm-btn hm-btn-primary" id="hm-ai-test">一键测试连接</button>
@@ -116,27 +256,71 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
           : ''
       }
 
-      <div class="hm-toggle-row" style="margin-top:10px;">
-        <div class="hm-toggle-text">
-          <label class="hm-toggle-title" for="hm-ai-auto">非同层模式下收到新回复自动配图</label>
-          <span class="hm-toggle-desc">需在「总控」将出图模式切换为「副 AI 非同层出图」后生效</span>
-        </div>
-        <label class="hm-switch">
-          <input type="checkbox" id="hm-ai-auto" ${aCfg.autoWriteOnMessage ? 'checked' : ''} />
-          <span class="hm-switch-track"></span>
-        </label>
-      </div>
-
       <div class="hm-field" style="margin-top:10px;">
         <div class="hm-section-head" style="margin-bottom:6px;">
           <label class="hm-label" for="hm-ai-sys" style="margin:0;">写词指令模板</label>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-ai-reset-sys">恢复默认模板</button>
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-reset-sys">恢复默认模板</button>
         </div>
         <textarea class="hm-textarea" id="hm-ai-sys" rows="4">${escapeHtml(aCfg.systemPrompt || DEFAULT_ASSISTANT_PROMPT)}</textarea>
       </div>
     </section>
 
-    <!-- 模块 2：酒馆世界书联动 -->
+    <!-- 模块 2：副 AI 写词实时调试台 -->
+    <section class="hm-section" data-sec-id="ai_debug" data-sec-summary="试跑写词与角色预判">
+      <div class="hm-section-head">
+        <h3 class="hm-section-title">
+          副 AI 写词调试台
+          ${renderHelpBtn(
+            '完整跑一遍「正文清洗 → 角色出场预判 → 世界书检索 → 副 AI 写词 → 角色暗号替换」，只写词不调用 NovelAI（0 Anlas），方便直接验证副 API 效果和角色防打架效果。',
+            '副 AI 调试台说明'
+          )}
+        </h3>
+        <button type="button" class="hm-btn hm-btn-xs" id="hm-dbg-grab">抓最新一楼</button>
+      </div>
+
+      <div class="hm-field">
+        <label class="hm-label" for="hm-dbg-input">测试剧情正文</label>
+        <textarea class="hm-textarea" id="hm-dbg-input" rows="3" placeholder="粘贴一段聊天正文，或点右上角「抓最新一楼」">${escapeHtml(debugSampleText)}</textarea>
+      </div>
+
+      <div class="hm-btn-group">
+        <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-dbg-run"${debugRunning ? ' disabled' : ''}>
+          ${debugRunning ? '正在调用副 AI 试跑...' : '运行完整试跑（只写词不出图）'}
+        </button>
+        ${
+          debugResult?.ok && debugResult.data?.expandedPrompt
+            ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-dbg-copy">复制最终提示词</button>`
+            : ''
+        }
+      </div>
+
+      ${
+        debugResult
+          ? debugResult.ok
+            ? `
+          <div class="hm-conn-result is-ok" style="margin-top:8px;">
+            试跑成功（${debugResult.data.provider === 'gemini' ? 'Google AI Studio' : 'OpenAI 兼容'} · ${escapeHtml(debugResult.data.model)} · 耗时 ${(debugResult.data.latencyMs / 1000).toFixed(2)}s）
+          </div>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+            <div class="hm-hint" style="margin:0;">
+              <strong>① 写词前预判角色：</strong>${
+                debugResult.data.detectedCharacters.length > 0
+                  ? debugResult.data.detectedCharacters
+                      .map((c) => `${escapeHtml(c.name)}（${c.hasLockedOutfit ? `锁服装:${escapeHtml(c.outfitName)}` : '仅锁外貌/发型'}）`)
+                      .join('、')
+                  : '未命中已建档角色'
+              } ｜ <strong>命中世界书：</strong>${debugResult.data.worldBookHitCount} 条
+            </div>
+            <div class="hm-log-prompt"><strong>② 副 AI 清洗后 Tag：</strong><br/>${escapeHtml(debugResult.data.tag)}</div>
+            <div class="hm-log-prompt"><strong>③ 角色替换后最终提示词：</strong><br/>${escapeHtml(debugResult.data.expandedPrompt)}</div>
+          </div>
+        `
+            : `<div class="hm-conn-result is-err" style="margin-top:8px;">试跑失败：${escapeHtml(debugResult.error)}</div>`
+          : ''
+      }
+    </section>
+
+    <!-- 模块 3：酒馆世界书联动 -->
     <section class="hm-section" data-sec-id="ai_worldbook" data-sec-summary="${wbCfg.enabled ? '已开启' : '未开启'}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
@@ -146,7 +330,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
             '世界书联动说明'
           )}
         </h3>
-        <button type="button" class="hm-btn hm-btn-sm" id="hm-wb-refresh">刷新列表</button>
+        <button type="button" class="hm-btn hm-btn-xs" id="hm-wb-refresh">刷新列表</button>
       </div>
 
       <div class="hm-toggle-row">
@@ -161,16 +345,16 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
 
       ${
         availableBooks.length === 0
-          ? `<div class="hm-notice" style="margin-top:8px;">当前未读取到酒馆世界书（在 SillyTavern 内打开会自动列出全部世界书）。</div>`
+          ? `<div class="hm-notice" style="margin-top:8px;">当前未读取到酒馆世界书（在 SillyTavern 内打开并点击「刷新列表」会自动列出全部世界书）。</div>`
           : `
         <div class="hm-field" style="margin-top:10px;">
           <span class="hm-label">勾选要启用的世界书</span>
-          <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
             ${availableBooks
               .map((name) => {
-                const checked = (wbCfg.selectedBooks || []).includes(name);
+                const checked = Boolean(wbCfg.selectedWorlds[name]);
                 return `
-                  <label style="display:inline-flex;align-items:center;gap:5px;font-size:12.5px;padding:4px 8px;border-radius:8px;border:1px solid var(--hm-border);background:var(--hm-surface-alt);cursor:pointer;">
+                  <label class="hm-gal-check-pill">
                     <input type="checkbox" class="hm-wb-book-chk" value="${escapeHtml(name)}" ${checked ? 'checked' : ''} />
                     <span>${escapeHtml(name)}</span>
                   </label>`;
@@ -201,7 +385,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       }
     </section>
 
-    <!-- 模块 3：正文清洗引擎 -->
+    <!-- 模块 4：正文清洗引擎 -->
     <section class="hm-section" data-sec-id="ai_cleaner" data-sec-summary="${clCfg.enabled !== false ? '已开启' : '已关闭'}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
@@ -211,7 +395,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
             '正文清洗说明'
           )}
         </h3>
-        <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-reset-tags">恢复默认标签</button>
+        <button type="button" class="hm-btn hm-btn-xs" id="hm-cl-reset-tags">恢复默认标签</button>
       </div>
 
       <div class="hm-toggle-row">
@@ -239,7 +423,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
         </div>
         <div class="hm-input-row">
           <input class="hm-input" id="hm-cl-new-tag" placeholder="输入自定义标签名，如：memory 或 state" />
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-add-tag">添加</button>
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-cl-add-tag">添加</button>
         </div>
       </div>
 
@@ -272,7 +456,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
             <span class="hm-toggle-desc">避免副 AI 重复抄写旧的 image###...### 标记</span>
           </div>
           <label class="hm-switch">
-            <input type="checkbox" id="hm-cl-img" ${clCfg.stripExistingImageTags !== false ? 'checked' : ''} />
+            <input type="checkbox" id="hm-cl-img" ${clCfg.ignoreExistingImageTags !== false ? 'checked' : ''} />
             <span class="hm-switch-track"></span>
           </label>
         </div>
@@ -282,13 +466,13 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       <div class="hm-field" style="margin-top:12px;">
         <div class="hm-section-head" style="margin-bottom:6px;">
           <span class="hm-label" style="margin:0;">发给副 AI 前替换词</span>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-add-pre">+ 加一条</button>
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-cl-add-pre">+ 加一条</button>
         </div>
         <div class="hm-rep-list">
           ${
-            (clCfg.preWordReplacements || []).length === 0
+            clCfg.preWordMap.length === 0
               ? `<div class="hm-hint">暂无规则（可用于把易触发审核的词换成温和表达）。</div>`
-              : clCfg.preWordReplacements
+              : clCfg.preWordMap
                   .map(
                     (r, i) => `
                 <div class="hm-rep-row" data-pre-idx="${i}">
@@ -307,13 +491,13 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       <div class="hm-field" style="margin-top:12px;">
         <div class="hm-section-head" style="margin-bottom:6px;">
           <span class="hm-label" style="margin:0;">副 AI 返回后清理词</span>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-add-post">+ 加一条</button>
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-cl-add-post">+ 加一条</button>
         </div>
         <div class="hm-rep-list">
           ${
-            (clCfg.postWordReplacements || []).length === 0
+            clCfg.postWordMap.length === 0
               ? `<div class="hm-hint">暂无规则（可用于清理副 AI 爱带的废词）。</div>`
-              : clCfg.postWordReplacements
+              : clCfg.postWordMap
                   .map(
                     (r, i) => `
                 <div class="hm-rep-row" data-post-idx="${i}">
@@ -334,19 +518,19 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
         <div class="hm-field">
           <div class="hm-section-head" style="margin-bottom:6px;">
             <span class="hm-label" style="margin:0;">自定义正则替换（发给副 AI 前）</span>
-            <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-add-regex">+ 加正则</button>
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-cl-add-regex">+ 加正则</button>
           </div>
           <div class="hm-rep-list">
             ${
-              (clCfg.advancedPreRegex || []).length === 0
+              clCfg.regexRules.length === 0
                 ? `<div class="hm-hint">点击「+ 加正则」添加高级规则，正则报错时会自动跳过不影响使用。</div>`
-                : clCfg.advancedPreRegex
+                : clCfg.regexRules
                     .map(
                       (r, i) => `
                   <div class="hm-rep-row" data-reg-idx="${i}">
                     <input class="hm-input hm-mono hm-reg-pat" value="${escapeHtml(r.pattern)}" placeholder="正则如 \\[.*?\\]" />
                     <span class="hm-rep-arrow">→</span>
-                    <input class="hm-input hm-mono hm-reg-rep" value="${escapeHtml(r.replace)}" placeholder="替换为" />
+                    <input class="hm-input hm-mono hm-reg-rep" value="${escapeHtml(r.replacement ?? '')}" placeholder="替换为" />
                     <button type="button" class="hm-rep-del" data-del-reg="${i}">×</button>
                   </div>`
                     )
@@ -360,7 +544,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       <div class="hm-field" style="margin-top:12px;">
         <div class="hm-section-head" style="margin-bottom:6px;">
           <span class="hm-label" style="margin:0;">清洗效果实时测试</span>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-cl-run-test">测试清洗效果</button>
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-cl-run-test">测试清洗效果</button>
         </div>
         <textarea class="hm-textarea" id="hm-cl-sample" rows="3" placeholder="贴一段带思考链或状态栏的聊天文本测试">${escapeHtml(cleanerSampleInput)}</textarea>
         ${
@@ -372,56 +556,136 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     </section>
   `;
 
-  // ---------- 绑定副 AI 事件 ----------
-  containerEl.querySelector('#hm-ai-url').addEventListener('change', (e) => {
-    aCfg.apiUrl = e.target.value.trim();
-    saveConfig('assistant');
+  // ---------- 绑定出图模式与接口协议切换 ----------
+  containerEl.querySelectorAll('#hm-ai-insert-mode .hm-seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      cfg.general.insertMode = btn.dataset.mode;
+      saveConfig('insert-mode', true);
+      renderAssistantTab(containerEl, { showToast });
+      showToast(
+        cfg.general.insertMode === 'external'
+          ? '已开启「副 AI 非同层出图」，聊天楼层底部会出现配图按钮'
+          : '已切换回「同层默认」模式'
+      );
+    });
   });
-  containerEl.querySelector('#hm-ai-key').addEventListener('change', (e) => {
-    aCfg.apiKey = e.target.value.trim();
-    saveConfig('assistant');
+
+  containerEl.querySelectorAll('#hm-ai-provider .hm-seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      aCfg.provider = btn.dataset.provider === 'gemini' ? 'gemini' : 'openai';
+      assistantConnResult = null;
+      saveConfig('assistant', true);
+      renderAssistantTab(containerEl, { showToast });
+    });
   });
-  containerEl.querySelector('#hm-ai-toggle-key').addEventListener('click', () => {
+
+  // ---------- 绑定接口输入框（按当前协议区分） ----------
+  if (isGemini) {
+    containerEl.querySelector('#hm-ai-gemini-url')?.addEventListener('change', (e) => {
+      aCfg.geminiApiUrl = e.target.value.trim() || DEFAULT_GEMINI_BASE_URL;
+      saveConfig('assistant');
+    });
+    containerEl.querySelector('#hm-ai-gemini-reset-url')?.addEventListener('click', () => {
+      aCfg.geminiApiUrl = DEFAULT_GEMINI_BASE_URL;
+      saveConfig('assistant');
+      renderAssistantTab(containerEl, { showToast });
+      showToast('已恢复 Google AI Studio 官方地址');
+    });
+    containerEl.querySelector('#hm-ai-gemini-key')?.addEventListener('change', (e) => {
+      aCfg.geminiApiKey = e.target.value.trim();
+      saveConfig('assistant');
+    });
+    containerEl.querySelector('#hm-ai-gemini-model')?.addEventListener('change', (e) => {
+      aCfg.geminiModel = e.target.value.trim();
+      saveConfig('assistant');
+    });
+  } else {
+    containerEl.querySelector('#hm-ai-url')?.addEventListener('change', (e) => {
+      aCfg.apiUrl = e.target.value.trim();
+      saveConfig('assistant');
+    });
+    containerEl.querySelector('#hm-ai-key')?.addEventListener('change', (e) => {
+      aCfg.apiKey = e.target.value.trim();
+      saveConfig('assistant');
+    });
+    containerEl.querySelector('#hm-ai-model')?.addEventListener('change', (e) => {
+      aCfg.model = e.target.value.trim();
+      saveConfig('assistant');
+    });
+  }
+
+  containerEl.querySelector('#hm-ai-toggle-key')?.addEventListener('click', () => {
     assistantKeyVisible = !assistantKeyVisible;
     renderAssistantTab(containerEl, { showToast });
   });
-  containerEl.querySelector('#hm-ai-model').addEventListener('change', (e) => {
-    aCfg.model = e.target.value.trim();
-    saveConfig('assistant');
-  });
+
   containerEl.querySelector('#hm-ai-model-pick')?.addEventListener('change', (e) => {
     if (e.target.value) {
-      aCfg.model = e.target.value;
+      if (isGemini) aCfg.geminiModel = e.target.value;
+      else aCfg.model = e.target.value;
       saveConfig('assistant');
       renderAssistantTab(containerEl, { showToast });
     }
   });
-  containerEl.querySelector('#hm-ai-ctx').addEventListener('change', (e) => {
+
+  containerEl.querySelector('#hm-ai-ctx')?.addEventListener('change', (e) => {
     aCfg.contextFloors = Math.min(12, Math.max(1, parseInt(e.target.value, 10) || 3));
     saveConfig('assistant');
   });
-  containerEl.querySelector('#hm-ai-auto').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-ai-temp')?.addEventListener('change', (e) => {
+    const v = parseFloat(e.target.value);
+    aCfg.temperature = Number.isFinite(v) ? Math.min(2, Math.max(0, v)) : 0.7;
+    saveConfig('assistant');
+  });
+  containerEl.querySelector('#hm-ai-maxtok')?.addEventListener('change', (e) => {
+    const v = parseInt(e.target.value, 10);
+    aCfg.maxTokens = Number.isFinite(v) ? Math.min(8192, Math.max(128, v)) : 1024;
+    saveConfig('assistant');
+  });
+  containerEl.querySelector('#hm-ai-auto')?.addEventListener('change', (e) => {
     aCfg.autoWriteOnMessage = e.target.checked;
     saveConfig('assistant');
   });
-  containerEl.querySelector('#hm-ai-sys').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-ai-sys')?.addEventListener('change', (e) => {
     aCfg.systemPrompt = e.target.value;
     saveConfig('assistant');
   });
-  containerEl.querySelector('#hm-ai-reset-sys').addEventListener('click', () => {
+  containerEl.querySelector('#hm-ai-reset-sys')?.addEventListener('click', () => {
     aCfg.systemPrompt = DEFAULT_ASSISTANT_PROMPT;
     saveConfig('assistant');
     renderAssistantTab(containerEl, { showToast });
     showToast('已恢复默认写词指令模板', 'success');
   });
 
-  containerEl.querySelector('#hm-ai-fetch-models').addEventListener('click', async (e) => {
+  // 拉取模型列表（同步先读当前输入框，防止未失焦时漏掉刚填的值）
+  const syncPendingInputs = () => {
+    if (isGemini) {
+      const u = containerEl.querySelector('#hm-ai-gemini-url')?.value.trim();
+      const k = containerEl.querySelector('#hm-ai-gemini-key')?.value.trim();
+      const m = containerEl.querySelector('#hm-ai-gemini-model')?.value.trim();
+      if (u !== undefined) aCfg.geminiApiUrl = u || DEFAULT_GEMINI_BASE_URL;
+      if (k !== undefined) aCfg.geminiApiKey = k;
+      if (m !== undefined) aCfg.geminiModel = m;
+    } else {
+      const u = containerEl.querySelector('#hm-ai-url')?.value.trim();
+      const k = containerEl.querySelector('#hm-ai-key')?.value.trim();
+      const m = containerEl.querySelector('#hm-ai-model')?.value.trim();
+      if (u !== undefined) aCfg.apiUrl = u;
+      if (k !== undefined) aCfg.apiKey = k;
+      if (m !== undefined) aCfg.model = m;
+    }
+    saveConfig('assistant');
+  };
+
+  containerEl.querySelector('#hm-ai-fetch-models')?.addEventListener('click', async (e) => {
+    syncPendingInputs();
     const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = '拉取中...';
     try {
-      fetchedModels = await fetchAssistantModels(cfg);
-      showToast(`拉取成功，共 ${fetchedModels.length} 个模型`, 'success');
+      const list = await fetchAssistantModels(cfg);
+      fetchedModelsByProvider[provider] = list;
+      showToast(`拉取成功，共 ${list.length} 个可用模型`, 'success');
     } catch (err) {
       showToast(err?.message || '拉取模型失败', 'error');
     } finally {
@@ -429,19 +693,75 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     }
   });
 
-  containerEl.querySelector('#hm-ai-test').addEventListener('click', async (e) => {
+  containerEl.querySelector('#hm-ai-test')?.addEventListener('click', async (e) => {
+    syncPendingInputs();
     const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = '测试中...';
     try {
       const res = await testAssistantConnection(cfg);
-      assistantConnResult = { ok: true, text: `连接成功（${res.model}）：${res.reply}` };
+      const label = res.provider === 'gemini' ? 'Google AI Studio' : 'OpenAI 兼容';
+      assistantConnResult = {
+        ok: true,
+        text: `连接成功（${label} · ${res.model} · ${res.latencyMs}ms）：${res.reply}`,
+      };
       showToast('副 AI 连接正常', 'success');
     } catch (err) {
       assistantConnResult = { ok: false, text: err?.message || '连接测试失败' };
       showToast(assistantConnResult.text, 'error');
     } finally {
       renderAssistantTab(containerEl, { showToast });
+    }
+  });
+
+  // ---------- 绑定副 AI 调试台事件 ----------
+  containerEl.querySelector('#hm-dbg-input')?.addEventListener('input', (e) => {
+    debugSampleText = e.target.value;
+  });
+
+  containerEl.querySelector('#hm-dbg-grab')?.addEventListener('click', () => {
+    const grabbed = grabLatestChatMessageText();
+    if (!grabbed) {
+      showToast('当前聊天里没有抓到可用的正文消息', 'info');
+      return;
+    }
+    debugSampleText = grabbed;
+    renderAssistantTab(containerEl, { showToast });
+    showToast('已抓取最新一楼正文', 'success');
+  });
+
+  containerEl.querySelector('#hm-dbg-run')?.addEventListener('click', async () => {
+    syncPendingInputs();
+    const inputEl = containerEl.querySelector('#hm-dbg-input');
+    debugSampleText = inputEl ? inputEl.value : debugSampleText;
+    if (!debugSampleText.trim()) {
+      showToast('请先输入或抓取一段测试正文', 'error');
+      return;
+    }
+    debugRunning = true;
+    debugResult = null;
+    renderAssistantTab(containerEl, { showToast });
+    try {
+      const data = await generateTagWithAssistant(debugSampleText, null, cfg);
+      debugResult = { ok: true, data };
+      showToast('副 AI 调试试跑完成', 'success');
+    } catch (err) {
+      debugResult = { ok: false, error: err?.message || String(err) };
+      showToast(debugResult.error, 'error');
+    } finally {
+      debugRunning = false;
+      renderAssistantTab(containerEl, { showToast });
+    }
+  });
+
+  containerEl.querySelector('#hm-dbg-copy')?.addEventListener('click', async () => {
+    const text = debugResult?.data?.expandedPrompt || debugResult?.data?.tag || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制最终提示词', 'success');
+    } catch {
+      showToast('复制失败，请检查剪贴板权限', 'error');
     }
   });
 
@@ -453,12 +773,14 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       activeBookEntries = await loadWorldBookEntries(activeBookName);
       const q = wbSearchQuery.trim().toLowerCase();
       const filtered = q
-        ? activeBookEntries.filter(
-            (e) =>
-              e.comment.toLowerCase().includes(q) ||
-              e.keys.some((k) => k.toLowerCase().includes(q)) ||
-              e.content.toLowerCase().includes(q)
-          )
+        ? activeBookEntries.filter((e) => {
+            const nameStr = String(e.title || e.comment || '').toLowerCase();
+            return (
+              nameStr.includes(q) ||
+              e.keys.some((k) => String(k).toLowerCase().includes(q)) ||
+              String(e.content || '').toLowerCase().includes(q)
+            );
+          })
         : activeBookEntries;
 
       if (filtered.length === 0) {
@@ -466,7 +788,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
         return;
       }
 
-      const bookModes = wbCfg.entryModes[activeBookName] || (wbCfg.entryModes[activeBookName] = {});
+      const bookModes = wbCfg.selectedEntries[activeBookName] || (wbCfg.selectedEntries[activeBookName] = {});
       listBox.innerHTML = filtered
         .slice(0, 60)
         .map((entry) => {
@@ -474,10 +796,10 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
           return `
             <div class="hm-wb-item">
               <div class="hm-wb-item-main">
-                <div class="hm-wb-item-title">${escapeHtml(entry.comment)}</div>
+                <div class="hm-wb-item-title">${escapeHtml(entry.title || entry.comment)}</div>
                 <div class="hm-wb-item-keys">${escapeHtml(entry.keys.join(', ') || '无关键词')}</div>
               </div>
-              <select class="hm-select hm-wb-mode" data-uid="${escapeHtml(entry.uid)}" style="width:112px;min-height:30px;font-size:12px;padding:0 6px;">
+              <select class="hm-select hm-wb-mode" data-uid="${escapeHtml(entry.uid)}" style="width:104px;min-height:28px;font-size:11.5px;padding:0 6px;">
                 <option value="off"${mode === 'off' ? ' selected' : ''}>关闭</option>
                 <option value="keyword"${mode === 'keyword' ? ' selected' : ''}>关键词触发</option>
                 <option value="constant"${mode === 'constant' ? ' selected' : ''}>常开</option>
@@ -497,13 +819,13 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     }
   };
 
-  containerEl.querySelector('#hm-wb-enabled').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-wb-enabled')?.addEventListener('change', (e) => {
     wbCfg.enabled = e.target.checked;
     saveConfig('assistant');
   });
 
-  containerEl.querySelector('#hm-wb-refresh').addEventListener('click', () => {
-    availableBooks = getAvailableWorldBooks();
+  containerEl.querySelector('#hm-wb-refresh')?.addEventListener('click', async () => {
+    availableBooks = await getAvailableWorldBooks();
     if (!activeBookName && availableBooks[0]) activeBookName = availableBooks[0];
     renderAssistantTab(containerEl, { showToast });
     showToast(`已刷新世界书（共 ${availableBooks.length} 本）`, 'success');
@@ -511,10 +833,8 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
 
   containerEl.querySelectorAll('.hm-wb-book-chk').forEach((chk) => {
     chk.addEventListener('change', () => {
-      const set = new Set(wbCfg.selectedBooks || []);
-      if (chk.checked) set.add(chk.value);
-      else set.delete(chk.value);
-      wbCfg.selectedBooks = Array.from(set);
+      if (chk.checked) wbCfg.selectedWorlds[chk.value] = true;
+      else delete wbCfg.selectedWorlds[chk.value];
       saveConfig('assistant');
     });
   });
@@ -534,24 +854,24 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   }
 
   // ---------- 绑定正文清洗事件 ----------
-  containerEl.querySelector('#hm-cl-enabled').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-cl-enabled')?.addEventListener('change', (e) => {
     clCfg.enabled = e.target.checked;
     saveConfig('cleaner');
   });
-  containerEl.querySelector('#hm-cl-html').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-cl-html')?.addEventListener('change', (e) => {
     clCfg.stripHtml = e.target.checked;
     saveConfig('cleaner');
   });
-  containerEl.querySelector('#hm-cl-code').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-cl-code')?.addEventListener('change', (e) => {
     clCfg.stripCodeBlocks = e.target.checked;
     saveConfig('cleaner');
   });
-  containerEl.querySelector('#hm-cl-img').addEventListener('change', (e) => {
-    clCfg.stripExistingImageTags = e.target.checked;
+  containerEl.querySelector('#hm-cl-img')?.addEventListener('change', (e) => {
+    clCfg.ignoreExistingImageTags = e.target.checked;
     saveConfig('cleaner');
   });
 
-  containerEl.querySelector('#hm-cl-reset-tags').addEventListener('click', () => {
+  containerEl.querySelector('#hm-cl-reset-tags')?.addEventListener('click', () => {
     clCfg.stripTags = [...DEFAULT_STRIP_TAGS];
     saveConfig('cleaner');
     renderAssistantTab(containerEl, { showToast });
@@ -567,7 +887,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     });
   });
 
-  containerEl.querySelector('#hm-cl-add-tag').addEventListener('click', () => {
+  containerEl.querySelector('#hm-cl-add-tag')?.addEventListener('click', () => {
     const inp = containerEl.querySelector('#hm-cl-new-tag');
     const clean = (inp.value || '').trim().replace(/^<|>$/g, '').replace(/[^a-zA-Z0-9_:-]/g, '');
     if (!clean) return showToast('请输入有效的标签名（如 think / status / memory）', 'error');
@@ -580,82 +900,82 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   });
 
   // 发送前替换表
-  containerEl.querySelector('#hm-cl-add-pre').addEventListener('click', () => {
-    if (!Array.isArray(clCfg.preWordReplacements)) clCfg.preWordReplacements = [];
-    clCfg.preWordReplacements.push({ from: '', to: '', enabled: true });
+  containerEl.querySelector('#hm-cl-add-pre')?.addEventListener('click', () => {
+    clCfg.preWordMap.push({ from: '', to: '', enabled: true });
     saveConfig('cleaner');
     renderAssistantTab(containerEl, { showToast });
   });
   containerEl.querySelectorAll('[data-pre-idx]').forEach((row) => {
     const i = Number(row.dataset.preIdx);
     row.querySelector('.hm-pre-from')?.addEventListener('change', (e) => {
-      clCfg.preWordReplacements[i].from = e.target.value;
+      clCfg.preWordMap[i].from = e.target.value;
       saveConfig('cleaner');
     });
     row.querySelector('.hm-pre-to')?.addEventListener('change', (e) => {
-      clCfg.preWordReplacements[i].to = e.target.value;
+      clCfg.preWordMap[i].to = e.target.value;
       saveConfig('cleaner');
     });
     row.querySelector('[data-del-pre]')?.addEventListener('click', () => {
-      clCfg.preWordReplacements.splice(i, 1);
+      clCfg.preWordMap.splice(i, 1);
       saveConfig('cleaner');
       renderAssistantTab(containerEl, { showToast });
     });
   });
 
   // 返回后替换表
-  containerEl.querySelector('#hm-cl-add-post').addEventListener('click', () => {
-    if (!Array.isArray(clCfg.postWordReplacements)) clCfg.postWordReplacements = [];
-    clCfg.postWordReplacements.push({ from: '', to: '', enabled: true });
+  containerEl.querySelector('#hm-cl-add-post')?.addEventListener('click', () => {
+    clCfg.postWordMap.push({ from: '', to: '', enabled: true });
     saveConfig('cleaner');
     renderAssistantTab(containerEl, { showToast });
   });
   containerEl.querySelectorAll('[data-post-idx]').forEach((row) => {
     const i = Number(row.dataset.postIdx);
     row.querySelector('.hm-post-from')?.addEventListener('change', (e) => {
-      clCfg.postWordReplacements[i].from = e.target.value;
+      clCfg.postWordMap[i].from = e.target.value;
       saveConfig('cleaner');
     });
     row.querySelector('.hm-post-to')?.addEventListener('change', (e) => {
-      clCfg.postWordReplacements[i].to = e.target.value;
+      clCfg.postWordMap[i].to = e.target.value;
       saveConfig('cleaner');
     });
     row.querySelector('[data-del-post]')?.addEventListener('click', () => {
-      clCfg.postWordReplacements.splice(i, 1);
+      clCfg.postWordMap.splice(i, 1);
       saveConfig('cleaner');
       renderAssistantTab(containerEl, { showToast });
     });
   });
 
   // 高级自定义正则
-  containerEl.querySelector('#hm-cl-add-regex').addEventListener('click', () => {
-    if (!Array.isArray(clCfg.advancedPreRegex)) clCfg.advancedPreRegex = [];
-    clCfg.advancedPreRegex.push({ pattern: '', replace: '', flags: 'g', enabled: true });
+  containerEl.querySelector('#hm-cl-add-regex')?.addEventListener('click', () => {
+    clCfg.regexEnabled = true;
+    clCfg.regexRules.push({ pattern: '', replacement: '', flags: 'g', enabled: true });
     saveConfig('cleaner');
     renderAssistantTab(containerEl, { showToast });
   });
   containerEl.querySelectorAll('[data-reg-idx]').forEach((row) => {
     const i = Number(row.dataset.regIdx);
     row.querySelector('.hm-reg-pat')?.addEventListener('change', (e) => {
-      clCfg.advancedPreRegex[i].pattern = e.target.value;
+      clCfg.regexEnabled = true;
+      clCfg.regexRules[i].pattern = e.target.value;
       saveConfig('cleaner');
     });
     row.querySelector('.hm-reg-rep')?.addEventListener('change', (e) => {
-      clCfg.advancedPreRegex[i].replace = e.target.value;
+      clCfg.regexEnabled = true;
+      clCfg.regexRules[i].replacement = e.target.value;
       saveConfig('cleaner');
     });
     row.querySelector('[data-del-reg]')?.addEventListener('click', () => {
-      clCfg.advancedPreRegex.splice(i, 1);
+      clCfg.regexRules.splice(i, 1);
       saveConfig('cleaner');
       renderAssistantTab(containerEl, { showToast });
     });
   });
 
   // 实时清洗测试
-  containerEl.querySelector('#hm-cl-sample').addEventListener('input', (e) => {
+  containerEl.querySelector('#hm-cl-sample')?.addEventListener('input', (e) => {
     cleanerSampleInput = e.target.value;
   });
-  containerEl.querySelector('#hm-cl-run-test').addEventListener('click', () => {
+  containerEl.querySelector('#hm-cl-run-test')?.addEventListener('click', () => {
     cleanerPreviewOutput = cleanTextForAssistant(cleanerSampleInput, cfg) || '（清洗后为空）';
     renderAssistantTab(containerEl, { showToast });
   });

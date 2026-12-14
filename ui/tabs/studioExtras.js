@@ -57,6 +57,34 @@ function readFileAsText(file) {
   });
 }
 
+function compressPreviewImage(dataUrl, maxSide = 420) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) return resolve(dataUrl);
+        const ratio = Math.min(1, maxSide / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * ratio));
+        const th = Math.max(1, Math.round(h * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, tw, th);
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 function countLegacyVibes(legacy) {
   if (!legacy || typeof legacy !== 'object') return 0;
   const presetsCount =
@@ -76,19 +104,23 @@ let vibeSubTab = 'groups'; // 'groups' | 'library'
 let groupEditorMode = ''; // '' | 'create' | 'rename' | 'delete'
 let groupPickerOpen = false;
 let confirmDeleteFilterId = '';
+let renamingFilterId = '';
+let pendingThumbFilterId = '';
 let vibeRenderToken = 0;
 
 export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   const renderToken = ++vibeRenderToken;
   const cfg = getConfig();
   const trigCfg = cfg.triggers || (cfg.triggers = { enabled: false, rules: [] });
-  const { library, groups: vibeGroups, activeGroupId, activeGroup } = ensureVibeStore(cfg);
+  const { library, groups: vibeGroups, activeGroupId, activeGroup, libMap } = ensureVibeStore(cfg);
   const refCfg = cfg.references;
+  const isGroupMode = Boolean(refCfg.vibeGroupEnabled);
   const isAllMode = activeGroupId === VIBE_ALL_GROUP_ID;
   const groupNames = Object.keys(vibeGroups);
   const groupEntries = resolveGroupVibeEntries(activeGroupId, cfg);
   const activeGroupIdsSet = new Set(activeGroup?.items ? activeGroup.items.map((it) => it.vibeId) : []);
   const allEnabledCount = library.filter((f) => f && f.allEnabled !== false).length;
+  const singleFilter = refCfg.activeSingleVibeId ? libMap.get(refCfg.activeSingleVibeId) || null : null;
 
   const styleNames = Object.keys(cfg.styles.presets || {});
   const activeProfile = getActiveNaiProfile(cfg);
@@ -96,9 +128,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   const legacy = getLegacyChatu8Settings();
   const legacyVibeCount = countLegacyVibes(legacy);
 
-  const enabledEntries = groupEntries.filter((v) => v && v.enabled !== false);
+  const enabledEntries = isGroupMode
+    ? groupEntries.filter((v) => v && v.enabled !== false)
+    : singleFilter
+      ? [{ ...singleFilter, enabled: true, strength: refCfg.singleVibeStrength ?? singleFilter.defaultStrength ?? 0.6 }]
+      : [];
   const enabledVibeCount = enabledEntries.length;
-  const showPicker = !isAllMode && groupPickerOpen;
+  const showPicker = isGroupMode && !isAllMode && groupPickerOpen;
 
   // 仅当真正无法生效时，给出轻量条件提醒
   const isTavernClient = cfg.novelai?.client === 'jiuguan';
@@ -118,6 +154,75 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         .filter(Boolean)
     )
   );
+
+  // 渲染「单条 Vibe 生效」页签（未勾选「启用画风组」时）
+  const renderSingleModeHtml = () => {
+    if (library.length === 0) {
+      return `
+        <div class="hm-notice" style="margin-top:8px;">
+          滤镜库还是空的。先切到「滤镜库」导入 <code>.naiv4vibe</code> 或传图编码，再回来选择要生效的单条 Vibe。
+        </div>`;
+    }
+    const chosen = singleFilter || library[0];
+    const avail =
+      Array.isArray(chosen.availableModels) && chosen.availableModels.length > 0
+        ? chosen.availableModels
+        : Object.keys(chosen.encodings || {});
+    const encoded = Boolean((chosen.encodings && chosen.encodings[currentEncKey]) || avail.includes(currentEncKey));
+    const modelBadges = avail.map(formatVibeEncodingKeyLabel).filter(Boolean).join(' / ');
+    const statusText = encoded
+      ? `${formatVibeEncodingKeyLabel(currentEncKey)} 已就绪`
+      : avail.length > 0
+        ? '需切换匹配模型'
+        : chosen.imageId
+          ? '请到滤镜库点「编码」'
+          : '未编码';
+    const curStr = Number(refCfg.singleVibeStrength ?? chosen.defaultStrength ?? 0.6);
+
+    return `
+      <div class="hm-vibe-group-bar" style="margin-top:8px;">
+        <div class="hm-field-head" style="margin-bottom:5px;">
+          <span class="hm-label" style="margin:0;">
+            选择生效的画风滤镜（单条模式）
+            ${renderHelpBtn(
+              '当前仅勾选了「启用画风参考」，生图时只会应用下方选中的这 1 条 Vibe。\n如需同时叠加多条滤镜或按组切换方案，请打开上方「启用画风组」开关。',
+              '单条画风参考说明'
+            )}
+          </span>
+        </div>
+        <select class="hm-select" id="hm-vibe-single-select" style="min-height:32px;">
+          ${library
+            .map((f) => {
+              const av =
+                Array.isArray(f.availableModels) && f.availableModels.length > 0
+                  ? f.availableModels
+                  : Object.keys(f.encodings || {});
+              const ml = av.map(formatVibeEncodingKeyLabel).filter(Boolean).join('/');
+              return `<option value="${escapeHtml(f.id)}"${f.id === chosen.id ? ' selected' : ''}>${escapeHtml(f.name || '画风滤镜')}${ml ? `（${escapeHtml(ml)}）` : ''}</option>`;
+            })
+            .join('')}
+        </select>
+      </div>
+
+      <div class="hm-ref-card" style="margin-top:8px;" data-single-vibe-id="${escapeHtml(chosen.id)}">
+        <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(chosen.id)}">Vibe</div>
+        <div class="hm-ref-body">
+          <div class="hm-rule-line" style="justify-content:space-between;gap:6px;">
+            <span style="font-weight:600;color:var(--hm-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(chosen.name || '画风滤镜')}</span>
+            <span class="hm-vibe-state is-on">单条生效</span>
+          </div>
+          <div class="hm-hint" style="margin:0;">
+            ${modelBadges ? `${escapeHtml(modelBadges)} · ` : ''}${escapeHtml(statusText)}
+          </div>
+          <div class="hm-slider-row">
+            <span style="display:inline-flex;align-items:center;gap:3px;">参考强度${renderHelpBtn('控制出图时有多贴近这个滤镜的画风与质感，常用 0.50~0.70。', '参考强度说明')}</span>
+            <input type="range" id="hm-vibe-single-str" min="0.05" max="1" step="0.05" value="${curStr}" />
+            <span id="hm-vibe-single-str-val">${curStr.toFixed(2)}</span>
+          </div>
+        </div>
+      </div>
+    `;
+  };
 
   // 渲染「方案分组」页签
   const renderGroupsTabHtml = () => `
@@ -299,12 +404,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </div>
   `;
 
-  // 渲染「滤镜库」页签（纯粹的滤镜资产管理：导入、图片编码、导出、删除；分组操作统一归口「方案分组」）
+  // 渲染「滤镜库」页签（纯粹的滤镜资产管理：导入、改名、换预览图、图片编码、导出、删除）
   const renderLibraryTabHtml = () => `
     <div class="hm-btn-group" style="margin:8px 0;">
       <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-file-btn">+ 导入 Vibe</button>
       <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-upload">+ 传图编码</button>
       <input type="file" id="hm-vibe-file" accept="image/*" style="display:none;" />
+      <input type="file" id="hm-vibe-thumb-input" accept="image/*" style="display:none;" />
       ${
         legacyVibeCount > 0
           ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-inherit-legacy">旧版继承（${legacyVibeCount}）</button>`
@@ -315,7 +421,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     <div style="display:flex;flex-direction:column;gap:7px;" id="hm-vibe-lib-list">
       ${
         library.length === 0
-          ? `<div class="hm-notice">滤镜库为空。点上方「+ 导入 Vibe」可导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或旧版预设/分组 <code>.json</code>；需要编组请在「方案分组」里挑入。</div>`
+          ? `<div class="hm-notice">滤镜库为空。点上方「+ 导入 Vibe」可导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或旧版预设/分组 <code>.json</code>；支持为每条滤镜改名和更换预览图。</div>`
           : library
               .map((f, i) => {
                 const avail =
@@ -331,11 +437,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                   f.source === 'legacy' ? '旧版继承' : f.source === 'vibe-file' ? 'Vibe 文件' : '图片编码';
                 const memberGroups = getGroupsContainingVibe(f.id, cfg);
                 const confirmingDel = confirmDeleteFilterId === f.id;
-                const hasActions = Boolean(f.imageId || hasAnyEncoding);
+                const isRenaming = renamingFilterId === f.id;
 
                 return `
                 <div class="hm-ref-card" data-lib-id="${escapeHtml(f.id)}">
-                  <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(f.id)}">Vibe</div>
+                  <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(f.id)}" title="点下方「换图」可自定义预览图">Vibe</div>
                   <div class="hm-ref-body">
                     <div class="hm-rule-line" style="justify-content:space-between;gap:6px;">
                       <span style="font-weight:600;color:var(--hm-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(f.name || `滤镜 ${i + 1}`)}</span>
@@ -353,22 +459,29 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                            </div>`
                         : `<div class="hm-hint" style="margin:0;display:flex;align-items:center;gap:4px;">
                              <span>内置提取信息：${Number(f.infoExtracted ?? 1).toFixed(2)}</span>
-                             ${renderHelpBtn('已编码的 .naiv4vibe 或旧版继承滤镜已将提取信息写入编码中，出图时只需在「方案分组」调节参考强度。', '提取信息说明')}
+                             ${renderHelpBtn('已编码的 .naiv4vibe 或旧版继承滤镜已将提取信息写入编码中，出图时只需调节参考强度。', '提取信息说明')}
                            </div>`
                     }
+                    <div class="hm-btn-group">
+                      <button type="button" class="hm-btn hm-btn-xs hm-lib-rename">改名</button>
+                      <button type="button" class="hm-btn hm-btn-xs hm-lib-thumb">换图</button>
+                      ${
+                        f.imageId
+                          ? `<button type="button" class="hm-btn hm-btn-xs hm-lib-encode">${encoded ? '重编(2)' : `编码(2)`}</button>`
+                          : ''
+                      }
+                      ${
+                        hasAnyEncoding
+                          ? `<button type="button" class="hm-btn hm-btn-xs hm-lib-export">导出</button>`
+                          : ''
+                      }
+                    </div>
                     ${
-                      hasActions
-                        ? `<div class="hm-btn-group">
-                             ${
-                               f.imageId
-                                 ? `<button type="button" class="hm-btn hm-btn-xs hm-lib-encode">${encoded ? '重编（2 Anlas）' : `编码 ${formatVibeEncodingKeyLabel(currentEncKey)}（2 Anlas）`}</button>`
-                                 : ''
-                             }
-                             ${
-                               hasAnyEncoding
-                                 ? `<button type="button" class="hm-btn hm-btn-xs hm-lib-export">导出</button>`
-                                 : ''
-                             }
+                      isRenaming
+                        ? `<div class="hm-inline-confirm" style="margin-top:4px;">
+                             <input class="hm-input hm-lib-rename-input" style="flex:1;min-height:28px;font-size:12px;" value="${escapeHtml(f.name || '')}" placeholder="输入新名称" />
+                             <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-lib-rename-ok">保存</button>
+                             <button type="button" class="hm-btn hm-btn-xs hm-lib-rename-no">取消</button>
                            </div>`
                         : ''
                     }
@@ -391,7 +504,9 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
 
   const triggerSummary = trigCfg.enabled ? `已开 · ${(trigCfg.rules || []).length} 条` : '未开启';
   const vibeSummary = refCfg.vibeEnabled
-    ? `${isAllMode ? '全部滤镜' : activeGroupId} · ${enabledVibeCount}/${groupEntries.length}`
+    ? isGroupMode
+      ? `画风组 · ${isAllMode ? '全部滤镜' : activeGroupId}（${enabledVibeCount}/${groupEntries.length}）`
+      : `单条 · ${singleFilter?.name || '未选'}`
     : `未开 · 库 ${library.length}`;
 
   containerEl.innerHTML = `
@@ -498,7 +613,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           <label class="hm-toggle-title" for="hm-vibe-enabled">
             启用画风参考（Vibe）
             ${renderHelpBtn(
-              '开启后，出图时会自动携带当前「方案分组」中已启用的所有滤镜。',
+              '总开关：只开此项时，生图仅使用下方单选的那 1 条 Vibe；再打开「启用画风组」则切换为多条滤镜组合生效。',
               '启用画风参考说明'
             )}
           </label>
@@ -511,10 +626,29 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
 
       <div class="hm-toggle-row">
         <div class="hm-toggle-text">
+          <label class="hm-toggle-title" for="hm-vibe-group-enabled">
+            启用画风组（多条组合）
+            ${renderHelpBtn(
+              '关闭：单条模式（仅选 1 条 Vibe 生效）。\n开启：画风组模式（可在「全部滤镜」或自定义分组里同时启用多条滤镜叠加）。',
+              '启用画风组说明'
+            )}
+          </label>
+        </div>
+        <label class="hm-switch">
+          <input type="checkbox" id="hm-vibe-group-enabled" ${isGroupMode ? 'checked' : ''} />
+          <span class="hm-switch-track"></span>
+        </label>
+      </div>
+
+      ${
+        isGroupMode
+          ? `
+      <div class="hm-toggle-row">
+        <div class="hm-toggle-text">
           <label class="hm-toggle-title" for="hm-vibe-norm">
             多张自动平衡权重
             ${renderHelpBtn(
-              '同一分组同时启用 2 条以上滤镜时，自动归一化总强度，防止画面过拟合或崩坏。',
+              '画风组同时启用 2 条以上滤镜时，自动归一化总强度，防止画面过拟合或崩坏。',
               '自动平衡权重说明'
             )}
           </label>
@@ -523,17 +657,25 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           <input type="checkbox" id="hm-vibe-norm" ${refCfg.normalizeStrength !== false ? 'checked' : ''} />
           <span class="hm-switch-track"></span>
         </label>
-      </div>
+      </div>`
+          : ''
+      }
 
-      <div class="hm-seg" id="hm-vibe-tabs" style="margin:10px 0 4px;">
-        <button type="button" class="hm-seg-btn${vibeSubTab === 'groups' ? ' is-active' : ''}" data-vtab="groups">方案分组（${enabledVibeCount}/${groupEntries.length}）</button>
+      <div class="hm-seg" id="hm-vibe-tabs" style="margin:8px 0 4px;">
+        <button type="button" class="hm-seg-btn${vibeSubTab === 'groups' ? ' is-active' : ''}" data-vtab="groups">${isGroupMode ? `画风组（${enabledVibeCount}/${groupEntries.length}）` : '单条生效'}</button>
         <button type="button" class="hm-seg-btn${vibeSubTab === 'library' ? ' is-active' : ''}" data-vtab="library">滤镜库（${library.length}）</button>
       </div>
 
       <!-- 隐藏文件选择器（不设 accept，防止手机系统把 .naiv4vibe 灰掉不可选） -->
       <input type="file" id="hm-vibe-naiv4-input" multiple style="display:none;" />
 
-      ${vibeSubTab === 'groups' ? renderGroupsTabHtml() : renderLibraryTabHtml()}
+      ${
+        vibeSubTab === 'groups'
+          ? isGroupMode
+            ? renderGroupsTabHtml()
+            : renderSingleModeHtml()
+          : renderLibraryTabHtml()
+      }
     </section>
   `;
 
@@ -626,7 +768,17 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     saveConfig('references');
     renderStudioExtras(containerEl, { showToast });
   });
-  containerEl.querySelector('#hm-vibe-norm').addEventListener('change', (e) => {
+  containerEl.querySelector('#hm-vibe-group-enabled').addEventListener('change', (e) => {
+    refCfg.vibeGroupEnabled = e.target.checked;
+    if (e.target.checked && !refCfg.vibeEnabled) {
+      refCfg.vibeEnabled = true;
+    }
+    groupEditorMode = '';
+    groupPickerOpen = false;
+    saveConfig('references', true);
+    renderStudioExtras(containerEl, { showToast });
+  });
+  containerEl.querySelector('#hm-vibe-norm')?.addEventListener('change', (e) => {
     refCfg.normalizeStrength = e.target.checked;
     saveConfig('references');
   });
@@ -636,6 +788,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       vibeSubTab = btn.dataset.vtab;
       groupEditorMode = '';
       confirmDeleteFilterId = '';
+      renamingFilterId = '';
       renderStudioExtras(containerEl, { showToast });
     });
   });
@@ -671,6 +824,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         if (totalGroups > 0) {
           vibeSubTab = 'groups';
           refCfg.vibeEnabled = true;
+          refCfg.vibeGroupEnabled = true;
           saveConfig('references', true);
           renderStudioExtras(containerEl, { showToast });
           showToast(`已导入 ${totalGroups} 个分组共 ${totalVibes} 条滤镜（已切至「${lastGroupName}」）`, 'success');
@@ -678,7 +832,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           vibeSubTab = 'library';
           saveConfig('references', true);
           renderStudioExtras(containerEl, { showToast });
-          showToast(`已导入 ${totalVibes} 条滤镜到「滤镜库」，可到方案分组自由挑入`, 'success');
+          showToast(`已导入 ${totalVibes} 条滤镜到「滤镜库」`, 'success');
         }
       }
       if (errs.length > 0) {
@@ -689,8 +843,28 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     }
   });
 
-  // ---------- 页签 1：方案分组事件 ----------
-  if (vibeSubTab === 'groups') {
+  // ---------- 页签 1：单条生效 / 画风组事件 ----------
+  if (vibeSubTab === 'groups' && !isGroupMode) {
+    containerEl.querySelector('#hm-vibe-single-select')?.addEventListener('change', (e) => {
+      const nextId = e.target.value;
+      refCfg.activeSingleVibeId = nextId;
+      const picked = libMap.get(nextId);
+      if (picked) {
+        refCfg.singleVibeStrength = picked.defaultStrength ?? 0.6;
+      }
+      saveConfig('references', true);
+      renderStudioExtras(containerEl, { showToast });
+    });
+
+    containerEl.querySelector('#hm-vibe-single-str')?.addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      refCfg.singleVibeStrength = val;
+      if (singleFilter) singleFilter.defaultStrength = val;
+      const valEl = containerEl.querySelector('#hm-vibe-single-str-val');
+      if (valEl) valEl.textContent = val.toFixed(2);
+      saveConfig('references');
+    });
+  } else if (vibeSubTab === 'groups') {
     containerEl.querySelector('#hm-vibe-group-select')?.addEventListener('change', (e) => {
       refCfg.activeVibeGroupId = e.target.value;
       groupEditorMode = '';
@@ -935,6 +1109,31 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       }
     });
 
+    // 滤镜库共享「换预览图」文件选择器
+    const thumbFileInput = containerEl.querySelector('#hm-vibe-thumb-input');
+    thumbFileInput?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      const targetId = pendingThumbFilterId;
+      pendingThumbFilterId = '';
+      if (!file || !targetId) return;
+      const targetFilter = libById.get(targetId);
+      if (!targetFilter) return;
+      try {
+        const rawUrl = await readFileAsDataUrl(file);
+        const compressed = await compressPreviewImage(rawUrl, 420);
+        const imgId = await saveConfigImage(compressed, targetFilter.previewImageId || '');
+        targetFilter.previewImageId = imgId;
+        targetFilter.thumbnail = '';
+        saveConfig('references', true);
+        renderStudioExtras(containerEl, { showToast });
+        showToast(`已更换「${targetFilter.name || '滤镜'}」的预览图`, 'success');
+      } catch (err) {
+        showToast(err?.message || '更换预览图失败', 'error');
+      } finally {
+        thumbFileInput.value = '';
+      }
+    });
+
     // 滤镜库卡片操作
     containerEl.querySelectorAll('[data-lib-id]').forEach((card) => {
       const vibeId = card.dataset.libId;
@@ -946,6 +1145,36 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         const valEl = card.querySelector('.hm-lib-info-val');
         if (valEl) valEl.textContent = filter.infoExtracted.toFixed(2);
         saveConfig('references');
+      });
+
+      card.querySelector('.hm-lib-rename')?.addEventListener('click', () => {
+        renamingFilterId = renamingFilterId === vibeId ? '' : vibeId;
+        confirmDeleteFilterId = '';
+        renderStudioExtras(containerEl, { showToast });
+        const inp = containerEl.querySelector(`[data-lib-id="${CSS.escape(vibeId)}"] .hm-lib-rename-input`);
+        inp?.focus();
+        inp?.select?.();
+      });
+
+      card.querySelector('.hm-lib-rename-no')?.addEventListener('click', () => {
+        renamingFilterId = '';
+        renderStudioExtras(containerEl, { showToast });
+      });
+
+      card.querySelector('.hm-lib-rename-ok')?.addEventListener('click', () => {
+        const inp = card.querySelector('.hm-lib-rename-input');
+        const nextName = (inp?.value || '').trim().slice(0, 28);
+        if (!nextName) return showToast('名称不能为空', 'error');
+        filter.name = nextName;
+        renamingFilterId = '';
+        saveConfig('references', true);
+        renderStudioExtras(containerEl, { showToast });
+        showToast(`已改名为「${nextName}」`, 'success');
+      });
+
+      card.querySelector('.hm-lib-thumb')?.addEventListener('click', () => {
+        pendingThumbFilterId = vibeId;
+        thumbFileInput?.click();
       });
 
       card.querySelector('.hm-lib-encode')?.addEventListener('click', async (e) => {
@@ -985,6 +1214,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
 
       card.querySelector('.hm-lib-del')?.addEventListener('click', () => {
         confirmDeleteFilterId = confirmDeleteFilterId === vibeId ? '' : vibeId;
+        renamingFilterId = '';
         renderStudioExtras(containerEl, { showToast });
       });
       card.querySelector('.hm-lib-del-no')?.addEventListener('click', () => {

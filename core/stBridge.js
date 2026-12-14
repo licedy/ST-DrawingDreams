@@ -194,6 +194,23 @@ export function getStContext() {
     }
   };
 
+  const chat =
+    (Array.isArray(ctx?.chat) && ctx.chat) ||
+    (typeof window !== 'undefined' && Array.isArray(window.chat) && window.chat) ||
+    [];
+
+  const saveChat = () => {
+    try {
+      if (typeof ctx?.saveChat === 'function') return ctx.saveChat();
+      if (typeof window !== 'undefined' && typeof window.saveChatConditional === 'function') {
+        return window.saveChatConditional();
+      }
+    } catch {
+      // 忽略存档异常
+    }
+    return undefined;
+  };
+
   return {
     isST: isSillyTavernEnv(),
     extensionSettings,
@@ -204,5 +221,7 @@ export function getStContext() {
     eventSource,
     eventTypes,
     currentCharacterName,
+    chat,
+    saveChat,
   };
 }

@@ -8,7 +8,7 @@
 
 import { getConfig } from './config.js';
 
-export const DEFAULT_STRIP_TAGS = ['think', 'thinking', 'thought', 'status'];
+export const DEFAULT_STRIP_TAGS = ['think', 'thinking', 'thought', 'imgthink', 'status'];
 
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -47,6 +47,7 @@ export function stripProtectedTagBlocks(text, cfg = getConfig()) {
  */
 export function findProtectedTagRanges(text, cfg = getConfig()) {
   if (!text || typeof text !== 'string') return [];
+  if (cfg?.cleaner?.enabled === false) return [];
   const tags = getConfiguredStripTags(cfg);
   const ranges = [];
 
@@ -57,7 +58,7 @@ export function findProtectedTagRanges(text, cfg = getConfig()) {
     const pairedRe = new RegExp(`<${esc}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${esc}\\s*>`, 'gi');
     let m;
     while ((m = pairedRe.exec(text)) !== null) {
-      ranges.push([m.index, m.index + m[0].length]);
+      ranges.push({ start: m.index, end: m.index + m[0].length });
     }
     // 仅在存在未闭合开启标签时屏蔽到末尾
     const openRe = new RegExp(`<${esc}(?:\\s[^>]*)?>`, 'gi');
@@ -68,7 +69,7 @@ export function findProtectedTagRanges(text, cfg = getConfig()) {
     while ((m = closeRe.exec(text)) !== null) closes.push(m.index);
     if (opens.length > closes.length) {
       const danglingStart = opens[opens.length - 1];
-      ranges.push([danglingStart, text.length]);
+      ranges.push({ start: danglingStart, end: text.length });
     }
   }
   return ranges;
@@ -97,12 +98,30 @@ function applyCustomRegexRules(text, rules) {
     try {
       const flags = String(r.flags || 'gi').replace(/[^gimsuy]/g, '') || 'g';
       const re = new RegExp(pat, flags.includes('g') ? flags : `${flags}g`);
-      out = out.replace(re, String(r.replacement ?? ''));
+      out = out.replace(re, String(r.replacement ?? r.replace ?? ''));
     } catch {
       // 忽略无效正则，避免阻塞出图
     }
   }
   return out;
+}
+
+function getPreWordRules(cl) {
+  if (Array.isArray(cl.preWordMap) && cl.preWordMap.length > 0) return cl.preWordMap;
+  if (Array.isArray(cl.preWordReplacements) && cl.preWordReplacements.length > 0) return cl.preWordReplacements;
+  return [];
+}
+
+function getPostWordRules(cl) {
+  if (Array.isArray(cl.postWordMap) && cl.postWordMap.length > 0) return cl.postWordMap;
+  if (Array.isArray(cl.postWordReplacements) && cl.postWordReplacements.length > 0) return cl.postWordReplacements;
+  return [];
+}
+
+function getRegexRules(cl) {
+  if (Array.isArray(cl.regexRules) && cl.regexRules.length > 0) return cl.regexRules;
+  if (Array.isArray(cl.advancedPreRegex) && cl.advancedPreRegex.length > 0) return cl.advancedPreRegex;
+  return [];
 }
 
 /**
@@ -111,13 +130,16 @@ function applyCustomRegexRules(text, rules) {
 export function cleanTextForAssistant(rawText, cfg = getConfig()) {
   if (!rawText || typeof rawText !== 'string') return '';
   const cl = cfg.cleaner || {};
+  if (cl.enabled === false) return rawText.trim();
   let out = rawText;
 
   // 1. 剥离自定义 <tag>...</tag> 区块
   out = stripProtectedTagBlocks(out, cfg);
 
   // 2. 忽略已有图片标记
-  if (cl.ignoreExistingImageTags !== false) {
+  const ignoreImgTags =
+    cl.ignoreExistingImageTags !== false && cl.stripExistingImageTags !== false;
+  if (ignoreImgTags) {
     const sTag = cfg.general?.startTag || 'image###';
     const eTag = cfg.general?.endTag || '###';
     if (sTag && eTag) {
@@ -139,11 +161,12 @@ export function cleanTextForAssistant(rawText, cfg = getConfig()) {
   }
 
   // 5. 发给副 AI 前简单词替换
-  out = applySimpleWordList(out, cl.preWordMap);
+  out = applySimpleWordList(out, getPreWordRules(cl));
 
-  // 6. 可选高级正则
-  if (cl.regexEnabled) {
-    out = applyCustomRegexRules(out, cl.regexRules);
+  // 6. 可选高级正则（只要配置了规则且未显式关闭就生效）
+  const regexRules = getRegexRules(cl);
+  if (regexRules.length > 0 && cl.regexEnabled !== false) {
+    out = applyCustomRegexRules(out, regexRules);
   }
 
   return out
@@ -173,9 +196,8 @@ export function cleanAssistantOutput(rawOutput, cfg = getConfig()) {
     }
   }
 
-  out = applySimpleWordList(out, cl.postWordMap);
-  if (cl.regexEnabled) {
-    out = applyCustomRegexRules(out, cl.regexRules);
+  if (cl.enabled !== false) {
+    out = applySimpleWordList(out, getPostWordRules(cl));
   }
 
   return out

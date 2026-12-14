@@ -136,22 +136,34 @@ export async function openImageViewerModal({
   entry = null,
   index = 0,
   slotEl = null,
+  galleryList = null,
+  galleryIndex = 0,
+  quickDelete = false,
   onDeleted = null,
   showToast = () => {},
 } = {}) {
   closeImageViewerModal();
 
+  const isGalleryBrowse = Array.isArray(galleryList) && galleryList.length > 0;
   const effectiveMd5 = md5 || entry?.md5 || '';
-  let items = [
-    {
-      entry: entry ? { ...entry, md5: effectiveMd5 || entry.md5 } : null,
-      src: src || '',
-      thumbSrc: src || '',
-      _pngMeta: null,
-      _pngMetaTried: false,
-    },
-  ];
-  let currentIndex = 0;
+  let items = isGalleryBrowse
+    ? galleryList.map((gEntry, i) => ({
+        entry: gEntry,
+        src: i === galleryIndex ? src || '' : '',
+        thumbSrc: i === galleryIndex ? src || '' : '',
+        _pngMeta: null,
+        _pngMetaTried: false,
+      }))
+    : [
+        {
+          entry: entry ? { ...entry, md5: effectiveMd5 || entry.md5 } : null,
+          src: src || '',
+          thumbSrc: src || '',
+          _pngMeta: null,
+          _pngMetaTried: false,
+        },
+      ];
+  let currentIndex = isGalleryBrowse ? Math.max(0, Math.min(galleryIndex, items.length - 1)) : 0;
   let effectiveRawTag = rawTag || entry?.genParams?.rawTag || entry?.rawTag || '';
 
   // 视图状态
@@ -456,15 +468,21 @@ export async function openImageViewerModal({
       return;
     }
     thumbsEl.style.display = 'flex';
-    thumbsEl.innerHTML = items
-      .map(
-        (it, i) => `
+    // 图库可能包含数百张图：缩略图条按当前页前后窗口渲染（±12），兼顾流畅与定位
+    const maxWindow = 12;
+    const start = items.length > 30 ? Math.max(0, currentIndex - maxWindow) : 0;
+    const end = items.length > 30 ? Math.min(items.length, currentIndex + maxWindow + 1) : items.length;
+
+    const sliceHtml = [];
+    for (let i = start; i < end; i++) {
+      const it = items[i];
+      sliceHtml.push(`
       <button type="button" class="hm-viewer-thumb${i === currentIndex ? ' is-active' : ''}" data-vthumb="${i}" aria-label="第 ${i + 1} 张">
         ${it.thumbSrc ? `<img src="${escapeHtml(it.thumbSrc)}" alt="" />` : `<span>${i + 1}</span>`}
       </button>
-    `
-      )
-      .join('');
+    `);
+    }
+    thumbsEl.innerHTML = sliceHtml.join('');
 
     thumbsEl.querySelectorAll('[data-vthumb]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
@@ -475,14 +493,37 @@ export async function openImageViewerModal({
 
     const activeThumb = thumbsEl.querySelector('.hm-viewer-thumb.is-active');
     activeThumb?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+
+    // 异步懒加载窗口内尚未加载的缩略图
+    for (let i = start; i < end; i++) {
+      const it = items[i];
+      if (!it.thumbSrc && !it._thumbLoading && it.entry) {
+        it._thumbLoading = true;
+        resolveImageDataUrl(it.entry, true)
+          .then((tSrc) => {
+            it._thumbLoading = false;
+            if (!tSrc) return;
+            it.thumbSrc = tSrc;
+            if (activeViewerEl !== backdrop) return;
+            const btn = thumbsEl.querySelector(`[data-vthumb="${i}"]`);
+            if (btn) btn.innerHTML = `<img src="${escapeHtml(tSrc)}" alt="" />`;
+          })
+          .catch(() => {
+            it._thumbLoading = false;
+          });
+      }
+    }
   }
 
+  let renderReqSeq = 0;
+
   async function renderCurrentImage({ syncChat = false } = {}) {
+    const reqSeq = ++renderReqSeq;
     const cur = items[currentIndex];
     if (!cur) return;
 
     deleteArmed = false;
-    deleteBtn.textContent = '删除图片';
+    deleteBtn.textContent = quickDelete ? '直接删除' : '删除图片';
 
     const canDelete = Boolean(cur.entry && cur.entry.md5 && cur.entry.source !== 'legacy-server');
     deleteBtn.style.display = canDelete ? '' : 'none';
@@ -494,18 +535,52 @@ export async function openImageViewerModal({
 
     resetZoom();
 
-    if (!cur.src && cur.entry) {
-      cur.src = (await resolveImageDataUrl(cur.entry, false).catch(() => '')) || '';
-    }
     if (cur.src) {
       imgEl.src = cur.src;
+    } else if (cur.thumbSrc) {
+      imgEl.src = cur.thumbSrc;
     }
 
     renderThumbs();
     renderStylePicker();
     renderParamsPanel();
 
-    if (syncChat && effectiveMd5 && items.length > 0) {
+    if (!cur.src && cur.entry) {
+      const loadedSrc = (await resolveImageDataUrl(cur.entry, false).catch(() => '')) || '';
+      if (loadedSrc) {
+        cur.src = loadedSrc;
+        if (!cur.thumbSrc) cur.thumbSrc = loadedSrc;
+      }
+      if (activeViewerEl !== backdrop || reqSeq !== renderReqSeq) return;
+      if (cur.src) {
+        imgEl.src = cur.src;
+        renderParamsPanel();
+      }
+    }
+
+    // 预热左右相邻各 1 张原图，图库连翻丝滑不卡顿
+    if (isGalleryBrowse && items.length > 1) {
+      const neighborIndices = [
+        (currentIndex + 1) % items.length,
+        (currentIndex - 1 + items.length) % items.length,
+      ];
+      neighborIndices.forEach((ni) => {
+        const nb = items[ni];
+        if (nb && !nb.src && !nb._preloading && nb.entry) {
+          nb._preloading = true;
+          resolveImageDataUrl(nb.entry, false)
+            .then((u) => {
+              if (u) nb.src = u;
+            })
+            .catch(() => {})
+            .finally(() => {
+              nb._preloading = false;
+            });
+        }
+      });
+    }
+
+    if (!isGalleryBrowse && syncChat && effectiveMd5 && items.length > 0) {
       try {
         await setActiveImageIndex(effectiveMd5, currentIndex);
         if (slotEl) await refreshSlotByElement(slotEl);
@@ -518,7 +593,7 @@ export async function openImageViewerModal({
   function switchToIndex(nextIdx) {
     if (items.length <= 1) return;
     currentIndex = ((nextIdx % items.length) + items.length) % items.length;
-    renderCurrentImage({ syncChat: true });
+    renderCurrentImage({ syncChat: !isGalleryBrowse });
   }
 
   async function toggleFullscreen(enable) {
@@ -572,7 +647,8 @@ export async function openImageViewerModal({
     downloadBtn.disabled = true;
     downloadBtn.textContent = '下载中...';
     try {
-      const nameTag = effectiveMd5 ? effectiveMd5.slice(0, 8) : 'image';
+      const curMd5 = cur.entry?.md5 || effectiveMd5;
+      const nameTag = curMd5 ? curMd5.slice(0, 8) : 'image';
       await downloadOriginalImageWithMetadata(cur.src, `huimeng_raw_${nameTag}_${Date.now()}`);
       showToast('已下载原图（完整保留原始元数据）', 'success');
     } catch (err) {
@@ -607,16 +683,17 @@ export async function openImageViewerModal({
     e.stopPropagation();
     const cur = items[currentIndex];
     if (!cur?.entry) return;
-    if (!deleteArmed) {
+    if (!quickDelete && !deleteArmed) {
       deleteArmed = true;
       deleteBtn.textContent = '再点确认删除';
       return;
     }
+    const deletedEntry = cur.entry;
     try {
-      await deleteCachedImage(cur.entry);
+      await deleteCachedImage(deletedEntry);
       items.splice(currentIndex, 1);
       showToast('已删除当前图片', 'success');
-      if (typeof onDeleted === 'function') onDeleted();
+      if (typeof onDeleted === 'function') onDeleted(deletedEntry);
       if (items.length === 0) {
         if (slotEl) await refreshSlotByElement(slotEl);
         toggleFullscreen(false);
@@ -624,10 +701,10 @@ export async function openImageViewerModal({
         return;
       }
       if (currentIndex >= items.length) currentIndex = items.length - 1;
-      await renderCurrentImage({ syncChat: true });
+      await renderCurrentImage({ syncChat: !isGalleryBrowse });
     } catch (err) {
       deleteArmed = false;
-      deleteBtn.textContent = '删除图片';
+      deleteBtn.textContent = quickDelete ? '直接删除' : '删除图片';
       showToast(err?.message || '删除失败', 'error');
     }
   });
@@ -781,7 +858,7 @@ export async function openImageViewerModal({
 
   await renderCurrentImage({ syncChat: false });
 
-  if (effectiveMd5) {
+  if (!isGalleryBrowse && effectiveMd5) {
     try {
       const merged = await getMergedImagesByMd5(effectiveMd5);
       if (merged && Array.isArray(merged.images) && merged.images.length > 0 && activeViewerEl === backdrop) {

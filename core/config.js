@@ -95,6 +95,8 @@ export function createDefaultConfig() {
     storage: {
       target: 'browser', // browser | server
       convertToJpeg: false,
+      quickDelete: false,
+      packClean: false,
       serverStorage: {}, // { [md5]: { images: [...], index: 0, rawTag: '' } }
     },
     // 场景自动换画风（提示词触发器）
@@ -102,12 +104,15 @@ export function createDefaultConfig() {
       enabled: false,
       rules: [], // { id, enabled, keyword, action, value, removeKeyword }
     },
-    // 画风参考（Vibe 滤镜库 + 方案分组）
+    // 画风参考（Vibe 滤镜库 + 单条生效 / 画风组双模式）
     references: {
       vibeEnabled: false,
+      vibeGroupEnabled: false,
+      activeSingleVibeId: '',
+      singleVibeStrength: 0.6,
       normalizeStrength: true,
       activeVibeGroupId: '__ALL__',
-      vibeLibrary: [], // { id, name, imageId, vibeDataId, thumbnail, defaultStrength, allEnabled, infoExtracted, encodings, availableModels, source, legacyKey }
+      vibeLibrary: [], // { id, name, imageId, previewImageId, vibeDataId, thumbnail, defaultStrength, allEnabled, infoExtracted, encodings, availableModels, source, legacyKey }
       vibeGroups: {
         '默认分组': { name: '默认分组', items: [] }, // items: [{ vibeId, enabled, strength }]
       },
@@ -115,17 +120,19 @@ export function createDefaultConfig() {
       charRefEnabled: false,
       charRefs: [],
     },
-    // 角色与换装（角色卡片 + 衣柜 + 三重触发）
+    // 角色与换装（角色卡片 + 衣柜 + 精准暗号/兜底外貌）
     characters: {
       enabled: false,
       autoMatchNames: true,
       autoSenseFromText: false,
+      stripUnmatchedTokens: true,
+      dedupeConflictingTraits: false,
       items: [],
     },
     // 正文清洗引擎
     cleaner: {
       enabled: true,
-      stripTags: ['think', 'thinking', 'thought', 'status'],
+      stripTags: ['think', 'thinking', 'thought', 'imgthink', 'status'],
       stripHtml: true,
       stripCodeBlocks: true,
       ignoreExistingImageTags: true,
@@ -134,15 +141,20 @@ export function createDefaultConfig() {
       regexEnabled: false,
       regexRules: [], // { pattern, flags, replacement, enabled }
     },
-    // 副 AI 非同层出图与世界书
+    // 副 AI 非同层出图与世界书（支持 OpenAI 兼容 + 原生 Google AI Studio Gemini）
     assistant: {
       enabled: false,
+      provider: 'openai', // 'openai' | 'gemini'
       autoWriteOnMessage: false,
       contextFloors: 3,
       apiUrl: '',
       apiKey: '',
       model: '',
+      geminiApiUrl: 'https://generativelanguage.googleapis.com',
+      geminiApiKey: '',
+      geminiModel: 'gemini-2.5-flash',
       temperature: 0.7,
+      maxTokens: 1024,
       systemPrompt: '',
       worldBooks: {
         enabled: false,
