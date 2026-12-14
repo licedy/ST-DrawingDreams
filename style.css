@@ -39,12 +39,12 @@
   --hm-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* ==================== 极简悬浮球（纯图标、可拖拽） ==================== */
+/* ==================== 极简悬浮球（纯图标、可拖拽、支持贴边吸附半隐藏） ==================== */
 .hm-fab {
   position: fixed;
   z-index: 99980;
-  width: 46px;
-  height: 46px;
+  width: var(--hm-fab-size, 46px);
+  height: var(--hm-fab-size, 46px);
   border-radius: 14px;
   border: 1px solid var(--hm-border-strong);
   background: var(--hm-surface);
@@ -55,16 +55,42 @@
   cursor: grab;
   touch-action: none;
   box-shadow: var(--hm-shadow-pop);
-  transition: transform 0.18s var(--hm-ease), border-color 0.18s ease, background 0.18s ease;
+  transition: transform 0.24s var(--hm-ease), left 0.24s var(--hm-ease), right 0.24s var(--hm-ease), opacity 0.2s ease, border-radius 0.2s ease, border-color 0.18s ease, background 0.18s ease;
 }
 
-.hm-fab:hover {
+.hm-fab.is-dragging {
+  transition: none !important;
+  cursor: grabbing;
+}
+
+.hm-fab.is-docked.is-side-right {
+  transform: translateX(52%);
+  border-radius: 14px 0 0 14px;
+  border-right-width: 0;
+  padding-right: 12%;
+}
+
+.hm-fab.is-docked.is-side-left {
+  transform: translateX(-52%);
+  border-radius: 0 14px 14px 0;
+  border-left-width: 0;
+  padding-left: 12%;
+}
+
+.hm-fab.is-peeked {
+  transform: translateX(0);
+  border-radius: 14px;
+  border-color: var(--hm-accent-border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+.hm-fab:hover:not(.is-docked):not(.is-dragging) {
   background: var(--hm-surface-alt);
   border-color: var(--hm-accent-border);
   transform: translateY(-1px);
 }
 
-.hm-fab:active {
+.hm-fab:active:not(.is-docked) {
   cursor: grabbing;
   transform: scale(0.95);
 }

@@ -1,11 +1,12 @@
 /**
  * 「绘梦」副 AI 非同层出图与世界书引擎
- * - 双接口原生支持：
- *   1) OpenAI 兼容接口（/v1/models、/v1/chat/completions，支持中转站/DeepSeek/硅基流动/Ollama 等）
- *   2) 原生 Google AI Studio (Gemini REST API) 接口（/v1beta/models、/v1beta/models/{model}:generateContent，完整支持自定义本地反代地址）
- * - 非同层出图前先预判本楼出现的已建档角色，只定向告知出场角色（并区分“仅换外貌/发型不锁服装” vs “锁定服装”），从源头防打架
+ * - 三种接入模式：
+ *   1) 复用酒馆当前 API（st_current）：免填地址密码，直接复刻酒馆 /api/backends/chat-completions/* 原生通路
+ *   2) Google AI Studio（gemini）：支持官方直连与本地反代，默认走酒馆后端转发（chat_completion_source: 'makersuite' + reverse_proxy + proxy_password），彻底解决本地反代跨域 Failed to fetch
+ *   3) OpenAI 兼容（openai）：同样支持酒馆后端转发（chat_completion_source: 'custom'）与浏览器直连
+ * - 支持一键读取酒馆当前反代配置与反代预设列表
+ * - 非同层出图前先预判本楼出现的已建档角色，只定向告知出场角色（并区分“仅换外貌/发型不锁服装” vs “锁定服装”）
  * - 对接 SillyTavern world_names / loadWorldInfo 世界书条目
- * - 公共函数 rewritePromptWithAssistant(originalPrompt, userInstruction) 供「编辑 Tag」与「局部重绘」复用
  */
 
 import { getStContext } from './stBridge.js';
@@ -28,15 +29,49 @@ export const DEFAULT_ASSISTANT_PROMPT = `你是一个专业的 NovelAI Danbooru 
 4. 若画面中出现未列出的其他人物/路人，请用 $人物名|简短英文外貌$ 或直接用英文写出他们的外貌与衣着。
 5. 可在末尾附带一个最合适的画幅尺寸（竖图 832x1216、横图 1216x832、方图 1024x1024）。`;
 
+const SOURCE_LABELS = {
+  makersuite: 'Google AI Studio',
+  vertexai: 'Google Vertex AI',
+  openai: 'OpenAI',
+  claude: 'Claude',
+  openrouter: 'OpenRouter',
+  custom: '自定义 OpenAI',
+  deepseek: 'DeepSeek',
+  mistralai: 'Mistral',
+  groq: 'Groq',
+  cohere: 'Cohere',
+  perplexity: 'Perplexity',
+  xai: 'xAI',
+  moonshot: 'Moonshot',
+};
+
 export function getAssistantProvider(cfg = getConfig()) {
-  return cfg.assistant?.provider === 'gemini' ? 'gemini' : 'openai';
+  const p = cfg.assistant?.provider;
+  if (p === 'gemini' || p === 'st_current' || p === 'openai') return p;
+  return 'openai';
 }
 
-export function getActiveAssistantModel(cfg = getConfig()) {
-  const aCfg = cfg.assistant || {};
-  return getAssistantProvider(cfg) === 'gemini'
-    ? String(aCfg.geminiModel || '').trim()
-    : String(aCfg.model || '').trim();
+export function getAssistantTransport(cfg = getConfig()) {
+  return cfg.assistant?.transport === 'direct' ? 'direct' : 'st_proxy';
+}
+
+export function isOfficialGeminiUrl(rawUrl) {
+  const u = String(rawUrl || '').trim();
+  return !u || /generativelanguage\.googleapis\.com/i.test(u);
+}
+
+/**
+ * 清理本地反代根地址（供 SillyTavern reverse_proxy 使用，如 http://127.0.0.1:8080）
+ */
+export function normalizeGeminiProxyRoot(rawUrl) {
+  let u = String(rawUrl || '').trim().replace(/\/+$/, '');
+  if (!u) return '';
+  u = u
+    .replace(/\/models(?:\/[^?]+)?(?::[a-zA-Z]+)?$/i, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/v\d+(?:beta|alpha\d*)?$/i, '')
+    .replace(/\/+$/, '');
+  return u;
 }
 
 export function normalizeOpenAIBaseUrl(rawUrl) {
@@ -52,7 +87,6 @@ export function normalizeOpenAIBaseUrl(rawUrl) {
 export function normalizeGeminiBaseUrl(rawUrl) {
   let u = String(rawUrl || '').trim().replace(/\/+$/, '');
   if (!u) u = DEFAULT_GEMINI_BASE_URL;
-  // 去掉误粘贴的 /models/... 或 :generateContent 尾巴
   u = u.replace(/\/models(?:\/[^?]+)?(?::[a-zA-Z]+)?$/i, '').replace(/\/+$/, '');
   if (!/\/v\d+(?:beta|alpha\d*)?$/i.test(u)) {
     u = `${u}/v1beta`;
@@ -65,6 +99,132 @@ function buildGeminiUrl(base, path, apiKey) {
   const key = String(apiKey || '').trim();
   if (!key) return `${base}${path}`;
   return `${base}${path}${sep}key=${encodeURIComponent(key)}`;
+}
+
+function getDomInputVal(selector) {
+  try {
+    if (typeof document === 'undefined') return '';
+    const el = document.querySelector(selector);
+    return el && typeof el.value === 'string' ? el.value.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function getDomSelectOptions(selector) {
+  try {
+    if (typeof document === 'undefined') return [];
+    const el = document.querySelector(selector);
+    if (!el || !el.options) return [];
+    return Array.from(el.options)
+      .map((opt) => String(opt.value || '').replace(/^models\//, '').trim())
+      .filter((v) => v && v !== 'custom');
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 读取 SillyTavern 当前正在使用的聊天补全来源、反代地址、代理密码、模型与反代预设列表
+ */
+export function readSillyTavernActiveApi() {
+  const ctx = getStContext();
+  const stCtx = typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null;
+  const oai =
+    stCtx?.chatCompletionSettings ||
+    (typeof window !== 'undefined' ? window.oai_settings : null) ||
+    null;
+
+  const source = String(
+    oai?.chat_completion_source || getDomInputVal('#chat_completion_source') || ''
+  ).trim();
+
+  const reverseProxy = String(
+    oai?.reverse_proxy || getDomInputVal('#openai_reverse_proxy') || ''
+  ).trim();
+
+  const proxyPassword = String(
+    oai?.proxy_password || getDomInputVal('#openai_proxy_password') || ''
+  ).trim();
+
+  const customUrl = String(
+    oai?.custom_url || getDomInputVal('#custom_api_url_text') || ''
+  ).trim();
+
+  const customIncludeHeaders = String(oai?.custom_include_headers || '').trim();
+
+  const proxyPresetName = String(
+    oai?.proxy_preset || getDomInputVal('#openai_proxy_preset') || ''
+  ).trim();
+
+  const proxies = Array.isArray(oai?.proxies)
+    ? oai.proxies
+        .filter((p) => p && typeof p === 'object' && (p.name || p.url))
+        .map((p) => ({
+          name: String(p.name || p.url || '').trim(),
+          url: String(p.url || '').trim(),
+          password: String(p.password || '').trim(),
+        }))
+    : [];
+
+  let model = '';
+  if (source === 'makersuite') {
+    model = String(oai?.google_model || getDomInputVal('#model_google_select') || '').trim();
+  } else if (source === 'custom') {
+    model = String(oai?.custom_model_id || getDomInputVal('#custom_model_id') || '').trim();
+  } else if (source === 'openai') {
+    model = String(oai?.openai_model || getDomInputVal('#model_openai_select') || '').trim();
+  } else if (source === 'claude') {
+    model = String(oai?.claude_model || getDomInputVal('#model_claude_select') || '').trim();
+  } else if (source === 'openrouter') {
+    model = String(oai?.openrouter_model || getDomInputVal('#model_openrouter_select') || '').trim();
+  } else if (source === 'deepseek') {
+    model = String(oai?.deepseek_model || getDomInputVal('#model_deepseek_select') || '').trim();
+  } else if (source === 'vertexai') {
+    model = String(oai?.vertexai_model || getDomInputVal('#model_vertexai_select') || '').trim();
+  } else {
+    model = String(
+      oai?.google_model ||
+        oai?.custom_model_id ||
+        oai?.openai_model ||
+        getDomInputVal('#model_google_select') ||
+        ''
+    ).trim();
+  }
+
+  model = model.replace(/^models\//, '');
+
+  const domGoogleModels = getDomSelectOptions('#model_google_select');
+  const detected = Boolean(ctx.isST && (source || reverseProxy || customUrl || model));
+
+  return {
+    isST: ctx.isST,
+    detected,
+    source: source || 'makersuite',
+    sourceLabel: SOURCE_LABELS[source] || source || '未知来源',
+    reverseProxy,
+    proxyPassword,
+    customUrl,
+    customIncludeHeaders,
+    model,
+    proxyPresetName,
+    proxies,
+    domGoogleModels,
+  };
+}
+
+export function getActiveAssistantModel(cfg = getConfig()) {
+  const aCfg = cfg.assistant || {};
+  const provider = getAssistantProvider(cfg);
+  if (provider === 'st_current') {
+    const ov = String(aCfg.stModelOverride || '').trim();
+    if (ov) return ov;
+    return readSillyTavernActiveApi().model || '(沿用酒馆当前模型)';
+  }
+  if (provider === 'gemini') {
+    return String(aCfg.geminiModel || '').trim();
+  }
+  return String(aCfg.model || '').trim();
 }
 
 function getOpenAIEndpoint(cfg, path) {
@@ -80,58 +240,325 @@ function getOpenAIHeaders(cfg) {
   return headers;
 }
 
+function buildStProxyIncludeHeaders(apiKey) {
+  const key = String(apiKey || '').trim();
+  if (!key) return '';
+  return `Authorization: "Bearer ${key.replace(/"/g, '\\"')}"`;
+}
+
+function parseModelListPayload(data) {
+  if (!data) return [];
+  const rawList = Array.isArray(data?.data)
+    ? data.data
+    : Array.isArray(data?.models)
+      ? data.models
+      : Array.isArray(data)
+        ? data
+        : [];
+  const ids = rawList
+    .filter((m) => {
+      if (!m || typeof m !== 'object') return Boolean(m);
+      if (Array.isArray(m.supportedGenerationMethods)) {
+        return m.supportedGenerationMethods.includes('generateContent');
+      }
+      return true;
+    })
+    .map((m) => {
+      const raw = typeof m === 'string' ? m : m?.id || m?.name || m?.model || '';
+      return String(raw).replace(/^models\//, '').trim();
+    })
+    .filter(Boolean);
+  return Array.from(new Set(ids)).sort((a, b) => a.localeCompare(b));
+}
+
+function formatBackendError(status, payloadOrText, prefix = '副 AI 请求失败') {
+  if (payloadOrText && typeof payloadOrText === 'object') {
+    if (payloadOrText.error === true) {
+      return `${prefix}：酒馆后端连接目标地址失败（请检查反代是否已启动、地址端口或代理密码是否正确）`;
+    }
+    const msg =
+      payloadOrText?.error?.message ||
+      (typeof payloadOrText?.error === 'string' ? payloadOrText.error : '') ||
+      payloadOrText?.message ||
+      JSON.stringify(payloadOrText);
+    return `${prefix}（HTTP ${status}）：${String(msg).slice(0, 220)}`;
+  }
+  const txt = String(payloadOrText || '').trim();
+  return `${prefix}（HTTP ${status}）：${txt.slice(0, 220) || '目标服务无响应'}`;
+}
+
+function extractTextFromBackendResponse(data) {
+  if (!data || typeof data !== 'object') return '';
+
+  // 1) OpenAI 标准格式
+  const msgContent = data?.choices?.[0]?.message?.content;
+  if (typeof msgContent === 'string' && msgContent.trim()) {
+    return msgContent.trim();
+  }
+  if (Array.isArray(msgContent)) {
+    const joined = msgContent
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+      .join('\n')
+      .trim();
+    if (joined) return joined;
+  }
+  if (typeof data?.choices?.[0]?.text === 'string' && data.choices[0].text.trim()) {
+    return data.choices[0].text.trim();
+  }
+
+  // 2) Gemini 原生格式（过滤 Gemini 2.5 / 4 思考模型的 thought=true 片段）
+  const cand = data?.candidates?.[0];
+  if (cand && Array.isArray(cand?.content?.parts)) {
+    const parts = cand.content.parts;
+    const nonThought = parts
+      .filter((p) => p && typeof p.text === 'string' && !p.thought)
+      .map((p) => p.text);
+    const all = parts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
+    const text = (nonThought.length > 0 ? nonThought : all).join('\n').trim();
+    if (text) return text;
+  }
+
+  // 3) Claude / 兼容代理格式
+  if (Array.isArray(data?.content)) {
+    const joined = data.content
+      .filter((c) => c && (c.type === 'text' || typeof c.text === 'string'))
+      .map((c) => c.text || '')
+      .join('\n')
+      .trim();
+    if (joined) return joined;
+  }
+  if (typeof data?.content === 'string' && data.content.trim()) return data.content.trim();
+  if (typeof data?.text === 'string' && data.text.trim()) return data.text.trim();
+  return '';
+}
+
+function wrapFetchError(err, isDirect, urlHint = '') {
+  const msg = String(err?.message || err || '');
+  if (isDirect && /failed to fetch|networkerror|load failed|cors/i.test(msg)) {
+    return new Error(
+      `浏览器直连失败（${msg}）：本地反代通常受浏览器跨域(CORS)限制，请把「请求通道」切为「酒馆后端转发」即可与酒馆一样正常连通${urlHint ? `（目标：${urlHint}）` : ''}`
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
 /**
- * 一键拉取副 AI 模型列表（同时支持 OpenAI 兼容 & 原生 Google AI Studio / 反代）
+ * 通过酒馆原生后端 /api/backends/chat-completions/status 拉取模型列表（无 CORS，与酒馆 100% 同通路）
+ */
+async function postStChatStatus(payload) {
+  const ctx = getStContext();
+  const resp = await fetch('/api/backends/chat-completions/status', {
+    method: 'POST',
+    headers: ctx.getRequestHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const text = await resp.text().catch(() => '');
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!resp.ok) {
+    throw new Error(formatBackendError(resp.status, data || text || resp.statusText, '酒馆后端拉取模型失败'));
+  }
+  if (data && data.error) {
+    throw new Error(formatBackendError(resp.status, data, '酒馆后端拉取模型失败'));
+  }
+  return data;
+}
+
+/**
+ * 通过酒馆原生后端 /api/backends/chat-completions/generate 发起文本补全（无 CORS，与酒馆 100% 同通路）
+ */
+async function postStChatGenerate(payload) {
+  const ctx = getStContext();
+  const resp = await fetch('/api/backends/chat-completions/generate', {
+    method: 'POST',
+    headers: ctx.getRequestHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const text = await resp.text().catch(() => '');
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!resp.ok) {
+    throw new Error(formatBackendError(resp.status, data || text || resp.statusText, '酒馆后端请求副 AI 失败'));
+  }
+  if (data && data.error) {
+    throw new Error(formatBackendError(resp.status, data, '酒馆后端请求副 AI 失败'));
+  }
+  if (data?.promptFeedback?.blockReason) {
+    throw new Error(`Gemini 拦截了本次请求（原因：${data.promptFeedback.blockReason}）`);
+  }
+  const content = extractTextFromBackendResponse(data);
+  if (!content) {
+    const finish = data?.candidates?.[0]?.finishReason ? `（finishReason: ${data.candidates[0].finishReason}）` : '';
+    throw new Error(`副 AI 未返回有效文本内容${finish}`);
+  }
+  return content;
+}
+
+/**
+ * 一键拉取副 AI 模型列表
+ * - st_current：复刻酒馆当前聊天补全通路拉取模型
+ * - gemini：默认走酒馆后端转发（makersuite + reverse_proxy + proxy_password），兼容 custom /v1/models 二次探测与 DOM 模型表兜底
+ * - openai：默认走酒馆后端转发（custom + custom_url + Authorization），也可切换浏览器直连
  */
 export async function fetchAssistantModels(cfg = getConfig()) {
   const provider = getAssistantProvider(cfg);
+  const transport = getAssistantTransport(cfg);
   const aCfg = cfg.assistant || {};
+  const ctx = getStContext();
+  const useStProxy = provider === 'st_current' || (transport === 'st_proxy' && ctx.isST);
 
+  // 1) 复用酒馆当前 API
+  if (provider === 'st_current') {
+    if (!ctx.isST) {
+      throw new Error('「复用酒馆当前 API」需在 SillyTavern 酒馆内运行');
+    }
+    const stInfo = readSillyTavernActiveApi();
+    const payload = { chat_completion_source: stInfo.source };
+    if (stInfo.reverseProxy) payload.reverse_proxy = normalizeGeminiProxyRoot(stInfo.reverseProxy);
+    if (stInfo.proxyPassword) payload.proxy_password = stInfo.proxyPassword;
+    if (stInfo.source === 'custom' && stInfo.customUrl) {
+      payload.custom_url = stInfo.customUrl.replace(/\/+$/, '');
+      if (stInfo.customIncludeHeaders) payload.custom_include_headers = stInfo.customIncludeHeaders;
+    }
+
+    let firstErr = null;
+    try {
+      const data = await postStChatStatus(payload);
+      const ids = parseModelListPayload(data);
+      if (ids.length > 0) return ids;
+    } catch (err) {
+      firstErr = err;
+    }
+
+    // makersuite 反代二次探测（部分反代在 /v1/models 暴露列表）
+    if (stInfo.source === 'makersuite' && stInfo.reverseProxy) {
+      try {
+        const customData = await postStChatStatus({
+          chat_completion_source: 'custom',
+          custom_url: `${normalizeGeminiProxyRoot(stInfo.reverseProxy)}/v1`,
+          custom_include_headers: buildStProxyIncludeHeaders(stInfo.proxyPassword),
+        });
+        const ids = parseModelListPayload(customData);
+        if (ids.length > 0) return ids;
+      } catch {
+        // 忽略二次探测异常，继续回落
+      }
+      if (stInfo.domGoogleModels.length > 0) {
+        return stInfo.domGoogleModels;
+      }
+    }
+
+    if (firstErr) throw firstErr;
+    throw new Error('酒馆后端连接成功，但未返回可用模型列表（可直接手动填写模型名）');
+  }
+
+  // 2) Google AI Studio（原生 / 本地反代）
   if (provider === 'gemini') {
-    const base = normalizeGeminiBaseUrl(aCfg.geminiApiUrl);
-    const url = buildGeminiUrl(base, '/models?pageSize=100', aCfg.geminiApiKey);
-    const resp = await fetch(url, { method: 'GET' });
+    const rawUrl = String(aCfg.geminiApiUrl || DEFAULT_GEMINI_BASE_URL).trim();
+    const keyOrPwd = String(aCfg.geminiApiKey || '').trim();
+    const official = isOfficialGeminiUrl(rawUrl);
+
+    if (useStProxy && (!official || !keyOrPwd)) {
+      const proxyRoot = official ? '' : normalizeGeminiProxyRoot(rawUrl);
+      const payload = { chat_completion_source: 'makersuite' };
+      if (proxyRoot) payload.reverse_proxy = proxyRoot;
+      if (keyOrPwd) payload.proxy_password = keyOrPwd;
+
+      let firstErr = null;
+      try {
+        const data = await postStChatStatus(payload);
+        const ids = parseModelListPayload(data);
+        if (ids.length > 0) return ids;
+      } catch (err) {
+        firstErr = err;
+      }
+
+      // 部分本地 AI Studio 反代（如兼容 OpenAI /v1/models）用 custom 探测模型列表更稳
+      if (proxyRoot) {
+        try {
+          const customData = await postStChatStatus({
+            chat_completion_source: 'custom',
+            custom_url: `${proxyRoot}/v1`,
+            custom_include_headers: buildStProxyIncludeHeaders(keyOrPwd),
+          });
+          const ids = parseModelListPayload(customData);
+          if (ids.length > 0) return ids;
+        } catch {
+          // 忽略二次探测异常
+        }
+      }
+
+      const stInfo = readSillyTavernActiveApi();
+      if (stInfo.domGoogleModels.length > 0) {
+        return stInfo.domGoogleModels;
+      }
+
+      if (firstErr) throw firstErr;
+      throw new Error('反代连接成功，但未返回模型列表（可直接手填如 gemini-2.5-flash 后点测试连接）');
+    }
+
+    // 浏览器直连
+    const base = normalizeGeminiBaseUrl(rawUrl);
+    const url = buildGeminiUrl(base, '/models?pageSize=100', keyOrPwd);
+    let resp;
+    try {
+      resp = await fetch(url, { method: 'GET' });
+    } catch (err) {
+      throw wrapFetchError(err, true, base);
+    }
     if (!resp.ok) {
       const detail = (await resp.text().catch(() => resp.statusText)).slice(0, 180);
       throw new Error(`拉取 Google AI Studio 模型失败（HTTP ${resp.status}）：${detail}`);
     }
     const data = await resp.json();
-    const rawList = Array.isArray(data?.models) ? data.models : Array.isArray(data?.data) ? data.data : [];
-    const ids = rawList
-      .filter((m) => {
-        if (!m || typeof m !== 'object') return Boolean(m);
-        if (Array.isArray(m.supportedGenerationMethods)) {
-          return m.supportedGenerationMethods.includes('generateContent');
-        }
-        return true;
-      })
-      .map((m) => {
-        const raw = typeof m === 'string' ? m : m?.name || m?.id || '';
-        return String(raw).replace(/^models\//, '').trim();
-      })
-      .filter(Boolean)
-      .sort((a, b) => a.localeCompare(b));
+    const ids = parseModelListPayload(data);
     if (ids.length === 0) {
       throw new Error('接口连接成功，但未返回支持文本生成的 Gemini 模型');
     }
     return ids;
   }
 
+  // 3) OpenAI 兼容
+  const openAiBase = normalizeOpenAIBaseUrl(aCfg.apiUrl);
+  if (!openAiBase) throw new Error('请先在「副AI」页填写 OpenAI 兼容 API 地址');
+
+  if (useStProxy) {
+    const data = await postStChatStatus({
+      chat_completion_source: 'custom',
+      custom_url: openAiBase,
+      custom_include_headers: buildStProxyIncludeHeaders(aCfg.apiKey),
+    });
+    const ids = parseModelListPayload(data);
+    if (ids.length === 0) {
+      throw new Error('酒馆后端连接成功，但未返回任何可用模型');
+    }
+    return ids;
+  }
+
   const url = getOpenAIEndpoint(cfg, '/models');
-  const resp = await fetch(url, {
-    method: 'GET',
-    headers: getOpenAIHeaders(cfg),
-  });
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: 'GET',
+      headers: getOpenAIHeaders(cfg),
+    });
+  } catch (err) {
+    throw wrapFetchError(err, true, openAiBase);
+  }
   if (!resp.ok) {
     const detail = (await resp.text().catch(() => resp.statusText)).slice(0, 160);
     throw new Error(`拉取模型列表失败（HTTP ${resp.status}）：${detail}`);
   }
   const data = await resp.json();
-  const rawList = Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-  const ids = rawList
-    .map((m) => (typeof m === 'string' ? m : m?.id || m?.name || ''))
-    .filter(Boolean)
-    .sort((a, b) => a.localeCompare(b));
+  const ids = parseModelListPayload(data);
   if (ids.length === 0) {
     throw new Error('接口连接成功，但未返回任何可用模型');
   }
@@ -139,15 +566,75 @@ export async function fetchAssistantModels(cfg = getConfig()) {
 }
 
 /**
- * 调用原生 Google AI Studio (Gemini REST API) generateContent
+ * 调用复用酒馆当前 API（100% 复刻酒馆聊天补全后端通路）
+ */
+async function callSillyTavernCurrent(messages, cfg, { maxTokens = 1024 } = {}) {
+  const ctx = getStContext();
+  if (!ctx.isST) {
+    throw new Error('「复用酒馆当前 API」需在 SillyTavern 酒馆内运行');
+  }
+  const aCfg = cfg.assistant || {};
+  const stInfo = readSillyTavernActiveApi();
+  const model = String(aCfg.stModelOverride || stInfo.model || '').trim().replace(/^models\//, '');
+  if (!model) {
+    throw new Error('未读取到酒馆当前模型，请先在酒馆选好模型或在此处手填模型名');
+  }
+
+  const payload = {
+    messages,
+    model,
+    temperature: Number(aCfg.temperature ?? 0.7),
+    max_tokens: Math.max(Number(maxTokens) || 1024, 128),
+    stream: false,
+    chat_completion_source: stInfo.source,
+  };
+  if (stInfo.reverseProxy) payload.reverse_proxy = normalizeGeminiProxyRoot(stInfo.reverseProxy);
+  if (stInfo.proxyPassword) payload.proxy_password = stInfo.proxyPassword;
+  if (stInfo.source === 'custom' && stInfo.customUrl) {
+    payload.custom_url = stInfo.customUrl.replace(/\/+$/, '');
+    if (stInfo.customIncludeHeaders) payload.custom_include_headers = stInfo.customIncludeHeaders;
+  }
+  if (stInfo.source === 'makersuite') {
+    payload.use_makersuite_sysprompt = true;
+  }
+
+  return await postStChatGenerate(payload);
+}
+
+/**
+ * 调用原生 Google AI Studio (Gemini REST API 或 酒馆后端转发 makersuite)
  */
 async function callGeminiNative(messages, cfg, { maxTokens = 1024 } = {}) {
   const aCfg = cfg.assistant || {};
+  const ctx = getStContext();
+  const transport = getAssistantTransport(cfg);
   const model = String(aCfg.geminiModel || '').trim().replace(/^models\//, '');
   if (!model) throw new Error('请先在「副AI」页选择或填写 Gemini 模型名（如 gemini-2.5-flash）');
 
-  const base = normalizeGeminiBaseUrl(aCfg.geminiApiUrl);
-  const url = buildGeminiUrl(base, `/models/${encodeURIComponent(model)}:generateContent`, aCfg.geminiApiKey);
+  const rawUrl = String(aCfg.geminiApiUrl || DEFAULT_GEMINI_BASE_URL).trim();
+  const keyOrPwd = String(aCfg.geminiApiKey || '').trim();
+  const official = isOfficialGeminiUrl(rawUrl);
+
+  // 酒馆后端转发（与酒馆 Google AI Studio 反向代理 100% 同一通路，零 CORS）
+  if (transport === 'st_proxy' && ctx.isST && (!official || !keyOrPwd)) {
+    const proxyRoot = official ? '' : normalizeGeminiProxyRoot(rawUrl);
+    const payload = {
+      messages,
+      model,
+      temperature: Number(aCfg.temperature ?? 0.7),
+      max_tokens: Math.max(Number(maxTokens) || 1024, 256),
+      stream: false,
+      chat_completion_source: 'makersuite',
+      use_makersuite_sysprompt: true,
+    };
+    if (proxyRoot) payload.reverse_proxy = proxyRoot;
+    if (keyOrPwd) payload.proxy_password = keyOrPwd;
+    return await postStChatGenerate(payload);
+  }
+
+  // 浏览器直连原生 Gemini REST API
+  const base = normalizeGeminiBaseUrl(rawUrl);
+  const url = buildGeminiUrl(base, `/models/${encodeURIComponent(model)}:generateContent`, keyOrPwd);
 
   const sysTexts = [];
   const contents = [];
@@ -186,11 +673,16 @@ async function callGeminiNative(messages, cfg, { maxTokens = 1024 } = {}) {
     };
   }
 
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    throw wrapFetchError(err, true, base);
+  }
   if (!resp.ok) {
     const detail = (await resp.text().catch(() => resp.statusText)).slice(0, 220);
     throw new Error(`Google AI Studio 请求失败（HTTP ${resp.status}）：${detail}`);
@@ -200,70 +692,79 @@ async function callGeminiNative(messages, cfg, { maxTokens = 1024 } = {}) {
     throw new Error(`Gemini 拦截了本次请求（原因：${data.promptFeedback.blockReason}）`);
   }
 
-  const cand = data?.candidates?.[0];
-  const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
-  // 跳过 Gemini 2.5 思考模型的 thought=true 内部思考片段，只保留最终输出文本
-  const nonThoughtTexts = parts
-    .filter((p) => p && typeof p.text === 'string' && !p.thought)
-    .map((p) => p.text);
-  const allTexts = parts
-    .filter((p) => p && typeof p.text === 'string')
-    .map((p) => p.text);
-  const content = (nonThoughtTexts.length > 0 ? nonThoughtTexts : allTexts).join('\n').trim();
-
+  const content = extractTextFromBackendResponse(data);
   if (!content) {
-    const finishReason = cand?.finishReason ? `（finishReason: ${cand.finishReason}）` : '';
+    const finishReason = data?.candidates?.[0]?.finishReason
+      ? `（finishReason: ${data.candidates[0].finishReason}）`
+      : '';
     throw new Error(`Gemini 未返回有效文本内容${finishReason}`);
   }
   return content;
 }
 
 /**
- * 调用 OpenAI 兼容 chat/completions
+ * 调用 OpenAI 兼容 chat/completions（支持酒馆后端转发与浏览器直连）
  */
 async function callOpenAICompat(messages, cfg, { maxTokens = 1024 } = {}) {
+  const ctx = getStContext();
+  const transport = getAssistantTransport(cfg);
   const model = String(cfg.assistant?.model || '').trim();
   if (!model) throw new Error('请先在「副AI」页选择或填写模型名');
 
-  const url = getOpenAIEndpoint(cfg, '/chat/completions');
-  const resp = await fetch(url, {
-    method: 'POST',
-    headers: getOpenAIHeaders(cfg),
-    body: JSON.stringify({
+  const openAiBase = normalizeOpenAIBaseUrl(cfg.assistant?.apiUrl);
+  if (!openAiBase) throw new Error('请先在「副AI」页填写 OpenAI 兼容 API 地址');
+
+  if (transport === 'st_proxy' && ctx.isST) {
+    return await postStChatGenerate({
+      chat_completion_source: 'custom',
+      custom_url: openAiBase,
+      custom_include_headers: buildStProxyIncludeHeaders(cfg.assistant?.apiKey),
       model,
       temperature: Number(cfg.assistant?.temperature ?? 0.7),
       max_tokens: Number(maxTokens) || 1024,
+      stream: false,
       messages,
-    }),
-  });
+    });
+  }
+
+  const url = `${openAiBase}/chat/completions`;
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: getOpenAIHeaders(cfg),
+      body: JSON.stringify({
+        model,
+        temperature: Number(cfg.assistant?.temperature ?? 0.7),
+        max_tokens: Number(maxTokens) || 1024,
+        messages,
+      }),
+    });
+  } catch (err) {
+    throw wrapFetchError(err, true, openAiBase);
+  }
   if (!resp.ok) {
     const detail = (await resp.text().catch(() => resp.statusText)).slice(0, 220);
     throw new Error(`副 AI 请求失败（HTTP ${resp.status}）：${detail}`);
   }
   const data = await resp.json();
-  const msgContent = data?.choices?.[0]?.message?.content;
-  let content = '';
-  if (typeof msgContent === 'string') {
-    content = msgContent;
-  } else if (Array.isArray(msgContent)) {
-    content = msgContent
-      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
-      .join('\n');
-  } else if (typeof data?.choices?.[0]?.text === 'string') {
-    content = data.choices[0].text;
-  }
-  if (!content || !content.trim()) {
+  const content = extractTextFromBackendResponse(data);
+  if (!content) {
     throw new Error('副 AI 未返回有效文本内容');
   }
-  return content.trim();
+  return content;
 }
 
 /**
- * 统一调用当前配置的副 AI（自动按 provider 路由 OpenAI 兼容 / 原生 Google AI Studio）
+ * 统一调用当前配置的副 AI（自动按 provider 路由：复用酒馆 / Google AI Studio / OpenAI 兼容）
  */
 async function callAssistantChat(messages, cfg = getConfig(), options = {}) {
   const maxTokens = options.maxTokens ?? Number(cfg.assistant?.maxTokens || 1024);
-  if (getAssistantProvider(cfg) === 'gemini') {
+  const provider = getAssistantProvider(cfg);
+  if (provider === 'st_current') {
+    return await callSillyTavernCurrent(messages, cfg, { maxTokens });
+  }
+  if (provider === 'gemini') {
     return await callGeminiNative(messages, cfg, { maxTokens });
   }
   return await callOpenAICompat(messages, cfg, { maxTokens });
@@ -282,7 +783,7 @@ export async function testAssistantConnection(cfg = getConfig()) {
       { role: 'user', content: 'ping' },
     ],
     cfg,
-    { maxTokens: provider === 'gemini' ? 256 : 32 }
+    { maxTokens: provider === 'openai' ? 32 : 256 }
   );
   const latencyMs = Date.now() - start;
   return {
@@ -328,7 +829,6 @@ export function normalizeWorldBooksConfig(cfg = getConfig()) {
   if (!wb.selectedWorlds || typeof wb.selectedWorlds !== 'object') wb.selectedWorlds = {};
   if (!wb.selectedEntries || typeof wb.selectedEntries !== 'object') wb.selectedEntries = {};
 
-  // 兼容旧版 UI 写入的 selectedBooks / entryModes
   if (Array.isArray(wb.selectedBooks)) {
     for (const name of wb.selectedBooks) {
       if (name) wb.selectedWorlds[name] = true;
@@ -419,9 +919,6 @@ export async function loadWorldBookEntries(worldName) {
   return [];
 }
 
-/**
- * 收集与当前上下文匹配的世界书设定文本（支持常开 / 关键词触发）
- */
 export async function collectTriggeredWorldBookText(contextText, cfg = getConfig()) {
   const wbCfg = normalizeWorldBooksConfig(cfg);
   if (!wbCfg.enabled) return { text: '', hitCount: 0 };
@@ -464,9 +961,6 @@ export async function collectTriggeredWorldBookText(contextText, cfg = getConfig
   return { text: blocks.join('\n\n'), hitCount };
 }
 
-/**
- * 非同层专用：根据预判到的出场角色生成精简指令，只告诉副 AI 实际出场的角色
- */
 function buildDetectedCharactersDirective(detectedHits) {
   if (!Array.isArray(detectedHits) || detectedHits.length === 0) return '';
   const lines = detectedHits.map((h) => {
@@ -480,9 +974,6 @@ function buildDetectedCharactersDirective(detectedHits) {
   return `[本段已识别角色（请务必使用对应 $角色名$ 暗号）]\n${lines.join('\n')}`;
 }
 
-/**
- * 读取当前聊天最近 N 楼文本（酒馆 chat 数组或 DOM 兜底）
- */
 export function getRecentChatMessages(limit = 3, cfg = getConfig()) {
   const count = Math.max(1, Math.min(12, Number(limit) || 3));
   const stCtx = typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null;
@@ -504,9 +995,6 @@ export function getRecentChatMessages(limit = 3, cfg = getConfig()) {
     .filter(Boolean);
 }
 
-/**
- * 抓取最新一条 AI 消息正文（供「副 AI 调试台」一键抓取）
- */
 export function grabLatestChatMessageText() {
   const stCtx = typeof window !== 'undefined' ? window.SillyTavern?.getContext?.() : null;
   if (Array.isArray(stCtx?.chat) && stCtx.chat.length > 0) {
@@ -525,9 +1013,6 @@ export function grabLatestChatMessageText() {
   return latest ? (latest.innerText || latest.textContent || '').trim() : '';
 }
 
-/**
- * 副 AI 非同层生成单条英文画图 Tag（返回完整结构，含预判角色与调试数据）
- */
 export async function generateTagWithAssistant(targetMessageText, recentMessages = null, cfg = getConfig()) {
   const start = Date.now();
   const cleanedTarget = cleanTextForAssistant(targetMessageText, cfg);
@@ -539,11 +1024,9 @@ export async function generateTagWithAssistant(targetMessageText, recentMessages
     ? recentMessages
     : getRecentChatMessages(cfg.assistant?.contextFloors || 3, cfg);
 
-  // ① 非同层先预判：先扫描本楼正文（含少量上下文兜底）是否命中已建档角色
   const detectedHits = detectCharactersInText(cleanedTarget, cfg);
   const charDirective = buildDetectedCharactersDirective(detectedHits);
 
-  // ② 收集命中的世界书条目
   const combinedContext = [...recent, cleanedTarget].join('\n');
   const wbRes = await collectTriggeredWorldBookText(combinedContext, cfg);
 
@@ -589,9 +1072,6 @@ export async function generateTagWithAssistant(targetMessageText, recentMessages
   };
 }
 
-/**
- * 公共改词函数：用一句话让副 AI 改写原提示词（供「编辑 Tag」与「局部重绘」直接复用）
- */
 export async function rewritePromptWithAssistant(originalPrompt, userInstruction, cfg = getConfig()) {
   const instruction = String(userInstruction || '').trim();
   if (!instruction) {

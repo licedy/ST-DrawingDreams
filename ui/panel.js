@@ -582,7 +582,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         })}
       </section>
 
-      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.showFab ? '悬浮球已开' : '悬浮球已关'}">
+      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.showFab ? `悬浮球 ${Number(g.fabSize) || 46}px · ${Math.round((g.fabOpacity ?? 0.9) * 100)}%` : '悬浮球已关'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">快捷入口</h3>
         </div>
@@ -592,6 +592,28 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           desc: '屏幕边缘保留一个小画板图标，拖到顺手位置随时呼出绘梦',
           checked: g.showFab,
         })}
+        ${renderToggleHtml({
+          id: 'hm-g-fab-dock',
+          title: '贴边吸附半隐藏',
+          desc: '松手自动贴到左/右边缘只露出一部分；点一下先完整滑出，再点打开面板',
+          checked: g.fabEdgeDock !== false,
+        })}
+        <div class="hm-grid-2" style="margin-top:8px;">
+          <div class="hm-field">
+            <div class="hm-range-head">
+              <label class="hm-label" for="hm-g-fab-size">悬浮球大小</label>
+              <span class="hm-range-val" id="hm-g-fab-size-val">${Number(g.fabSize) || 46}px</span>
+            </div>
+            <input class="hm-range" id="hm-g-fab-size" type="range" min="30" max="64" step="2" value="${Number(g.fabSize) || 46}" />
+          </div>
+          <div class="hm-field">
+            <div class="hm-range-head">
+              <label class="hm-label" for="hm-g-fab-opacity">不透明度</label>
+              <span class="hm-range-val" id="hm-g-fab-opacity-val">${Math.round((g.fabOpacity ?? 0.9) * 100)}%</span>
+            </div>
+            <input class="hm-range" id="hm-g-fab-opacity" type="range" min="15" max="100" step="5" value="${Math.round((g.fabOpacity ?? 0.9) * 100)}" />
+          </div>
+        </div>
         <div class="hm-btn-group" style="margin-top:8px;">
           <button type="button" class="hm-btn hm-btn-sm" id="hm-g-scan-now">立即扫描当前聊天</button>
         </div>
@@ -693,6 +715,32 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       saveConfig('fab');
       if (typeof onFabVisibilityChange === 'function') onFabVisibilityChange();
     });
+
+    contentEl.querySelector('#hm-g-fab-dock').addEventListener('change', (e) => {
+      cfg.general.fabEdgeDock = e.target.checked;
+      saveConfig('fab');
+      if (typeof onFabVisibilityChange === 'function') onFabVisibilityChange();
+    });
+
+    const fabSizeInput = contentEl.querySelector('#hm-g-fab-size');
+    const fabSizeVal = contentEl.querySelector('#hm-g-fab-size-val');
+    fabSizeInput.addEventListener('input', (e) => {
+      const sz = Math.max(30, Math.min(64, parseInt(e.target.value, 10) || 46));
+      cfg.general.fabSize = sz;
+      if (fabSizeVal) fabSizeVal.textContent = `${sz}px`;
+      if (typeof onFabVisibilityChange === 'function') onFabVisibilityChange();
+    });
+    fabSizeInput.addEventListener('change', () => saveConfig('fab'));
+
+    const fabOpacityInput = contentEl.querySelector('#hm-g-fab-opacity');
+    const fabOpacityVal = contentEl.querySelector('#hm-g-fab-opacity-val');
+    fabOpacityInput.addEventListener('input', (e) => {
+      const pct = Math.max(15, Math.min(100, parseInt(e.target.value, 10) || 90));
+      cfg.general.fabOpacity = Number((pct / 100).toFixed(2));
+      if (fabOpacityVal) fabOpacityVal.textContent = `${pct}%`;
+      if (typeof onFabVisibilityChange === 'function') onFabVisibilityChange();
+    });
+    fabOpacityInput.addEventListener('change', () => saveConfig('fab'));
 
     contentEl.querySelector('#hm-g-scan-now').addEventListener('click', async () => {
       await scanAllMessages();

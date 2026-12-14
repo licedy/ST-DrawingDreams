@@ -7,7 +7,9 @@ import {
   DEFAULT_ASSISTANT_PROMPT,
   DEFAULT_GEMINI_BASE_URL,
   getAssistantProvider,
+  getAssistantTransport,
   getActiveAssistantModel,
+  readSillyTavernActiveApi,
   normalizeWorldBooksConfig,
   fetchAssistantModels,
   testAssistantConnection,
@@ -33,7 +35,7 @@ function escapeHtml(s) {
 }
 
 let assistantKeyVisible = false;
-let fetchedModelsByProvider = { openai: [], gemini: [] };
+let fetchedModelsByProvider = { st_current: [], openai: [], gemini: [] };
 let assistantConnResult = null; // { ok, text }
 
 let booksLoadedOnce = false;
@@ -78,11 +80,14 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   ensureCleanerLists(clCfg);
 
   const provider = getAssistantProvider(cfg);
+  const transport = getAssistantTransport(cfg);
+  const isStCurrent = provider === 'st_current';
   const isGemini = provider === 'gemini';
   const activeModel = getActiveAssistantModel(cfg);
   const fetchedModels = fetchedModelsByProvider[provider] || [];
   const stripTags = getConfiguredStripTags(cfg);
   const isExternalMode = cfg.general.insertMode === 'external';
+  const stApiInfo = readSillyTavernActiveApi();
 
   // 首次进入异步拉取世界书列表，拉完自动局部刷新，绝不阻塞或抛错
   if (!booksLoadedOnce) {
@@ -103,14 +108,18 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       });
   }
 
-  const providerLabel = isGemini ? 'Google AI Studio' : 'OpenAI 兼容';
+  const providerLabel = isStCurrent
+    ? '复用酒馆连接'
+    : isGemini
+      ? 'Google AI Studio'
+      : 'OpenAI 兼容';
   const apiSummary = `${providerLabel} · ${activeModel || '未填模型'}`;
 
   containerEl.innerHTML = `
     <div id="hm-ai-root-marker" style="display:none;"></div>
     <div class="hm-page-head">
       <h2 class="hm-page-title">副 AI 与非同层</h2>
-      <p class="hm-page-desc">用独立轻量文本模型读正文写画图词（支持 OpenAI 兼容与原生 Google AI Studio 反代），出图前先预判出场角色并联动世界书。</p>
+      <p class="hm-page-desc">用独立轻量文本模型读正文写画图词，支持直接复用酒馆当前反代通路，出图前先预判出场角色并联动世界书。</p>
     </div>
 
     <!-- 模块 1：非同层开关 + 副 AI 接口配置 -->
@@ -119,10 +128,15 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
         <h3 class="hm-section-title">
           非同层模式与副 AI 接口
           ${renderHelpBtn(
-            '支持两种接口协议：\n1) OpenAI 兼容：DeepSeek、硅基流动、OneAPI/NewAPI、Ollama 等；\n2) Google AI Studio（Gemini 原生）：直接走官方 /v1beta/models/{model}:generateContent 协议，可填写本地反代地址（留空默认官方地址）。\n\n点数消耗：副 AI 写词不消耗 NovelAI 点数（0 Anlas），仅消耗你填写的文本 API 自身额度。',
+            '支持三种接入方式：\n1) 复用酒馆连接：免填地址密码，直接复刻酒馆当前聊天补全来源与反向代理，走酒馆后端转发零跨域；\n2) Google AI Studio：支持本地反代与代理密码，默认走酒馆后端转发（与酒馆同一通路，解决本地反代跨域 Failed to fetch）；\n3) OpenAI 兼容：DeepSeek、硅基流动、OneAPI/NewAPI、Ollama 等，同样支持酒馆后端转发。\n\n点数消耗：副 AI 写词 0 NovelAI 点数。',
             '副 AI 接口说明'
           )}
         </h3>
+        ${
+          !isStCurrent
+            ? `<button type="button" class="hm-btn hm-btn-xs" id="hm-ai-sync-st">读取酒馆反代</button>`
+            : `<button type="button" class="hm-btn hm-btn-xs" id="hm-ai-refresh-st">刷新状态</button>`
+        }
       </div>
 
       <div class="hm-field">
@@ -145,34 +159,101 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       </div>
 
       <div class="hm-field">
-        <span class="hm-label">副 API 接口协议</span>
+        <span class="hm-label">副 API 接入方式</span>
         <div class="hm-seg" id="hm-ai-provider">
-          <button type="button" class="hm-seg-btn${!isGemini ? ' is-active' : ''}" data-provider="openai">OpenAI 兼容</button>
-          <button type="button" class="hm-seg-btn${isGemini ? ' is-active' : ''}" data-provider="gemini">Google AI Studio（原生）</button>
+          <button type="button" class="hm-seg-btn${isStCurrent ? ' is-active' : ''}" data-provider="st_current">复用酒馆连接</button>
+          <button type="button" class="hm-seg-btn${!isStCurrent && !isGemini ? ' is-active' : ''}" data-provider="openai">OpenAI 兼容</button>
+          <button type="button" class="hm-seg-btn${isGemini ? ' is-active' : ''}" data-provider="gemini">AI Studio</button>
         </div>
       </div>
 
       ${
-        isGemini
+        !isStCurrent
           ? `
         <div class="hm-field">
-          <label class="hm-label" for="hm-ai-gemini-url">
-            Google AI Studio 接口地址（支持本地反代）
+          <span class="hm-label">
+            请求通道
             ${renderHelpBtn(
-              '官方地址为 https://generativelanguage.googleapis.com。\n如果你用本地反代（如 http://127.0.0.1:8080 或自定义域名），直接填反代根地址即可，会自动补全 /v1beta。',
-              'Gemini 原生反代地址说明'
+              '酒馆后端转发（推荐）：与酒馆聊天走完全相同的 Node 后端通路，彻底解决本地反代（如 127.0.0.1:8080）浏览器跨域 Failed to fetch 问题。\n浏览器直连：仅在目标服务支持浏览器跨域(CORS)或官方直连时使用。',
+              '副 AI 请求通道说明'
+            )}
+          </span>
+          <div class="hm-seg" id="hm-ai-transport">
+            <button type="button" class="hm-seg-btn${transport === 'st_proxy' ? ' is-active' : ''}" data-transport="st_proxy">酒馆后端转发（推荐）</button>
+            <button type="button" class="hm-seg-btn${transport === 'direct' ? ' is-active' : ''}" data-transport="direct">浏览器直连</button>
+          </div>
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        isStCurrent
+          ? `
+        <div class="hm-notice" style="margin-bottom:10px;">
+          ${
+            stApiInfo.detected
+              ? `当前酒馆连接：<strong>${escapeHtml(stApiInfo.sourceLabel)}</strong>${
+                  stApiInfo.reverseProxy ? ` · 反代 <code>${escapeHtml(stApiInfo.reverseProxy)}</code>` : stApiInfo.customUrl ? ` · 地址 <code>${escapeHtml(stApiInfo.customUrl)}</code>` : ''
+                }${stApiInfo.proxyPresetName ? `（${escapeHtml(stApiInfo.proxyPresetName)}）` : ''} · 模型 <strong>${escapeHtml(stApiInfo.model || '未选择')}</strong>`
+              : `将在 SillyTavern 酒馆内自动读取当前聊天补全来源、反代地址、代理密码与密钥，直接复刻酒馆同一通路。`
+          }
+        </div>
+
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-st-model">副 AI 专用模型（留空即沿用酒馆当前模型）</label>
+          <div class="hm-input-row">
+            <input class="hm-input" id="hm-ai-st-model" value="${escapeHtml(aCfg.stModelOverride || '')}" placeholder="${escapeHtml(stApiInfo.model ? `留空则用：${stApiInfo.model}` : '留空沿用当前模型，或填如 gemini-2.5-flash')}" />
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-fetch-models">拉取列表</button>
+          </div>
+          ${
+            fetchedModels.length > 0
+              ? `<select class="hm-select" id="hm-ai-model-pick" style="margin-top:6px;">
+                   <option value="">-- 从已拉取的 ${fetchedModels.length} 个模型中选择（或留空沿用当前） --</option>
+                   ${fetchedModels
+                     .map((m) => `<option value="${escapeHtml(m)}"${m === (aCfg.stModelOverride || stApiInfo.model) ? ' selected' : ''}>${escapeHtml(m)}</option>`)
+                     .join('')}
+                 </select>`
+              : ''
+          }
+        </div>
+      `
+          : isGemini
+            ? `
+        ${
+          stApiInfo.proxies.length > 0
+            ? `
+          <div class="hm-field">
+            <label class="hm-label" for="hm-ai-st-proxy-pick">快速套用酒馆反向代理预设</label>
+            <select class="hm-select" id="hm-ai-st-proxy-pick">
+              <option value="">-- 从酒馆已保存的 ${stApiInfo.proxies.length} 个反代预设中一键填入 --</option>
+              ${stApiInfo.proxies
+                .map((p, idx) => `<option value="${idx}">${escapeHtml(p.name)}（${escapeHtml(p.url)}）</option>`)
+                .join('')}
+            </select>
+          </div>
+        `
+            : ''
+        }
+
+        <div class="hm-field">
+          <label class="hm-label" for="hm-ai-gemini-url">
+            反代服务器 URL / 官方地址
+            ${renderHelpBtn(
+              '使用本地反代（如 http://127.0.0.1:8080）时请保持上方「酒馆后端转发」，地址与密码填法与酒馆里的 Google AI Studio 反向代理完全一致。\n留空或点「官方地址」则连接 generativelanguage.googleapis.com。',
+              'Google AI Studio 地址说明'
             )}
           </label>
           <div class="hm-input-row">
-            <input class="hm-input" id="hm-ai-gemini-url" value="${escapeHtml(aCfg.geminiApiUrl || DEFAULT_GEMINI_BASE_URL)}" placeholder="https://generativelanguage.googleapis.com 或 http://127.0.0.1:8080" />
+            <input class="hm-input" id="hm-ai-gemini-url" value="${escapeHtml(aCfg.geminiApiUrl || DEFAULT_GEMINI_BASE_URL)}" placeholder="http://127.0.0.1:8080 或官方地址" />
             <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-gemini-reset-url">官方地址</button>
           </div>
         </div>
 
         <div class="hm-field">
-          <label class="hm-label" for="hm-ai-gemini-key">Google AI Studio API Key（若反代内置 Key 可留空）</label>
+          <label class="hm-label" for="hm-ai-gemini-key">代理密码 / API Key（反代填代理密码，直连官方填 Key）</label>
           <div class="hm-input-row">
-            <input class="hm-input" id="hm-ai-gemini-key" type="${assistantKeyVisible ? 'text' : 'password'}" value="${escapeHtml(aCfg.geminiApiKey || '')}" placeholder="AIza..." autocomplete="off" />
+            <input class="hm-input" id="hm-ai-gemini-key" type="${assistantKeyVisible ? 'text' : 'password'}" value="${escapeHtml(aCfg.geminiApiKey || '')}" placeholder="代理密码或 AIza..." autocomplete="off" />
             <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-toggle-key">${assistantKeyVisible ? '隐藏' : '显示'}</button>
           </div>
         </div>
@@ -180,13 +261,13 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
         <div class="hm-field">
           <label class="hm-label" for="hm-ai-gemini-model">Gemini 模型名称</label>
           <div class="hm-input-row">
-            <input class="hm-input" id="hm-ai-gemini-model" value="${escapeHtml(aCfg.geminiModel || '')}" placeholder="如：gemini-2.5-flash / gemini-2.5-pro" />
+            <input class="hm-input" id="hm-ai-gemini-model" value="${escapeHtml(aCfg.geminiModel || '')}" placeholder="如：gemini-2.5-flash / gemini-4-carbon" />
             <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-fetch-models">拉取列表</button>
           </div>
           ${
             fetchedModels.length > 0
               ? `<select class="hm-select" id="hm-ai-model-pick" style="margin-top:6px;">
-                   <option value="">-- 从已拉取的 ${fetchedModels.length} 个 Gemini 模型中选择 --</option>
+                   <option value="">-- 从已拉取的 ${fetchedModels.length} 个模型中选择 --</option>
                    ${fetchedModels
                      .map((m) => `<option value="${escapeHtml(m)}"${m === activeModel ? ' selected' : ''}>${escapeHtml(m)}</option>`)
                      .join('')}
@@ -195,14 +276,14 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
           }
         </div>
       `
-          : `
+            : `
         <div class="hm-field">
           <label class="hm-label" for="hm-ai-url">接口地址（Base URL）</label>
-          <input class="hm-input" id="hm-ai-url" value="${escapeHtml(aCfg.apiUrl || '')}" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1" />
+          <input class="hm-input" id="hm-ai-url" value="${escapeHtml(aCfg.apiUrl || '')}" placeholder="https://api.openai.com/v1 或 http://127.0.0.1:8080/v1" />
         </div>
 
         <div class="hm-field">
-          <label class="hm-label" for="hm-ai-key">API Key（本地无鉴权可留空）</label>
+          <label class="hm-label" for="hm-ai-key">API Key / 代理密码（无鉴权可留空）</label>
           <div class="hm-input-row">
             <input class="hm-input" id="hm-ai-key" type="${assistantKeyVisible ? 'text' : 'password'}" value="${escapeHtml(aCfg.apiKey || '')}" placeholder="sk-..." autocomplete="off" />
             <button type="button" class="hm-btn hm-btn-xs" id="hm-ai-toggle-key">${assistantKeyVisible ? '隐藏' : '显示'}</button>
@@ -299,7 +380,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
           ? debugResult.ok
             ? `
           <div class="hm-conn-result is-ok" style="margin-top:8px;">
-            试跑成功（${debugResult.data.provider === 'gemini' ? 'Google AI Studio' : 'OpenAI 兼容'} · ${escapeHtml(debugResult.data.model)} · 耗时 ${(debugResult.data.latencyMs / 1000).toFixed(2)}s）
+            试跑成功（${debugResult.data.provider === 'st_current' ? '复用酒馆连接' : debugResult.data.provider === 'gemini' ? 'Google AI Studio' : 'OpenAI 兼容'} · ${escapeHtml(debugResult.data.model)} · 耗时 ${(debugResult.data.latencyMs / 1000).toFixed(2)}s）
           </div>
           <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
             <div class="hm-hint" style="margin:0;">
@@ -572,15 +653,75 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
 
   containerEl.querySelectorAll('#hm-ai-provider .hm-seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      aCfg.provider = btn.dataset.provider === 'gemini' ? 'gemini' : 'openai';
+      const p = btn.dataset.provider;
+      aCfg.provider = p === 'gemini' || p === 'st_current' ? p : 'openai';
       assistantConnResult = null;
       saveConfig('assistant', true);
       renderAssistantTab(containerEl, { showToast });
     });
   });
 
+  containerEl.querySelectorAll('#hm-ai-transport .hm-seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      aCfg.transport = btn.dataset.transport === 'direct' ? 'direct' : 'st_proxy';
+      assistantConnResult = null;
+      saveConfig('assistant', true);
+      renderAssistantTab(containerEl, { showToast });
+      showToast(
+        aCfg.transport === 'st_proxy'
+          ? '已切换为「酒馆后端转发」，彻底规避本地反代跨域'
+          : '已切换为「浏览器直连」'
+      );
+    });
+  });
+
+  containerEl.querySelector('#hm-ai-refresh-st')?.addEventListener('click', () => {
+    renderAssistantTab(containerEl, { showToast });
+    showToast('已重新读取酒馆当前 API 状态', 'success');
+  });
+
+  containerEl.querySelector('#hm-ai-sync-st')?.addEventListener('click', () => {
+    const info = readSillyTavernActiveApi();
+    if (!info.detected) {
+      showToast('未检测到酒馆当前反代配置（请在 SillyTavern 内使用）', 'info');
+      return;
+    }
+    aCfg.transport = 'st_proxy';
+    if (info.source === 'makersuite' || info.source === 'vertexai') {
+      aCfg.provider = 'gemini';
+      if (info.reverseProxy) aCfg.geminiApiUrl = info.reverseProxy;
+      if (info.proxyPassword) aCfg.geminiApiKey = info.proxyPassword;
+      if (info.model) aCfg.geminiModel = info.model;
+    } else {
+      aCfg.provider = 'openai';
+      if (info.customUrl || info.reverseProxy) aCfg.apiUrl = info.customUrl || info.reverseProxy;
+      if (info.proxyPassword) aCfg.apiKey = info.proxyPassword;
+      if (info.model) aCfg.model = info.model;
+    }
+    assistantConnResult = null;
+    saveConfig('assistant', true);
+    renderAssistantTab(containerEl, { showToast });
+    showToast(`已从酒馆读取 ${info.sourceLabel} 反代配置并切至酒馆后端转发`, 'success');
+  });
+
   // ---------- 绑定接口输入框（按当前协议区分） ----------
-  if (isGemini) {
+  if (isStCurrent) {
+    containerEl.querySelector('#hm-ai-st-model')?.addEventListener('change', (e) => {
+      aCfg.stModelOverride = e.target.value.trim();
+      saveConfig('assistant');
+    });
+  } else if (isGemini) {
+    containerEl.querySelector('#hm-ai-st-proxy-pick')?.addEventListener('change', (e) => {
+      const idx = parseInt(e.target.value, 10);
+      const picked = stApiInfo.proxies[idx];
+      if (!picked) return;
+      if (picked.url) aCfg.geminiApiUrl = picked.url;
+      if (picked.password) aCfg.geminiApiKey = picked.password;
+      aCfg.transport = 'st_proxy';
+      saveConfig('assistant', true);
+      renderAssistantTab(containerEl, { showToast });
+      showToast(`已套用酒馆反代预设「${picked.name}」`, 'success');
+    });
     containerEl.querySelector('#hm-ai-gemini-url')?.addEventListener('change', (e) => {
       aCfg.geminiApiUrl = e.target.value.trim() || DEFAULT_GEMINI_BASE_URL;
       saveConfig('assistant');
@@ -621,7 +762,8 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
 
   containerEl.querySelector('#hm-ai-model-pick')?.addEventListener('change', (e) => {
     if (e.target.value) {
-      if (isGemini) aCfg.geminiModel = e.target.value;
+      if (isStCurrent) aCfg.stModelOverride = e.target.value;
+      else if (isGemini) aCfg.geminiModel = e.target.value;
       else aCfg.model = e.target.value;
       saveConfig('assistant');
       renderAssistantTab(containerEl, { showToast });
@@ -659,7 +801,10 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
 
   // 拉取模型列表（同步先读当前输入框，防止未失焦时漏掉刚填的值）
   const syncPendingInputs = () => {
-    if (isGemini) {
+    if (isStCurrent) {
+      const m = containerEl.querySelector('#hm-ai-st-model')?.value.trim();
+      if (m !== undefined) aCfg.stModelOverride = m;
+    } else if (isGemini) {
       const u = containerEl.querySelector('#hm-ai-gemini-url')?.value.trim();
       const k = containerEl.querySelector('#hm-ai-gemini-key')?.value.trim();
       const m = containerEl.querySelector('#hm-ai-gemini-model')?.value.trim();
@@ -700,7 +845,12 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     btn.textContent = '测试中...';
     try {
       const res = await testAssistantConnection(cfg);
-      const label = res.provider === 'gemini' ? 'Google AI Studio' : 'OpenAI 兼容';
+      const label =
+        res.provider === 'st_current'
+          ? '复用酒馆连接'
+          : res.provider === 'gemini'
+            ? 'Google AI Studio'
+            : 'OpenAI 兼容';
       assistantConnResult = {
         ok: true,
         text: `连接成功（${label} · ${res.model} · ${res.latencyMs}ms）：${res.reply}`,

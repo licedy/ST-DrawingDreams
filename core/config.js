@@ -54,7 +54,10 @@ export function createDefaultConfig() {
       clickToPreview: true,
       dblClickRegen: true,
       showFab: true,
-      fabPos: { right: 14, bottom: 76 },
+      fabSize: 46,
+      fabOpacity: 0.9,
+      fabEdgeDock: true,
+      fabPos: { side: 'right', right: 14, bottom: 76 },
     },
     novelai: {
       apiKey: '',
@@ -141,10 +144,11 @@ export function createDefaultConfig() {
       regexEnabled: false,
       regexRules: [], // { pattern, flags, replacement, enabled }
     },
-    // 副 AI 非同层出图与世界书（支持 OpenAI 兼容 + 原生 Google AI Studio Gemini）
+    // 副 AI 非同层出图与世界书（支持复用酒馆连接 + OpenAI 兼容 + 原生 Google AI Studio Gemini）
     assistant: {
       enabled: false,
-      provider: 'openai', // 'openai' | 'gemini'
+      provider: 'openai', // 'st_current' | 'openai' | 'gemini'
+      transport: 'st_proxy', // 'st_proxy'（酒馆后端转发，无跨域）| 'direct'（浏览器直连）
       autoWriteOnMessage: false,
       contextFloors: 3,
       apiUrl: '',
@@ -153,6 +157,7 @@ export function createDefaultConfig() {
       geminiApiUrl: 'https://generativelanguage.googleapis.com',
       geminiApiKey: '',
       geminiModel: 'gemini-2.5-flash',
+      stModelOverride: '',
       temperature: 0.7,
       maxTokens: 1024,
       systemPrompt: '',

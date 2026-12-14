@@ -164,6 +164,20 @@ app.get('/api/download-huimeng', (_req, res) => {
   return res.send(zipBuf);
 });
 
+app.get('/api/download-worldbook', (_req, res) => {
+  const wbPath = path.join(ROOT_DIR, 'public', 'assets', 'huimeng-worldbook-2.4.json');
+  if (!fs.existsSync(wbPath)) {
+    return res.status(404).type('text/plain').send('worldbook json not found');
+  }
+  const buf = fs.readFileSync(wbPath);
+  const utf8Name = encodeURIComponent('[喵喵]文生图2.4-绘梦变量适配版.json');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `attachment; filename="huimeng-worldbook-2.4.json"; filename*=UTF-8''${utf8Name}`);
+  res.setHeader('Content-Length', buf.length);
+  return res.send(buf);
+});
+
 app.get('/api/tab/:tabName', (req, res) => {
   const { tabName } = req.params;
   if (!ALLOWED_TABS.has(tabName)) {
@@ -375,6 +389,7 @@ app.get('/', (_req, res) => {
         <button type="button" class="wb-mode-btn" data-theme="glass-pink">透明玻璃粉</button>
       </div>
       <a class="wb-btn" href="/api/download-huimeng" download="huimeng.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
+      <a class="wb-btn" href="/api/download-worldbook" download="huimeng-worldbook-2.4.json" style="display:inline-flex;align-items:center;text-decoration:none;background:#2f6f5e;border-color:#2f6f5e;color:#fff;font-weight:600;">下载世界书 (.json)</a>
     </div>
   </header>
 
