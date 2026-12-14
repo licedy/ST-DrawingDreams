@@ -1,14 +1,13 @@
 /**
  * 「绘梦」极简纯图标悬浮球
  * - 支持不透明度调节（15%~100%）与大小调节（30px~64px）
- * - 支持贴边吸附半隐藏：松手自动吸到左/右边缘只露出一小半；第一次点击先完整滑出，再点一下才打开面板（4 秒无操作或点空白自动缩回边缘）
+ * - 支持贴边吸附半隐藏：松手自动贴到左/右边缘只露出一部分节省视野，点击直接打开面板（无两段滑出、无多余特效）
  * - 在原生 click 阶段触发并拦截冒泡，彻底杜绝手机端穿透误触面板内 <select> 等控件
  */
 
 import { getConfig, saveConfig } from '../core/config.js';
 
 const FAB_ID = 'huimeng-fab-btn';
-const AUTO_RETRACT_MS = 4000;
 
 function clamp(v, min, max) {
   return Math.max(min, Math.min(max, v));
@@ -35,16 +34,6 @@ export function mountFab({ onTogglePanel }) {
 
   document.body.appendChild(btn);
 
-  let peeked = false;
-  let retractTimer = null;
-
-  const clearRetractTimer = () => {
-    if (retractTimer) {
-      clearTimeout(retractTimer);
-      retractTimer = null;
-    }
-  };
-
   const getFabMetrics = () => {
     const cfg = getConfig();
     const g = cfg.general || {};
@@ -62,8 +51,7 @@ export function mountFab({ onTogglePanel }) {
     btn.style.display = g.showFab ? 'flex' : 'none';
     btn.style.width = `${size}px`;
     btn.style.height = `${size}px`;
-    btn.style.setProperty('--hm-fab-size', `${size}px`);
-    btn.style.setProperty('--hm-fab-opacity', String(opacity));
+    btn.style.opacity = String(opacity);
 
     const svg = btn.querySelector('svg');
     if (svg) {
@@ -76,62 +64,28 @@ export function mountFab({ onTogglePanel }) {
     const bottom = clamp(Number(pos.bottom ?? 76), 12, maxBottom);
     btn.style.bottom = `${bottom}px`;
 
-    btn.classList.remove('is-docked', 'is-peeked', 'is-side-left', 'is-side-right');
+    btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
 
     if (edgeDock) {
-      btn.classList.add(side === 'left' ? 'is-side-left' : 'is-side-right');
+      btn.classList.add('is-docked', side === 'left' ? 'is-side-left' : 'is-side-right');
       if (side === 'left') {
-        btn.style.left = peeked ? '10px' : '0px';
+        btn.style.left = '0px';
         btn.style.right = 'auto';
       } else {
-        btn.style.right = peeked ? '10px' : '0px';
+        btn.style.right = '0px';
         btn.style.left = 'auto';
       }
-      if (peeked) {
-        btn.classList.add('is-peeked');
-        btn.style.opacity = '1';
-      } else {
-        btn.classList.add('is-docked');
-        btn.style.opacity = String(opacity);
-      }
     } else {
-      peeked = false;
-      clearRetractTimer();
       const maxRight = Math.max(8, window.innerWidth - size - 8);
       const right = clamp(Number(pos.right ?? 14), 8, maxRight);
       btn.style.left = 'auto';
       btn.style.right = `${right}px`;
-      btn.style.opacity = String(opacity);
     }
-  };
-
-  const retractToEdge = () => {
-    clearRetractTimer();
-    if (!peeked) return;
-    peeked = false;
-    applyPosAndVisibility();
-  };
-
-  const peekOut = () => {
-    clearRetractTimer();
-    peeked = true;
-    applyPosAndVisibility();
-    retractTimer = setTimeout(() => {
-      retractToEdge();
-    }, AUTO_RETRACT_MS);
   };
 
   applyPosAndVisibility();
 
-  // 点击屏幕其他位置时自动把已滑出的悬浮球贴回边缘
-  const onDocPointerDown = (e) => {
-    if (!peeked) return;
-    if (e.target && (e.target === btn || btn.contains(e.target))) return;
-    retractToEdge();
-  };
-  document.addEventListener('pointerdown', onDocPointerDown, true);
-
-  // 拖拽逻辑（区分轻点与拖拽，仅在 click 阶段触发开合以彻底防止手机幽灵点击穿透）
+  // 拖拽逻辑（区分轻点与拖拽，仅在 click 阶段触发开合以防止手机幽灵点击穿透）
   let dragging = false;
   let moved = false;
   let suppressNextClick = false;
@@ -160,12 +114,10 @@ export function mountFab({ onTogglePanel }) {
     if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true;
     if (!moved) return;
     e.stopPropagation();
-    clearRetractTimer();
 
     const { size } = getFabMetrics();
     btn.classList.add('is-dragging');
-    btn.classList.remove('is-docked', 'is-peeked', 'is-side-left', 'is-side-right');
-    btn.style.opacity = '1';
+    btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
 
     const nextLeft = clamp(startLeft + dx, 4, Math.max(4, window.innerWidth - size - 4));
     const nextBottom = clamp(startBottom - dy, 12, Math.max(12, window.innerHeight - size - 12));
@@ -183,7 +135,7 @@ export function mountFab({ onTogglePanel }) {
       suppressNextClick = true;
       setTimeout(() => {
         suppressNextClick = false;
-      }, 360);
+      }, 320);
 
       const { cfg, size, edgeDock } = getFabMetrics();
       const rect = btn.getBoundingClientRect();
@@ -197,7 +149,6 @@ export function mountFab({ onTogglePanel }) {
         right: edgeDock ? (side === 'right' ? 0 : rightVal) : rightVal,
         bottom: bottomVal,
       };
-      peeked = false;
       saveConfig('fab-pos');
       applyPosAndVisibility();
     }
@@ -208,7 +159,7 @@ export function mountFab({ onTogglePanel }) {
   btn.addEventListener('pointerup', finishDrag);
   btn.addEventListener('pointercancel', finishDrag);
 
-  // 原生 click 阶段触发：贴边半隐藏时第 1 次点击先滑出，第 2 次点击再打开主面板
+  // 原生 click 阶段触发：无论是否贴边半隐藏，单次点击直接开合主面板
   btn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -216,20 +167,12 @@ export function mountFab({ onTogglePanel }) {
       suppressNextClick = false;
       return;
     }
-    const { edgeDock } = getFabMetrics();
-    if (edgeDock && !peeked) {
-      peekOut();
-      return;
-    }
-    if (edgeDock && peeked) {
-      retractToEdge();
-    }
     if (typeof onTogglePanel === 'function') {
       onTogglePanel();
     }
   });
 
-  window.addEventListener('resize', applyPosAndVisibility);
+  window.addEventListener('resize', applyPosAndVisibility, { passive: true });
 
   return {
     el: btn,

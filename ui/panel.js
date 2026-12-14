@@ -496,7 +496,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         ${renderToggleHtml({
           id: 'hm-g-autoGen',
           title: '未缓存时自动开始画',
-          help: '关闭时先显示「生成插图」按钮，手动点击才画，更省点数（尤其非 Opus 或大尺寸时推荐关闭）。',
+          help: '开启时遇到新标记会在后台自动出图，完成后再把原标记直接换成图片；关闭后仅展示已缓存的老图，未画过的新标记保持原文不动，更省点数。',
           checked: g.autoGenerate,
         })}
         ${renderToggleHtml({
@@ -595,7 +595,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         ${renderToggleHtml({
           id: 'hm-g-fab-dock',
           title: '贴边吸附半隐藏',
-          desc: '松手自动贴到左/右边缘只露出一部分；点一下先完整滑出，再点打开面板',
+          desc: '松手自动贴到左/右边缘只露出一部分节省视野，点击直接打开面板',
           checked: g.fabEdgeDock !== false,
         })}
         <div class="hm-grid-2" style="margin-top:8px;">
@@ -743,7 +743,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     fabOpacityInput.addEventListener('change', () => saveConfig('fab'));
 
     contentEl.querySelector('#hm-g-scan-now').addEventListener('click', async () => {
-      await scanAllMessages();
+      await scanAllMessages({ forceRehydrate: true });
       showToast('已扫描当前页面聊天消息', 'success');
     });
 

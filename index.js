@@ -102,7 +102,7 @@ export async function bootstrapHuimeng(options = {}) {
 
   // 启动时静默预载旧版 st-chatu8 酒馆服务端隐写缓存列表，加载完立即补扫一次正文
   loadLegacyStegoStorage()
-    .then(() => scanAllMessages())
+    .then(() => scanAllMessages({ forceRehydrate: true }))
     .catch(() => {});
 
   // 注册酒馆菜单按钮（带延迟重试，等待酒馆 UI 挂载完成）

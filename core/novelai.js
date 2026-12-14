@@ -682,12 +682,13 @@ export function isTagGenerating(rawTag) {
   return inflightByTag.has(normalizeTagForKey(rawTag));
 }
 
-async function syncTavernSecretKey(apiKey, cfg) {
+async function syncTavernSecretKey(apiKey, cfg, signal) {
   const ctx = getStContext();
   const readResp = await fetch('/api/secrets/read', {
     method: 'POST',
     headers: ctx.getRequestHeaders(),
     body: JSON.stringify({}),
+    signal,
   });
   if (!readResp.ok) return;
 
@@ -696,6 +697,7 @@ async function syncTavernSecretKey(apiKey, cfg) {
       method: 'POST',
       headers: ctx.getRequestHeaders(),
       body: JSON.stringify({ id: cfg.novelai.apiKeySecretId, key: 'api_key_novel' }),
+      signal,
     }).catch(() => {});
   }
 
@@ -703,6 +705,7 @@ async function syncTavernSecretKey(apiKey, cfg) {
     method: 'POST',
     headers: ctx.getRequestHeaders(),
     body: JSON.stringify({ key: 'api_key_novel', value: apiKey, label: '绘梦设置的 NovelAI Key' }),
+    signal,
   });
   if (!writeResp.ok) {
     throw new Error(`写入酒馆密钥失败：${await writeResp.text()}`);
@@ -717,6 +720,7 @@ async function syncTavernSecretKey(apiKey, cfg) {
         method: 'POST',
         headers: ctx.getRequestHeaders(),
         body: JSON.stringify({ id: parsed.id, key: 'api_key_novel' }),
+        signal,
       });
     }
   } catch {
@@ -766,9 +770,10 @@ export function generateImageWithNovelAI(
     const req = buildNovelAIRequest(normalizedTag, cfg, { messageText, promptOverride });
     const startTs = Date.now();
     const controller = new AbortController();
+    let watchdogTimer = null;
     const timer = setTimeout(() => controller.abort(new Error('生图超时（180 秒无响应）')), REQUEST_TIMEOUT_MS);
 
-    try {
+    const runCore = async () => {
       let base64Image = '';
       const runtimeNotes = [...(req.notes || [])];
 
@@ -787,7 +792,7 @@ export function generateImageWithNovelAI(
           console.warn(`[绘梦] ${msg}`);
         }
         const ctx = getStContext();
-        await syncTavernSecretKey(apiKey, cfg);
+        await syncTavernSecretKey(apiKey, cfg, controller.signal);
         const resp = await fetch('/api/novelai/generate-image', {
           method: 'POST',
           headers: ctx.getRequestHeaders(),
@@ -904,6 +909,16 @@ export function generateImageWithNovelAI(
         durationSec,
         requestInfo: req,
       };
+    };
+
+    try {
+      const watchdogPromise = new Promise((_, reject) => {
+        watchdogTimer = setTimeout(() => {
+          controller.abort(new Error('生图任务超时，已自动释放队列'));
+          reject(new Error('生图任务超时（已自动释放队列，可直接重试）'));
+        }, REQUEST_TIMEOUT_MS + 15000);
+      });
+      return await Promise.race([runCore(), watchdogPromise]);
     } catch (err) {
       const msg = err?.message || String(err);
       appendGenLog({
@@ -919,6 +934,7 @@ export function generateImageWithNovelAI(
       throw err;
     } finally {
       clearTimeout(timer);
+      if (watchdogTimer) clearTimeout(watchdogTimer);
       lastFinishedAt = Date.now();
     }
   }));
