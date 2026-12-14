@@ -16,6 +16,7 @@ import {
   cleanTextForAssistant,
 } from '../../core/cleaner.js';
 import { renderHelpBtn } from '../helpTip.js';
+import { bindCollapsibleSections } from '../collapsible.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -57,7 +58,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     </div>
 
     <!-- 模块 1：副 AI 接口配置 -->
-    <section class="hm-section">
+    <section class="hm-section" data-sec-id="ai_api" data-sec-summary="${escapeHtml(aCfg.model || '未配置模型')}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
           副 AI 写词接口（OpenAI 兼容）
@@ -66,10 +67,6 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
             '副 AI 写词与费用说明'
           )}
         </h3>
-      </div>
-
-      <div class="hm-cost-tag">
-        点数：副 AI 写词消耗 <b>0 NovelAI 点数</b>（仅消耗你自填的文本模型 API 额度）
       </div>
 
       <div class="hm-field">
@@ -140,7 +137,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     </section>
 
     <!-- 模块 2：酒馆世界书联动 -->
-    <section class="hm-section">
+    <section class="hm-section" data-sec-id="ai_worldbook" data-sec-summary="${wbCfg.enabled ? '已开启' : '未开启'}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
           酒馆世界书联动
@@ -205,7 +202,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     </section>
 
     <!-- 模块 3：正文清洗引擎 -->
-    <section class="hm-section">
+    <section class="hm-section" data-sec-id="ai_cleaner" data-sec-summary="${clCfg.enabled !== false ? '已开启' : '已关闭'}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
           正文清洗与防误抓
@@ -662,4 +659,6 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     cleanerPreviewOutput = cleanTextForAssistant(cleanerSampleInput, cfg) || '（清洗后为空）';
     renderAssistantTab(containerEl, { showToast });
   });
+
+  bindCollapsibleSections(containerEl);
 }

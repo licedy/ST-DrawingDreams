@@ -90,6 +90,11 @@
   display: flex;
 }
 
+/* 打开面板瞬间短暂拦截穿透点击，防止手机端悬浮球/菜单点击落到下方 <select> */
+.hm-backdrop.is-opening-guard .hm-panel {
+  pointer-events: none;
+}
+
 .hm-backdrop.is-embedded {
   position: relative;
   inset: auto;
@@ -308,8 +313,8 @@
 }
 
 .hm-section {
-  padding: 14px;
-  margin-bottom: 12px;
+  padding: 11px 12px;
+  margin-bottom: 10px;
   border-radius: var(--hm-radius-md);
   background: var(--hm-surface);
   border: 1px solid var(--hm-border);
@@ -324,22 +329,76 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
+}
+
+.hm-section-head.is-collapsible-head {
+  cursor: pointer;
+  user-select: none;
+  margin: -3px -4px 8px;
+  padding: 3px 4px;
+  border-radius: 7px;
+  transition: background 0.14s ease;
+}
+
+.hm-section-head.is-collapsible-head:hover {
+  background: var(--hm-surface-alt);
+}
+
+.hm-section.is-collapsed .hm-section-head.is-collapsible-head {
+  margin-bottom: -3px;
+}
+
+.hm-section.is-collapsed .hm-sec-body {
+  display: none;
+}
+
+.hm-sec-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--hm-text-muted);
+  transition: transform 0.16s var(--hm-ease);
+  flex-shrink: 0;
+}
+
+.hm-section.is-collapsed .hm-sec-chevron {
+  transform: rotate(-90deg);
+}
+
+.hm-sec-summary {
+  display: none;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--hm-text-muted);
+  margin-left: 4px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-section.is-collapsed .hm-sec-summary {
+  display: inline-block;
 }
 
 .hm-section-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--hm-text);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .hm-section-sub {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--hm-text-muted);
 }
 
@@ -385,13 +444,13 @@
 .hm-select,
 .hm-textarea {
   width: 100%;
-  min-height: 40px;
-  padding: 8px 11px;
+  min-height: 35px;
+  padding: 6px 9px;
   border-radius: var(--hm-radius-sm);
   border: 1px solid var(--hm-border-strong);
   background: var(--hm-input-bg);
   color: var(--hm-text);
-  font-size: 13.5px;
+  font-size: 13px;
   font-family: inherit;
   outline: none;
   transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
@@ -407,13 +466,13 @@
 .hm-select:focus,
 .hm-textarea:focus {
   border-color: var(--hm-accent);
-  box-shadow: 0 0 0 3px var(--hm-accent-soft);
+  box-shadow: 0 0 0 2px var(--hm-accent-soft);
 }
 
 .hm-textarea {
-  min-height: 74px;
+  min-height: 68px;
   resize: vertical;
-  line-height: 1.5;
+  line-height: 1.48;
 }
 
 .hm-range {
@@ -425,7 +484,7 @@
 .hm-input-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -440,9 +499,9 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 46px;
-  padding: 6px 0;
+  gap: 10px;
+  min-height: 38px;
+  padding: 4px 0;
 }
 
 .hm-toggle-row + .hm-toggle-row {
@@ -526,21 +585,22 @@
   outline-offset: 2px;
 }
 
-/* ==================== 按钮与分段控制器 ==================== */
+/* ==================== 按钮与分段控制器（精致紧凑比例，手机排版高利用率） ==================== */
 .hm-btn {
-  min-height: 40px;
-  padding: 0 14px;
-  border-radius: var(--hm-radius-sm);
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
   border: 1px solid var(--hm-border-strong);
   background: var(--hm-surface-alt);
   color: var(--hm-text);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   font-family: inherit;
+  line-height: 1.2;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 4px;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -553,11 +613,11 @@
 }
 
 .hm-btn:active {
-  transform: scale(0.98);
+  transform: scale(0.97);
 }
 
 .hm-btn:disabled {
-  opacity: 0.52;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
@@ -584,36 +644,44 @@
 }
 
 .hm-btn-sm {
-  min-height: 34px;
-  padding: 0 11px;
-  font-size: 12.5px;
+  min-height: 27px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.hm-btn-xs {
+  min-height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11.5px;
 }
 
 .hm-btn-group {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .hm-seg {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
-  gap: 4px;
+  gap: 3px;
   padding: 3px;
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--hm-input-bg);
   border: 1px solid var(--hm-border);
 }
 
 .hm-seg-btn {
-  min-height: 34px;
-  padding: 0 8px;
+  min-height: 30px;
+  padding: 0 6px;
   border: none;
   border-radius: 7px;
   background: transparent;
   color: var(--hm-text-soft);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   font-family: inherit;
   cursor: pointer;
@@ -1206,10 +1274,6 @@
   background: transparent;
 }
 
-.hm-img-frame.hm-has-multi {
-  touch-action: pan-y;
-}
-
 .hm-img-frame img {
   display: block;
   width: 100%;
@@ -1220,12 +1284,31 @@
   cursor: zoom-in;
   user-select: none;
   -webkit-user-drag: none;
-  transition: transform 0.16s ease-out;
-  will-change: transform;
 }
 
-.hm-img-frame img.is-swiping {
-  transition: none;
+.hm-img-tap-flash {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 20%;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.22s ease-out;
+}
+
+.hm-img-tap-flash.is-left {
+  left: 0;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.22), transparent);
+}
+
+.hm-img-tap-flash.is-right {
+  right: 0;
+  background: linear-gradient(270deg, rgba(255, 255, 255, 0.22), transparent);
+}
+
+.hm-img-tap-flash.is-show {
+  opacity: 1;
 }
 
 .hm-img-kebab {
@@ -2270,10 +2353,38 @@
   gap: 6px;
 }
 
+.hm-style-group-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.hm-style-group-pill {
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  color: var(--hm-text-soft);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.hm-style-group-pill.is-active {
+  background: var(--hm-accent);
+  border-color: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-weight: 600;
+}
+
 .hm-style-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 8px;
 }
 
 .hm-style-card {
@@ -2283,8 +2394,8 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-bottom: 8px;
+  gap: 5px;
+  padding-bottom: 6px;
 }
 
 .hm-style-card.is-active {
@@ -2293,6 +2404,7 @@
 }
 
 .hm-style-card-thumb {
+  position: relative;
   width: 100%;
   aspect-ratio: 3 / 4;
   background: var(--hm-input-bg);
@@ -2311,9 +2423,24 @@
   display: block;
 }
 
+.hm-style-active-badge {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  z-index: 2;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+}
+
 .hm-style-card-name {
-  padding: 0 8px;
-  font-size: 12.5px;
+  padding: 0 7px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--hm-text);
   white-space: nowrap;
@@ -2322,16 +2449,17 @@
 }
 
 .hm-style-card-actions {
-  padding: 0 8px;
+  padding: 0 6px;
   display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
 }
 
-.hm-style-card-actions .hm-btn-sm {
-  min-height: 28px;
-  padding: 0 8px;
-  font-size: 11.5px;
+.hm-style-card-actions .hm-btn-xs {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
 }
 
 /* ==================== 图库多选与全量分页栏 ==================== */

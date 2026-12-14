@@ -18,6 +18,7 @@ import { uint8ToBase64, base64ToUint8 } from './zip.js';
 export const CONFIG_IDB_NAME = 'chatu8_config_images';
 export const CONFIG_IDB_VERSION = 2;
 export const CONFIG_IDB_STORE = 'config_images';
+export const VIBE_ALL_GROUP_ID = '__ALL__';
 
 let configDbInstance = null;
 let configDbPromise = null;
@@ -681,6 +682,7 @@ export function upsertFilterIntoLibrary(library, raw) {
     vibeDataId: String(raw.vibeDataId || ''),
     thumbnail: smallThumb,
     defaultStrength: clampStrength(raw.defaultStrength ?? raw.strength, 0.6),
+    allEnabled: raw.allEnabled !== false,
     infoExtracted: clampInfo(raw.infoExtracted ?? raw.infoExtract, 1),
     encodings: raw.encodings && typeof raw.encodings === 'object' ? { ...raw.encodings } : {},
     availableModels: Array.isArray(raw.availableModels) ? [...raw.availableModels] : [],
@@ -700,7 +702,7 @@ export function ensureVibeStore(cfg = getConfig()) {
     cfg.references = {
       vibeEnabled: false,
       normalizeStrength: true,
-      activeVibeGroupId: '默认分组',
+      activeVibeGroupId: VIBE_ALL_GROUP_ID,
       vibeLibrary: [],
       vibeGroups: {},
       vibes: [],
@@ -771,6 +773,8 @@ export function ensureVibeStore(cfg = getConfig()) {
   // 建立滤镜库索引并清理失效引用
   const libMap = new Map();
   for (const f of ref.vibeLibrary) {
+    f.allEnabled = f.allEnabled !== false;
+    f.defaultStrength = clampStrength(f.defaultStrength, 0.6);
     libMap.set(f.id, f);
   }
   for (const grp of Object.values(ref.vibeGroups)) {
@@ -788,12 +792,15 @@ export function ensureVibeStore(cfg = getConfig()) {
     }
   }
 
-  if (!ref.activeVibeGroupId || !ref.vibeGroups[ref.activeVibeGroupId]) {
-    ref.activeVibeGroupId = Object.keys(ref.vibeGroups)[0];
+  if (
+    ref.activeVibeGroupId !== VIBE_ALL_GROUP_ID &&
+    (!ref.activeVibeGroupId || !ref.vibeGroups[ref.activeVibeGroupId])
+  ) {
+    ref.activeVibeGroupId = VIBE_ALL_GROUP_ID;
   }
 
   const activeGroupId = ref.activeVibeGroupId;
-  const activeGroup = ref.vibeGroups[activeGroupId];
+  const activeGroup = activeGroupId === VIBE_ALL_GROUP_ID ? null : ref.vibeGroups[activeGroupId];
   return {
     library: ref.vibeLibrary,
     groups: ref.vibeGroups,
@@ -810,9 +817,21 @@ export function ensureVibeGroups(cfg = getConfig()) {
 
 /**
  * 将某个分组内的引用项解析为完整展示/生图对象数组
+ * - 当 groupId === VIBE_ALL_GROUP_ID ('__ALL__') 时，返回滤镜库全部滤镜（按各自的 allEnabled 与 defaultStrength 生效）
  */
 export function resolveGroupVibeEntries(groupId, cfg = getConfig()) {
-  const { groups, libMap } = ensureVibeStore(cfg);
+  const { library, groups, libMap } = ensureVibeStore(cfg);
+  if (groupId === VIBE_ALL_GROUP_ID) {
+    return library.map((filter) => ({
+      ...filter,
+      vibeId: filter.id,
+      enabled: filter.allEnabled !== false,
+      strength: clampStrength(filter.defaultStrength, 0.6),
+      _filterRef: filter,
+      _groupItem: null,
+      _allMode: true,
+    }));
+  }
   const grp = groups[groupId];
   if (!grp || !Array.isArray(grp.items)) return [];
   const out = [];
@@ -826,6 +845,7 @@ export function resolveGroupVibeEntries(groupId, cfg = getConfig()) {
       strength: clampStrength(item.strength, filter.defaultStrength),
       _filterRef: filter,
       _groupItem: item,
+      _allMode: false,
     });
   }
   return out;

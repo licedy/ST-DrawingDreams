@@ -11,6 +11,7 @@ import {
 } from '../../core/characters.js';
 import { saveConfigImage, getConfigImage, deleteConfigImage } from '../../core/references.js';
 import { renderHelpBtn } from '../helpTip.js';
+import { bindCollapsibleSections } from '../collapsible.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -43,7 +44,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       <p class="hm-page-desc">给角色建好外貌卡片和专属衣柜，同层写 <code>$角色名$</code> 或直接出现名字都能自动补全特征不走形。</p>
     </div>
 
-    <section class="hm-section">
+    <section class="hm-section" data-sec-id="chars_switches" data-sec-summary="${cCfg.enabled ? '已启用' : '已关闭'}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
           触发开关与快捷操作
@@ -117,6 +118,8 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       }
     </section>
   `;
+
+  bindCollapsibleSections(containerEl);
 
   // 顶部开关与按钮事件
   containerEl.querySelector('#hm-ch-enabled').addEventListener('change', (e) => {

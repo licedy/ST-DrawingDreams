@@ -69,6 +69,8 @@ export function createDefaultConfig() {
     },
     styles: {
       activePresetId: '默认',
+      activeGroup: '__ALL__', // '__ALL__' = 全部分组，或具体分组名
+      groups: ['默认分组'],
       randomEnabled: false,
       presets: {
         '默认': {
@@ -76,12 +78,14 @@ export function createDefaultConfig() {
           fixedPromptEnd: '',
           negativePrompt: '',
           previewImageId: '',
+          group: '默认分组',
         },
         '日系赛璐璐': {
           fixedPrompt: 'anime coloring, crisp lineart, vibrant lighting',
           fixedPromptEnd: 'detailed background, cinematic composition',
           negativePrompt: '3d, realistic, blurry background',
           previewImageId: '',
+          group: '默认分组',
         },
       },
       replacements: [
@@ -102,8 +106,8 @@ export function createDefaultConfig() {
     references: {
       vibeEnabled: false,
       normalizeStrength: true,
-      activeVibeGroupId: '默认分组',
-      vibeLibrary: [], // { id, name, imageId, vibeDataId, thumbnail, defaultStrength, infoExtracted, encodings, availableModels, source, legacyKey }
+      activeVibeGroupId: '__ALL__',
+      vibeLibrary: [], // { id, name, imageId, vibeDataId, thumbnail, defaultStrength, allEnabled, infoExtracted, encodings, availableModels, source, legacyKey }
       vibeGroups: {
         '默认分组': { name: '默认分组', items: [] }, // items: [{ vibeId, enabled, strength }]
       },
@@ -229,7 +233,10 @@ export function getConfig() {
         '默认分组': { name: '默认分组', items: [] },
       };
     }
-    if (!merged.references.vibeGroups[merged.references.activeVibeGroupId]) {
+    if (
+      merged.references.activeVibeGroupId !== '__ALL__' &&
+      !merged.references.vibeGroups[merged.references.activeVibeGroupId]
+    ) {
       merged.references.activeVibeGroupId = Object.keys(merged.references.vibeGroups)[0];
     }
 
@@ -265,12 +272,59 @@ export function getActiveNaiProfile(cfg = getConfig()) {
   return cfg.novelai.profiles[cfg.novelai.activeProfileId];
 }
 
+export const STYLE_ALL_GROUP = '__ALL__';
+
+export function ensureStyleGroups(cfg = getConfig()) {
+  if (!cfg.styles || typeof cfg.styles !== 'object') {
+    cfg.styles = createDefaultConfig().styles;
+  }
+  if (!cfg.styles.presets || typeof cfg.styles.presets !== 'object') {
+    cfg.styles.presets = { 默认: { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '', group: '默认分组' } };
+  }
+  if (!Array.isArray(cfg.styles.groups)) {
+    cfg.styles.groups = ['默认分组'];
+  }
+  if (!cfg.styles.groups.includes('默认分组')) {
+    cfg.styles.groups.unshift('默认分组');
+  }
+
+  for (const preset of Object.values(cfg.styles.presets)) {
+    if (!preset || typeof preset !== 'object') continue;
+    const g = String(preset.group || '').trim() || '默认分组';
+    preset.group = g;
+    if (!cfg.styles.groups.includes(g)) {
+      cfg.styles.groups.push(g);
+    }
+  }
+
+  if (
+    !cfg.styles.activeGroup ||
+    (cfg.styles.activeGroup !== STYLE_ALL_GROUP && !cfg.styles.groups.includes(cfg.styles.activeGroup))
+  ) {
+    cfg.styles.activeGroup = STYLE_ALL_GROUP;
+  }
+
+  return {
+    groups: cfg.styles.groups,
+    activeGroup: cfg.styles.activeGroup,
+  };
+}
+
+export function getStylePresetNamesByGroup(groupFilter = STYLE_ALL_GROUP, cfg = getConfig()) {
+  ensureStyleGroups(cfg);
+  const presets = cfg.styles.presets || {};
+  const allNames = Object.keys(presets);
+  if (!groupFilter || groupFilter === STYLE_ALL_GROUP) return allNames;
+  return allNames.filter((name) => (presets[name]?.group || '默认分组') === groupFilter);
+}
+
 export function getActiveStylePreset(cfg = getConfig()) {
+  ensureStyleGroups(cfg);
   const id = cfg.styles.activePresetId;
   if (!cfg.styles.presets[id]) {
     const first = Object.keys(cfg.styles.presets)[0] || '默认';
     if (!cfg.styles.presets[first]) {
-      cfg.styles.presets[first] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '' };
+      cfg.styles.presets[first] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '', group: '默认分组' };
     }
     cfg.styles.activePresetId = first;
   }

@@ -102,9 +102,6 @@ const SLOT_INLINE_CSS = `
   line-height: 0;
   background: transparent;
 }
-.hm-img-frame.hm-has-multi {
-  touch-action: pan-y;
-}
 .hm-img-frame img {
   display: block;
   width: 100%;
@@ -115,12 +112,29 @@ const SLOT_INLINE_CSS = `
   cursor: zoom-in;
   user-select: none;
   -webkit-user-drag: none;
-  transition: transform 0.16s ease-out;
-  will-change: transform;
 }
-.hm-img-frame img.is-swiping {
-  transition: none;
+.hm-img-tap-flash {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  width: 28px;
+  height: 44px;
+  border-radius: 9px;
+  background: rgba(16,18,26,0.58);
+  color: #ffffff;
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.16s ease;
 }
+.hm-img-tap-flash.is-left { left: 8px; }
+.hm-img-tap-flash.is-right { right: 8px; }
+.hm-img-tap-flash.is-show { opacity: 1; }
 .hm-img-kebab {
   position: absolute;
   top: 8px;
@@ -359,19 +373,32 @@ async function flipSlotPageInPlace(wrapEl, delta) {
     const next = await setActiveImageIndex(state.md5Key, state.cached.index + delta);
     if (!next || !next.src) return null;
 
-    // 预加载并解码目标图，避免 src 切换瞬间闪白或高度塌陷
+    // 预加载并解码目标图（已缓存则立刻完成），避免 src 切换瞬间闪白或高度塌陷
     await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
       const pre = new Image();
       pre.onload = () => {
         if (typeof pre.decode === 'function') {
-          pre.decode().then(resolve).catch(resolve);
+          pre.decode().then(done).catch(done);
         } else {
-          resolve();
+          done();
         }
       };
-      pre.onerror = resolve;
+      pre.onerror = done;
       pre.src = next.src;
-      setTimeout(resolve, 350);
+      if (pre.complete) {
+        if (typeof pre.decode === 'function') {
+          pre.decode().then(done).catch(done);
+        } else {
+          done();
+        }
+      }
+      setTimeout(done, 180);
     });
 
     const { frameEl, imgEl, pageBadgeEl } = state;
@@ -389,7 +416,7 @@ async function flipSlotPageInPlace(wrapEl, delta) {
         });
       };
 
-      const fallbackTimer = setTimeout(releaseLock, 260);
+      const fallbackTimer = setTimeout(releaseLock, 200);
       imgEl.addEventListener(
         'load',
         () => {
@@ -417,7 +444,7 @@ async function flipSlotPageInPlace(wrapEl, delta) {
     state.cached = next;
     if (pageBadgeEl) {
       pageBadgeEl.textContent = `${next.index + 1}/${next.total}`;
-      pageBadgeEl.title = `第 ${next.index + 1} 页，共 ${next.total} 页`;
+      pageBadgeEl.title = `第 ${next.index + 1} 页，共 ${next.total} 页（轻点左右边缘翻页）`;
     }
     return next;
   } finally {
@@ -629,119 +656,25 @@ function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
   };
 }
 
-/**
- * 为多图容器绑定横向滑动翻页（拦截冒泡 + preventDefault 防止触发酒馆楼层左右滑重 roll，保留纵向滚动）
- */
-function attachMultiImageSwipe(frame, img, wrapEl) {
-  const doc = frame.ownerDocument || document;
-  let tracking = false;
-  let startX = 0;
-  let startY = 0;
-  let lastDx = 0;
-  let axis = '';
+function flashSlotEdge(slotState, side) {
+  const el = side === 'left' ? slotState?.flashLeftEl : slotState?.flashRightEl;
+  if (!el) return;
+  if (slotState.flashTimer) clearTimeout(slotState.flashTimer);
+  slotState.flashLeftEl?.classList.remove('is-show');
+  slotState.flashRightEl?.classList.remove('is-show');
+  el.classList.add('is-show');
+  slotState.flashTimer = setTimeout(() => {
+    el.classList.remove('is-show');
+  }, 220);
+}
 
-  frame.addEventListener(
-    'touchstart',
-    (e) => {
-      const state = slotStateByWrap.get(wrapEl);
-      if (!state || !state.cached || state.cached.total <= 1) return;
-      if (e.touches.length !== 1) return;
-      if (e.target && e.target.closest && e.target.closest('button')) return;
-      // 阻止事件冒泡给酒馆消息楼层（彻底屏蔽酒馆左右滑重 roll）
-      e.stopPropagation();
-      tracking = true;
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      lastDx = 0;
-      axis = '';
-    },
-    { passive: true }
-  );
-
-  frame.addEventListener(
-    'touchmove',
-    (e) => {
-      if (!tracking || e.touches.length !== 1) return;
-      const dx = e.touches[0].clientX - startX;
-      const dy = e.touches[0].clientY - startY;
-      if (!axis && (Math.abs(dx) >= 10 || Math.abs(dy) >= 10)) {
-        axis = Math.abs(dx) > Math.abs(dy) * 1.08 ? 'x' : 'y';
-      }
-      if (axis === 'x') {
-        e.stopPropagation();
-        e.preventDefault();
-        lastDx = dx;
-        img.classList.add('is-swiping');
-        const damped = Math.max(-44, Math.min(44, dx * 0.32));
-        img.style.transform = `translateX(${damped}px)`;
-      } else if (axis === 'y') {
-        tracking = false;
-      }
-    },
-    { passive: false }
-  );
-
-  const finishTouch = (e) => {
-    if (!tracking) return;
-    if (axis === 'x') {
-      e.stopPropagation();
-    }
-    const finalAxis = axis;
-    const finalDx = lastDx;
-    tracking = false;
-    axis = '';
-    lastDx = 0;
-    img.classList.remove('is-swiping');
-    img.style.transform = '';
-
-    if (finalAxis === 'x' && Math.abs(finalDx) >= 34) {
-      suppressImgClickUntil = Date.now() + 450;
-      flipSlotPageInPlace(wrapEl, finalDx < 0 ? 1 : -1);
-    }
-  };
-
-  frame.addEventListener('touchend', finishTouch, { passive: true });
-  frame.addEventListener('touchcancel', finishTouch, { passive: true });
-
-  // 桌面端鼠标横向拖拽翻页（仅在按下时临时挂监听，零内存泄漏，不干扰单击预览 / 双击重绘）
-  frame.addEventListener('mousedown', (e) => {
-    const state = slotStateByWrap.get(wrapEl);
-    if (!state || !state.cached || state.cached.total <= 1) return;
-    if (e.button !== 0) return;
-    if (e.target && e.target.closest && e.target.closest('button')) return;
-    const mStartX = e.clientX;
-    const mStartY = e.clientY;
-    let mAxis = '';
-    let mLastDx = 0;
-
-    const onMouseMove = (ev) => {
-      const dx = ev.clientX - mStartX;
-      const dy = ev.clientY - mStartY;
-      if (!mAxis && (Math.abs(dx) >= 12 || Math.abs(dy) >= 12)) {
-        mAxis = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'x' : 'y';
-      }
-      if (mAxis === 'x') {
-        mLastDx = dx;
-        img.classList.add('is-swiping');
-        const damped = Math.max(-44, Math.min(44, dx * 0.32));
-        img.style.transform = `translateX(${damped}px)`;
-      }
-    };
-
-    const onMouseUp = () => {
-      doc.removeEventListener('mousemove', onMouseMove);
-      doc.removeEventListener('mouseup', onMouseUp);
-      img.classList.remove('is-swiping');
-      img.style.transform = '';
-      if (mAxis === 'x' && Math.abs(mLastDx) >= 42) {
-        suppressImgClickUntil = Date.now() + 450;
-        flipSlotPageInPlace(wrapEl, mLastDx < 0 ? 1 : -1);
-      }
-    };
-
-    doc.addEventListener('mousemove', onMouseMove);
-    doc.addEventListener('mouseup', onMouseUp);
-  });
+function getEdgeZone(imgEl, clientX) {
+  const rect = imgEl.getBoundingClientRect();
+  if (!rect || rect.width <= 0) return 'center';
+  const relX = (clientX - rect.left) / rect.width;
+  if (relX <= 0.2) return 'left';
+  if (relX >= 0.8) return 'right';
+  return 'center';
 }
 
 function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
@@ -793,9 +726,9 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     return;
   }
 
-  // 展开态：干净图片本体 + 右上角悬浮 ⋮ 按钮（多图时左上角迷你页码，支持直接左右滑动翻页）
+  // 展开态：干净图片本体 + 右上角悬浮 ⋮ 按钮（多图时左上角迷你页码，轻点左/右 20% 边缘原地零抖动翻页）
   const frame = doc.createElement('div');
-  frame.className = cached.total > 1 ? 'hm-img-frame hm-has-multi' : 'hm-img-frame';
+  frame.className = 'hm-img-frame';
 
   const img = doc.createElement('img');
   img.src = cached.src;
@@ -811,14 +744,33 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     imgEl: img,
     frameEl: frame,
     pageBadgeEl: null,
+    flashLeftEl: null,
+    flashRightEl: null,
+    flashTimer: null,
     flipping: false,
   };
   slotStateByWrap.set(wrapEl, slotState);
 
-  // 单击打开单张图片控制台 & 双击直接重画（读取实时 slotState.cached，翻页后点击始终指向当前图）
+  // 多图：轻点最左侧 20% 上一页、最右侧 20% 下一页；点击中间 60% 打开单张控制台，双击中间 60% 重画
   let clickTimer = null;
-  img.addEventListener('click', () => {
+  img.addEventListener('click', (e) => {
     if (Date.now() < suppressImgClickUntil || activePopMenu) return;
+
+    if (slotState.cached && slotState.cached.total > 1) {
+      const zone = getEdgeZone(img, e.clientX);
+      if (zone === 'left' || zone === 'right') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (clickTimer) {
+          clearTimeout(clickTimer);
+          clickTimer = null;
+        }
+        flashSlotEdge(slotState, zone);
+        flipSlotPageInPlace(wrapEl, zone === 'left' ? -1 : 1);
+        return;
+      }
+    }
+
     const latestCfg = getConfig();
     if (!latestCfg.general.clickToPreview) return;
     if (clickTimer) clearTimeout(clickTimer);
@@ -843,6 +795,17 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
 
   img.addEventListener('dblclick', (e) => {
     if (Date.now() < suppressImgClickUntil || activePopMenu) return;
+
+    // 多图左右 20% 翻页区屏蔽双击重画，方便用户连续快点翻页
+    if (slotState.cached && slotState.cached.total > 1) {
+      const zone = getEdgeZone(img, e.clientX);
+      if (zone === 'left' || zone === 'right') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
+
     const latestCfg = getConfig();
     if (!latestCfg.general.dblClickRegen) return;
     e.preventDefault();
@@ -874,15 +837,27 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
 
   frame.append(img, kebabBtn);
 
-  // 多张历史图时：仅保留左上角极小页码角标 + 图片本体直接左右滑动翻页（拦截酒馆楼层滑屏重 roll）
+  // 多张历史图时：左上角极小页码角标 + 左右边缘点击轻反馈指示（不占常驻面积，不干扰酒馆滑屏）
   if (cached.total > 1) {
     const pageBadge = doc.createElement('span');
     pageBadge.className = 'hm-img-page-badge';
     pageBadge.textContent = `${cached.index + 1}/${cached.total}`;
-    pageBadge.title = `第 ${cached.index + 1} 页，共 ${cached.total} 页（左右滑动翻页）`;
+    pageBadge.title = `第 ${cached.index + 1} 页，共 ${cached.total} 页（轻点左右边缘翻页）`;
     slotState.pageBadgeEl = pageBadge;
-    frame.appendChild(pageBadge);
-    attachMultiImageSwipe(frame, img, wrapEl);
+
+    const flashLeft = doc.createElement('span');
+    flashLeft.className = 'hm-img-tap-flash is-left';
+    flashLeft.textContent = '‹';
+    flashLeft.setAttribute('aria-hidden', 'true');
+    slotState.flashLeftEl = flashLeft;
+
+    const flashRight = doc.createElement('span');
+    flashRight.className = 'hm-img-tap-flash is-right';
+    flashRight.textContent = '›';
+    flashRight.setAttribute('aria-hidden', 'true');
+    slotState.flashRightEl = flashRight;
+
+    frame.append(pageBadge, flashLeft, flashRight);
   }
 
   if (isLoading) {

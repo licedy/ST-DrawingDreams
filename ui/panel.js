@@ -9,6 +9,9 @@ import {
   createDefaultNaiProfile,
   getActiveNaiProfile,
   getActiveStylePreset,
+  STYLE_ALL_GROUP,
+  ensureStyleGroups,
+  getStylePresetNamesByGroup,
   exportConfigJson,
   importConfigJson,
   getLegacyChatu8Settings,
@@ -40,6 +43,7 @@ import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { openImageViewerModal } from './imageViewerModal.js';
 import { renderHelpBtn } from './helpTip.js';
+import { bindCollapsibleSections } from './collapsible.js';
 import { renderCharactersTab } from './tabs/characters.js';
 import { renderAssistantTab } from './tabs/assistant.js';
 import { renderStudioExtras } from './tabs/studioExtras.js';
@@ -241,49 +245,66 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     modal.id = 'huimeng-style-organizer';
     modal.className = 'hm-modal-backdrop';
 
+    let modalGroupFilter = STYLE_ALL_GROUP;
+
     const renderModalInner = () => {
+      const { groups: styleGroups } = ensureStyleGroups(cfg);
       const presets = cfg.styles.presets || {};
-      const names = Object.keys(presets);
+      const allNames = Object.keys(presets);
+      const names = getStylePresetNamesByGroup(modalGroupFilter, cfg);
       const activeName = cfg.styles.activePresetId;
 
       modal.innerHTML = `
         <div class="hm-modal-card" style="max-width:680px;" role="dialog" aria-modal="true" aria-label="整理全部画风预览图">
           <div class="hm-modal-head">
             <h3 class="hm-modal-title">
-              整理全部画风预览图（${names.length} 套）
+              整理全部画风预览图（${names.length}/${allNames.length}）
               ${renderHelpBtn(
-                '这里可以一目了然地浏览、上传、更换或清除每一套画风预设（画师串）的参考预览图。\n你也可以在图库或聊天里单击任意生成的图，点「设为画风预览」直接绑定过来。',
+                '这里可以按分组浏览、上传、更换或清除每一套画风预设的预览图。\n你也可以在图库或聊天里单击任意生成的图，点「设为画风预览」直接绑定过来。',
                 '画风预览整理说明'
               )}
             </h3>
             <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
           </div>
           <div class="hm-modal-body">
+            ${
+              styleGroups.length > 1
+                ? `<div class="hm-style-group-pills" id="hm-so-groups">
+                     <button type="button" class="hm-style-group-pill${modalGroupFilter === STYLE_ALL_GROUP ? ' is-active' : ''}" data-sg="${STYLE_ALL_GROUP}">全部（${allNames.length}）</button>
+                     ${styleGroups
+                       .map((g) => {
+                         const cnt = getStylePresetNamesByGroup(g, cfg).length;
+                         return `<button type="button" class="hm-style-group-pill${modalGroupFilter === g ? ' is-active' : ''}" data-sg="${escapeHtml(g)}">${escapeHtml(g)}（${cnt}）</button>`;
+                       })
+                       .join('')}
+                   </div>`
+                : ''
+            }
             <div class="hm-style-grid" id="hm-so-grid">
-              ${names
-                .map((name) => {
-                  const p = presets[name] || {};
-                  const isActive = name === activeName;
-                  return `
-                    <div class="hm-style-card${isActive ? ' is-active' : ''}" data-sname="${escapeHtml(name)}">
-                      <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}">
-                        <span>${p.previewImageId ? '加载中...' : '未设预览图'}</span>
-                      </div>
-                      <div class="hm-style-card-name" title="${escapeHtml(name)}">
-                        ${isActive ? '★ ' : ''}${escapeHtml(name)}
-                      </div>
-                      <div class="hm-style-card-actions">
-                        ${
-                          isActive
-                            ? `<span class="hm-hint" style="font-size:11px;align-self:center;">当前使用</span>`
-                            : `<button type="button" class="hm-btn hm-btn-sm hm-so-use">使用</button>`
-                        }
-                        <button type="button" class="hm-btn hm-btn-sm hm-so-upload">${p.previewImageId ? '换图' : '传图'}</button>
-                        ${p.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-so-clear">清除</button>` : ''}
-                      </div>
-                    </div>`;
-                })
-                .join('')}
+              ${
+                names.length === 0
+                  ? `<div class="hm-notice" style="grid-column:1/-1;">该分组暂无画风预设。</div>`
+                  : names
+                      .map((name) => {
+                        const p = presets[name] || {};
+                        const isActive = name === activeName;
+                        const hasPrev = Boolean(p.previewImageId);
+                        return `
+                          <div class="hm-style-card${isActive ? ' is-active' : ''}" data-sname="${escapeHtml(name)}">
+                            <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}">
+                              ${isActive ? `<span class="hm-style-active-badge">使用中</span>` : ''}
+                              <span>${hasPrev ? '加载中...' : '未设预览图'}</span>
+                            </div>
+                            <div class="hm-style-card-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+                            <div class="hm-style-card-actions">
+                              ${isActive ? '' : `<button type="button" class="hm-btn hm-btn-xs hm-so-use">使用</button>`}
+                              <button type="button" class="hm-btn hm-btn-xs hm-so-upload">${hasPrev ? '换图' : '传图'}</button>
+                              ${hasPrev ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-so-clear">清除</button>` : ''}
+                            </div>
+                          </div>`;
+                      })
+                      .join('')
+              }
             </div>
             <input type="file" id="hm-so-file" accept="image/*" style="display:none;" />
           </div>
@@ -296,23 +317,31 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       let pendingUploadStyleName = '';
       const fileInput = modal.querySelector('#hm-so-file');
 
+      modal.querySelectorAll('#hm-so-groups .hm-style-group-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          modalGroupFilter = btn.dataset.sg || STYLE_ALL_GROUP;
+          renderModalInner();
+        });
+      });
+
       modal.querySelectorAll('[data-sprev]').forEach((box) => {
         const imgId = box.dataset.sprev;
         if (!imgId) return;
+        const badgeHtml = box.querySelector('.hm-style-active-badge')?.outerHTML || '';
         getConfigImage(imgId)
           .then((url) => {
             if (url) {
-              box.innerHTML = `<img src="${escapeHtml(url)}" alt="画风预览" />`;
+              box.innerHTML = `${badgeHtml}<img src="${escapeHtml(url)}" alt="画风预览" />`;
               box.style.cursor = 'zoom-in';
               box.addEventListener('click', () => {
                 openLightbox({ src: url, rawTag: box.closest('.hm-style-card')?.dataset.sname || '' });
               });
             } else {
-              box.innerHTML = `<span>图已丢失</span>`;
+              box.innerHTML = `${badgeHtml}<span>图已丢失</span>`;
             }
           })
           .catch(() => {
-            box.innerHTML = `<span>读取失败</span>`;
+            box.innerHTML = `${badgeHtml}<span>读取失败</span>`;
           });
       });
 
@@ -411,7 +440,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="general_tags" data-sec-summary="${escapeHtml(g.startTag)}...${escapeHtml(g.endTag)}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             生图标记设置
@@ -434,7 +463,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="general_pacing" data-sec-summary="${g.autoGenerate ? '自动画' : '手动画'} · ${g.genIntervalMs}ms">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             出图节奏
@@ -474,12 +503,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="general_display" data-sec-summary="${g.imageScale}% · ${g.imageAlign === 'left' ? '靠左' : g.imageAlign === 'right' ? '靠右' : '居中'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             图片显示与手势
             ${renderHelpBtn(
-              '自定义插图在聊天里的对齐方式、缩放比例与点击/双击手势。\n多张历史图在聊天图片角落会自动出现 ‹ / › 翻页箭头与当前页码，点一下即可直接翻看。',
+              '自定义插图在聊天里的对齐方式、缩放比例与点击/双击手势。\n多张历史图时，轻点图片最左 20% 区域翻上一张、轻点最右 20% 区域翻下一张，点击中间区域打开单张控制台。',
               '图片显示与手势说明'
             )}
           </h3>
@@ -516,24 +545,24 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         ${renderToggleHtml({
           id: 'hm-g-collapse',
           title: '默认折叠图片',
-          desc: '默认展开显示干净图片与右上角 ⋮ 菜单；开启后先显示折叠小条，点击再展开',
+          desc: '默认展开显示干净图片与右上角 ⋮ 快捷栏；开启后先显示折叠小条，点击再展开',
           checked: g.collapseByDefault,
         })}
         ${renderToggleHtml({
           id: 'hm-g-clickPreview',
-          title: '单击放大看全屏大图',
-          desc: '点一下图片全屏预览，可查看提示词或下载原图',
+          title: '单击图片打开单张控制台',
+          desc: '点一下图片中间区域打开单张控制台，可查看参数或下载原图',
           checked: g.clickToPreview,
         })}
         ${renderToggleHtml({
           id: 'hm-g-dblRegen',
           title: '双击图片直接重画',
-          desc: '不满意时双击直接再画一张新版本，旧图会保留可切换',
+          desc: '不满意时双击图片中间区域直接再画一张新版本，旧图会保留可翻页',
           checked: g.dblClickRegen,
         })}
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.showFab ? '悬浮球已开' : '悬浮球已关'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">快捷入口</h3>
         </div>
@@ -543,8 +572,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           desc: '屏幕边缘保留一个小画板图标，拖到顺手位置随时呼出绘梦',
           checked: g.showFab,
         })}
-        <div class="hm-btn-group" style="margin-top:10px;">
-          <button type="button" class="hm-btn" id="hm-g-scan-now">立即扫描当前聊天</button>
+        <div class="hm-btn-group" style="margin-top:8px;">
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-g-scan-now">立即扫描当前聊天</button>
         </div>
       </section>
     `;
@@ -649,12 +678,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       await scanAllMessages();
       showToast('已扫描当前页面聊天消息', 'success');
     });
+
+    bindCollapsibleSections(contentEl);
   }
 
   /* ==================== Page 2: 画室参数 ==================== */
   function renderStudioPage() {
     const cfg = getConfig();
     const profile = getActiveNaiProfile(cfg);
+    const { groups: styleGroups, activeGroup: styleActiveGroup } = ensureStyleGroups(cfg);
     const { id: styleId, preset: stylePreset } = getActiveStylePreset(cfg);
     const modelId = profile.model || 'nai-diffusion-4-5-full';
     const isV3 = modelId === 'nai-diffusion-3';
@@ -663,15 +695,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     const isMedium = isV5Full && profile.v5Effort === 'medium';
 
     const profileNames = Object.keys(cfg.novelai.profiles);
-    const styleNames = Object.keys(cfg.styles.presets);
+    const allStyleNames = Object.keys(cfg.styles.presets);
+    const filteredStyleNames = getStylePresetNamesByGroup(styleActiveGroup, cfg);
+    const visibleStyleNames = filteredStyleNames.includes(styleId)
+      ? filteredStyleNames
+      : [styleId, ...filteredStyleNames];
+
+    const modelShort =
+      NAI_MODELS.find((m) => m.id === modelId)?.label?.split('（')[0] || modelId;
 
     contentEl.innerHTML = `
       <div class="hm-page-head">
         <h2 class="hm-page-title">画室参数</h2>
-        <p class="hm-page-desc">填好 NovelAI Key、选好模型与画风预设，就能直接真实出图。</p>
+        <p class="hm-page-desc">点击各板块标题可折叠收纳不常用的设置，下次打开自动记住状态。</p>
       </div>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="studio_account" data-sec-summary="${cfg.novelai.client === 'browser' ? '浏览器直连' : '酒馆代理'}${cfg.novelai.apiKey ? ' · 已填Key' : ' · 未填Key'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             账号与连接
@@ -720,8 +759,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             : ''
         }
 
-        <div class="hm-btn-group" style="margin-top:12px;">
-          <button type="button" class="hm-btn hm-btn-primary" id="hm-s-test-conn">一键测试连接</button>
+        <div class="hm-btn-group" style="margin-top:10px;">
+          <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-s-test-conn">一键测试连接</button>
         </div>
 
         ${
@@ -731,19 +770,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="studio_model" data-sec-summary="${escapeHtml(modelShort)} · ${profile.width}×${profile.height}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             模型与基础参数
             ${renderHelpBtn(
-              '这里配置生图模型、画布尺寸、步数、服从度与采样器，支持存成多套参数档案一键切换。\n点数消耗（NovelAI Anlas）：\n· Opus 订阅：常规尺寸（总像素 ≤ 1024×1024，如 832×1216 / 1216×832 / 1024×1024）且步数 ≤ 28 步，普通出图 0 点数（免费）。\n· 大尺寸（如 1024×1536）、步数 > 28 步，或非 Opus（Tablet / Scroll / 免费档）：每次出图消耗付费/订阅点数（Anlas），常规图约 15～20+ Anlas，具体按官方尺寸与步数公式计费。\n· V5 省流快速（14 步）：官方降低单张点数消耗。',
+              '这里配置生图模型、画布尺寸、步数、服从度与采样器，支持存成多套参数档案一键切换。\n点数消耗（NovelAI Anlas）：\n· Opus 订阅：常规尺寸（总像素 ≤ 1024×1024，如 832×1216 / 1216×832 / 1024×1024）且步数 ≤ 28 步，普通出图 0 点数（免费）。\n· 大尺寸（如 1024×1536）、步数 > 28 步，或非 Opus（Tablet / Scroll / 免费档）：每次出图消耗付费/订阅点数（Anlas），具体按官方尺寸与步数公式计费。\n· V5 省流快速（14 步）：官方降低单张点数消耗。',
               '模型参数与点数消耗说明'
             )}
           </h3>
-        </div>
-
-        <div class="hm-cost-tag">
-          点数：Opus 常规尺寸（≤1024×1024 且 ≤28 步）<b>0 点数（免费）</b> · 大尺寸 / >28 步 / 非 Opus 消耗 <b>付费/订阅点数 (Anlas)</b>
         </div>
 
         <div class="hm-field">
@@ -937,23 +972,55 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="studio_styles" data-sec-summary="${escapeHtml(styleId)}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             画风预设
             ${renderHelpBtn(
-              '保存多套常用画师串、前置词、后置词与负面词，随时切换或随机抽取。\n每套画风都可以上传专属预览图，也可以点「整理全部预览图」统一查看管理，或在图库/聊天点开任意生成的图，点「设为画风预览」直接绑定。\n点数消耗：0 点数（纯提示词组合）。',
-              '画风预设与预览图说明'
+              '保存多套常用画师串、前置词、后置词与负面词，支持按分组整理与随机抽取。\n每套画风都可以上传专属预览图，也可以点「整理预览」统一查看管理，或在图库/聊天点开任意生成的图，点「设为画风预览」直接绑定。\n点数消耗：0 点数（纯提示词组合）。',
+              '画风预设与分组说明'
             )}
           </h3>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">整理全部预览图</button>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">整理预览</button>
+        </div>
+
+        <!-- 画风分组筛选栏 -->
+        <div class="hm-field">
+          <label class="hm-label" for="hm-s-style-group">画风分组</label>
+          <div class="hm-input-row">
+            <select class="hm-select" id="hm-s-style-group">
+              <option value="${STYLE_ALL_GROUP}"${styleActiveGroup === STYLE_ALL_GROUP ? ' selected' : ''}>全部分组（${allStyleNames.length}）</option>
+              ${styleGroups
+                .map((g) => {
+                  const cnt = getStylePresetNamesByGroup(g, cfg).length;
+                  return `<option value="${escapeHtml(g)}"${g === styleActiveGroup ? ' selected' : ''}>${escapeHtml(g)}（${cnt}）</option>`;
+                })
+                .join('')}
+            </select>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-new-sgroup">建组</button>
+            ${
+              styleActiveGroup !== STYLE_ALL_GROUP && styleActiveGroup !== '默认分组'
+                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-s-ren-sgroup">改名</button>
+                   <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-del-sgroup">删组</button>`
+                : ''
+            }
+          </div>
+          ${
+            inlineMode === 'new-sgroup' || inlineMode === 'ren-sgroup'
+              ? `<div class="hm-inline-bar">
+                   <input class="hm-input" id="hm-s-sgroup-input" value="${inlineMode === 'ren-sgroup' ? escapeHtml(styleActiveGroup) : ''}" placeholder="${inlineMode === 'ren-sgroup' ? '输入新分组名' : '输入分组名，如：韩漫 / 厚涂'}" />
+                   <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-sgroup-ok">保存</button>
+                   <button type="button" class="hm-btn hm-btn-sm" id="hm-s-inline-cancel">取消</button>
+                 </div>`
+              : ''
+          }
         </div>
 
         <div class="hm-field">
           <label class="hm-label" for="hm-s-style">当前画风</label>
           <div class="hm-input-row">
             <select class="hm-select" id="hm-s-style">
-              ${styleNames
+              ${visibleStyleNames
                 .map(
                   (name) =>
                     `<option value="${escapeHtml(name)}"${name === styleId ? ' selected' : ''}>${escapeHtml(name)}</option>`
@@ -962,7 +1029,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </select>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-s-new-style">新建</button>
             ${
-              styleNames.length > 1
+              allStyleNames.length > 1
                 ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-del-style">删除</button>`
                 : ''
             }
@@ -978,15 +1045,25 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           }
         </div>
 
-        <!-- 当前画风预览图条 -->
+        <!-- 当前画风预览图与所属分组条 -->
         <div class="hm-style-preview-row">
           <div class="hm-style-preview-box" id="hm-style-preview-box">
             <span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>
           </div>
           <div class="hm-style-preview-ops">
-            <div class="hm-label" style="margin:0;">画风预览图</div>
+            <div class="hm-input-row">
+              <span class="hm-hint" style="white-space:nowrap;">所属分组</span>
+              <select class="hm-select" id="hm-s-style-assign-group" style="min-height:28px;font-size:12px;padding:2px 8px;">
+                ${styleGroups
+                  .map(
+                    (g) =>
+                      `<option value="${escapeHtml(g)}"${(stylePreset.group || '默认分组') === g ? ' selected' : ''}>${escapeHtml(g)}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
             <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '更换预览图' : '上传预览图'}</button>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '换图' : '传图'}</button>
               ${stylePreset.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-clear-style-prev">清除</button>` : ''}
               <input type="file" id="hm-s-style-prev-file" accept="image/*" style="display:none;" />
             </div>
@@ -1014,7 +1091,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="studio_replacements" data-sec-summary="${cfg.styles.replacements.length} 条">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             词替换表
@@ -1023,7 +1100,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               '词替换表说明'
             )}
           </h3>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-s-add-rep">加一条替换</button>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-s-add-rep">加一条</button>
         </div>
         <div class="hm-rep-list" id="hm-s-rep-list">
           ${
@@ -1258,6 +1335,83 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
+    // 画风分组管理事件
+    contentEl.querySelector('#hm-s-style-group')?.addEventListener('change', (e) => {
+      cfg.styles.activeGroup = e.target.value;
+      const inGroup = getStylePresetNamesByGroup(cfg.styles.activeGroup, cfg);
+      if (inGroup.length > 0 && !inGroup.includes(cfg.styles.activePresetId)) {
+        cfg.styles.activePresetId = inGroup[0];
+      }
+      inlineMode = null;
+      saveConfig('styles');
+      renderStudioPage();
+    });
+
+    contentEl.querySelector('#hm-s-new-sgroup')?.addEventListener('click', () => {
+      inlineMode = inlineMode === 'new-sgroup' ? null : 'new-sgroup';
+      renderStudioPage();
+      contentEl.querySelector('#hm-s-sgroup-input')?.focus();
+    });
+
+    contentEl.querySelector('#hm-s-ren-sgroup')?.addEventListener('click', () => {
+      if (styleActiveGroup === STYLE_ALL_GROUP || styleActiveGroup === '默认分组') return;
+      inlineMode = inlineMode === 'ren-sgroup' ? null : 'ren-sgroup';
+      renderStudioPage();
+      contentEl.querySelector('#hm-s-sgroup-input')?.focus();
+    });
+
+    contentEl.querySelector('#hm-s-sgroup-ok')?.addEventListener('click', () => {
+      const name = (contentEl.querySelector('#hm-s-sgroup-input')?.value || '').trim().slice(0, 20);
+      if (!name || name === STYLE_ALL_GROUP) return showToast('请输入有效的分组名称', 'error');
+      if (inlineMode === 'new-sgroup') {
+        if (cfg.styles.groups.includes(name)) return showToast('已有同名分组', 'error');
+        cfg.styles.groups.push(name);
+        cfg.styles.activeGroup = name;
+        inlineMode = null;
+        saveConfig('styles', true);
+        renderStudioPage();
+        showToast(`已新建画风分组「${name}」`, 'success');
+      } else if (inlineMode === 'ren-sgroup') {
+        const oldName = styleActiveGroup;
+        if (name === oldName) {
+          inlineMode = null;
+          renderStudioPage();
+          return;
+        }
+        if (cfg.styles.groups.includes(name)) return showToast('目标分组名已存在', 'error');
+        cfg.styles.groups = cfg.styles.groups.map((g) => (g === oldName ? name : g));
+        Object.values(cfg.styles.presets).forEach((p) => {
+          if (p && p.group === oldName) p.group = name;
+        });
+        cfg.styles.activeGroup = name;
+        inlineMode = null;
+        saveConfig('styles', true);
+        renderStudioPage();
+        showToast(`分组已改名为「${name}」`, 'success');
+      }
+    });
+
+    contentEl.querySelector('#hm-s-del-sgroup')?.addEventListener('click', () => {
+      const oldName = styleActiveGroup;
+      if (oldName === STYLE_ALL_GROUP || oldName === '默认分组') return;
+      cfg.styles.groups = cfg.styles.groups.filter((g) => g !== oldName);
+      Object.values(cfg.styles.presets).forEach((p) => {
+        if (p && p.group === oldName) p.group = '默认分组';
+      });
+      cfg.styles.activeGroup = STYLE_ALL_GROUP;
+      inlineMode = null;
+      saveConfig('styles', true);
+      renderStudioPage();
+      showToast(`已删除分组「${oldName}」（预设已归入默认分组）`);
+    });
+
+    contentEl.querySelector('#hm-s-style-assign-group')?.addEventListener('change', (e) => {
+      stylePreset.group = e.target.value || '默认分组';
+      saveConfig('styles', true);
+      renderStudioPage();
+      showToast(`已将「${styleId}」移入分组「${stylePreset.group}」`, 'success');
+    });
+
     contentEl.querySelector('#hm-s-style').addEventListener('change', (e) => {
       cfg.styles.activePresetId = e.target.value;
       saveConfig('styles');
@@ -1271,7 +1425,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-new-style-ok')?.addEventListener('click', () => {
       const name = (contentEl.querySelector('#hm-s-new-style-input')?.value || '').trim();
       if (!name) return showToast('请先输入画风名称', 'error');
-      cfg.styles.presets[name] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '' };
+      const targetGroup =
+        styleActiveGroup && styleActiveGroup !== STYLE_ALL_GROUP ? styleActiveGroup : '默认分组';
+      cfg.styles.presets[name] = {
+        fixedPrompt: '',
+        fixedPromptEnd: '',
+        negativePrompt: '',
+        previewImageId: '',
+        group: targetGroup,
+      };
       cfg.styles.activePresetId = name;
       inlineMode = null;
       saveConfig('styles', true);
@@ -1335,11 +1497,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
 
-    // 渲染场景自动换画风（触发器）与参考图工坊
+    // 渲染场景自动换画风（触发器）与画风参考（Vibe）
     const extrasBox = contentEl.querySelector('#hm-studio-extras');
     if (extrasBox) {
       renderStudioExtras(extrasBox, { showToast });
     }
+
+    bindCollapsibleSections(contentEl);
   }
 
   /* ==================== Page 3: 图库与缓存 ==================== */
@@ -1404,7 +1568,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         <p class="hm-page-desc">直连浏览器缓存与旧版酒馆服务端存图，支持分页浏览全部图片、按角色筛选与批量管理。</p>
       </div>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="gallery_storage" data-sec-summary="共 ${galleryStats.totalCount} 张 · ${formatBytes(galleryStats.totalBytes)}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             缓存概览与存储设置
@@ -1704,6 +1868,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         });
       });
     }
+    bindCollapsibleSections(contentEl);
   }
 
   /* ==================== Page 4: 记录与备份 ==================== */
@@ -1718,7 +1883,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         <p class="hm-page-desc">查看最近 50 次出图详情、导入旧版设置，或随时导出备份配置。</p>
       </div>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="logs_legacy" data-sec-summary="${legacy ? '已检测到旧版' : '未检测到'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             从旧版 st-chatu8 一键导入
@@ -1736,7 +1901,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section">
+      <section class="hm-section" data-sec-id="logs_backup">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             配置 JSON 备份与恢复
@@ -1874,6 +2039,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
       });
     });
+
+    bindCollapsibleSections(contentEl);
   }
 
   /* ==================== Page 5: 角色与换装 ==================== */
@@ -1910,9 +2077,18 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     }
   }
 
+  let openGuardTimer = null;
+
   function openPanel(tabId) {
     if (tabId && TABS.some((t) => t.id === tabId)) activeTab = tabId;
     syncHuimengTheme(backdrop);
+    // 防穿透保护：面板刚弹出瞬间 240ms 内阻断残留幽灵点击落入面板内 <select>/按钮
+    backdrop.classList.add('is-opening-guard');
+    if (openGuardTimer) clearTimeout(openGuardTimer);
+    openGuardTimer = setTimeout(() => {
+      backdrop.classList.remove('is-opening-guard');
+      openGuardTimer = null;
+    }, 240);
     backdrop.classList.add('is-open');
     renderNav();
     renderActivePage();
@@ -1920,6 +2096,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   function closePanel() {
     if (embedded) return;
+    if (openGuardTimer) {
+      clearTimeout(openGuardTimer);
+      openGuardTimer = null;
+    }
+    backdrop.classList.remove('is-opening-guard');
     backdrop.classList.remove('is-open');
   }
 

@@ -1,7 +1,7 @@
 /**
  * 「绘梦」极简纯图标悬浮球
  * - 纯图标、可拖拽、自动防出界并记忆位置
- * - 轻点打开/收起绘梦主面板
+ * - 轻点打开/收起绘梦主面板（在 click 阶段触发并拦截冒泡，彻底杜绝手机端穿透误触面板内 <select> 等控件）
  */
 
 import { getConfig, saveConfig } from '../core/config.js';
@@ -10,7 +10,7 @@ const FAB_ID = 'huimeng-fab-btn';
 
 export function mountFab({ onTogglePanel }) {
   let btn = document.getElementById(FAB_ID);
-  if (btn) return btn;
+  if (btn) return { el: btn, refresh: () => {} };
 
   btn = document.createElement('button');
   btn.id = FAB_ID;
@@ -40,9 +40,10 @@ export function mountFab({ onTogglePanel }) {
 
   applyPosAndVisibility();
 
-  // 拖拽逻辑（区分轻点与拖拽）
+  // 拖拽逻辑（区分轻点与拖拽，仅在 click 阶段触发开合以彻底防止手机幽灵点击穿透）
   let dragging = false;
   let moved = false;
+  let suppressNextClick = false;
   let startX = 0;
   let startY = 0;
   let startRight = 14;
@@ -50,6 +51,7 @@ export function mountFab({ onTogglePanel }) {
 
   const onPointerDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
+    e.stopPropagation();
     dragging = true;
     moved = false;
     startX = e.clientX;
@@ -64,33 +66,51 @@ export function mountFab({ onTogglePanel }) {
     if (!dragging) return;
     const dx = e.clientX - startX;
     const dy = e.clientY - startY;
-    if (Math.abs(dx) > 5 || Math.abs(dy) > 5) moved = true;
+    if (Math.abs(dx) > 6 || Math.abs(dy) > 6) moved = true;
     if (!moved) return;
+    e.stopPropagation();
     const nextRight = Math.max(8, Math.min(window.innerWidth - 56, startRight - dx));
     const nextBottom = Math.max(8, Math.min(window.innerHeight - 56, startBottom - dy));
     btn.style.right = `${nextRight}px`;
     btn.style.bottom = `${nextBottom}px`;
   };
 
-  const onPointerUp = (e) => {
+  const finishDrag = (e) => {
     if (!dragging) return;
     dragging = false;
     btn.releasePointerCapture?.(e.pointerId);
     if (moved) {
+      suppressNextClick = true;
+      setTimeout(() => {
+        suppressNextClick = false;
+      }, 360);
       const cfg = getConfig();
       cfg.general.fabPos = {
         right: parseInt(btn.style.right, 10) || 14,
         bottom: parseInt(btn.style.bottom, 10) || 76,
       };
       saveConfig('fab-pos');
-    } else if (typeof onTogglePanel === 'function') {
-      onTogglePanel();
     }
   };
 
   btn.addEventListener('pointerdown', onPointerDown);
   btn.addEventListener('pointermove', onPointerMove);
-  btn.addEventListener('pointerup', onPointerUp);
+  btn.addEventListener('pointerup', finishDrag);
+  btn.addEventListener('pointercancel', finishDrag);
+
+  // 在原生 click 事件里打开面板并阻断默认与冒泡：确保点击生命周期已完结，绝不再向新弹出的面板投递穿透点击
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (suppressNextClick) {
+      suppressNextClick = false;
+      return;
+    }
+    if (typeof onTogglePanel === 'function') {
+      onTogglePanel();
+    }
+  });
+
   window.addEventListener('resize', applyPosAndVisibility);
 
   return {

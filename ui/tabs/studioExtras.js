@@ -26,8 +26,10 @@ import {
   removeVibeFromGroup,
   deleteVibeFromLibrary,
   upsertFilterIntoLibrary,
+  VIBE_ALL_GROUP_ID,
 } from '../../core/references.js';
 import { renderHelpBtn } from '../helpTip.js';
+import { bindCollapsibleSections } from '../collapsible.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -82,9 +84,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   const trigCfg = cfg.triggers || (cfg.triggers = { enabled: false, rules: [] });
   const { library, groups: vibeGroups, activeGroupId, activeGroup } = ensureVibeStore(cfg);
   const refCfg = cfg.references;
+  const isAllMode = activeGroupId === VIBE_ALL_GROUP_ID;
   const groupNames = Object.keys(vibeGroups);
   const groupEntries = resolveGroupVibeEntries(activeGroupId, cfg);
-  const activeGroupIdsSet = new Set(activeGroup.items.map((it) => it.vibeId));
+  const activeGroupIdsSet = new Set(activeGroup?.items ? activeGroup.items.map((it) => it.vibeId) : []);
+  const allEnabledCount = library.filter((f) => f && f.allEnabled !== false).length;
 
   const styleNames = Object.keys(cfg.styles.presets || {});
   const activeProfile = getActiveNaiProfile(cfg);
@@ -94,6 +98,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
 
   const enabledEntries = groupEntries.filter((v) => v && v.enabled !== false);
   const enabledVibeCount = enabledEntries.length;
+  const showPicker = !isAllMode && groupPickerOpen;
 
   // 仅当真正无法生效时，给出轻量条件提醒
   const isTavernClient = cfg.novelai?.client === 'jiuguan';
@@ -117,46 +122,53 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   // 渲染「方案分组」页签
   const renderGroupsTabHtml = () => `
     <div class="hm-vibe-group-bar">
-      <div class="hm-field-head" style="margin-bottom:6px;">
+      <div class="hm-field-head" style="margin-bottom:5px;">
         <span class="hm-label" style="margin:0;">
-          当前方案分组（已启用 ${enabledVibeCount}/${groupEntries.length}）
+          当前方案（已启用 ${enabledVibeCount}/${groupEntries.length}）
           ${renderHelpBtn(
-            '把不同画风的滤镜组合成方案（如「厚涂」「赛璐璐」「水彩」），平时切方案即可一键换整套 Vibe。\n同一条滤镜可以同时加入多个分组，并在每个分组里单独控制开关与参考强度。\n移出分组或删除分组不会删掉滤镜库里的原滤镜。',
+            '「全部滤镜」是内置视图（不算自定义分组），会直接显示滤镜库里的所有滤镜，方便一键全开/全关或逐条开关。\n你也可以点击「新建」把常用滤镜编成不同方案分组（如「厚涂」「赛璐璐」），同一条滤镜可加入多个分组并各自设置开关与参考强度。\n移出分组或删除分组不会删掉滤镜库里的原滤镜。',
             '方案分组说明'
           )}
         </span>
       </div>
       <div class="hm-vibe-group-row">
-        <select class="hm-select" id="hm-vibe-group-select" style="flex:1;min-width:120px;min-height:34px;">
+        <select class="hm-select" id="hm-vibe-group-select" style="flex:1;min-width:118px;min-height:31px;">
+          <option value="${VIBE_ALL_GROUP_ID}"${isAllMode ? ' selected' : ''}>全部滤镜（${allEnabledCount}/${library.length}）</option>
           ${groupNames
             .map((gName) => {
               const items = vibeGroups[gName]?.items || [];
               const enCnt = items.filter((it) => it && it.enabled !== false).length;
-              return `<option value="${escapeHtml(gName)}"${gName === activeGroupId ? ' selected' : ''}>${escapeHtml(gName)}（${enCnt}/${items.length}）</option>`;
+              return `<option value="${escapeHtml(gName)}"${!isAllMode && gName === activeGroupId ? ' selected' : ''}>${escapeHtml(gName)}（${enCnt}/${items.length}）</option>`;
             })
             .join('')}
         </select>
         <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-create">新建</button>
-        <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-rename">改名</button>
         ${
-          groupEntries.length > 0
-            ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vg-export">导出组</button>`
+          !isAllMode
+            ? `
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-rename">改名</button>
+          ${
+            groupEntries.length > 0
+              ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vg-export">导出组</button>`
+              : ''
+          }
+          <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-vg-del"${groupNames.length <= 1 ? ' disabled' : ''}>删组</button>
+        `
             : ''
         }
-        <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-vg-del"${groupNames.length <= 1 ? ' disabled' : ''}>删组</button>
       </div>
 
       ${
-        groupEditorMode === 'create' || groupEditorMode === 'rename'
+        groupEditorMode === 'create' || (!isAllMode && groupEditorMode === 'rename')
           ? `
-        <div class="hm-inline-confirm" style="margin-top:8px;">
-          <input class="hm-input" id="hm-vg-name-input" style="flex:1;min-height:32px;" value="${groupEditorMode === 'rename' ? escapeHtml(activeGroupId) : ''}" placeholder="${groupEditorMode === 'rename' ? '输入新分组名' : '输入新方案名称，如：日系水彩'}" />
+        <div class="hm-inline-confirm" style="margin-top:7px;">
+          <input class="hm-input" id="hm-vg-name-input" style="flex:1;min-height:30px;" value="${groupEditorMode === 'rename' ? escapeHtml(activeGroupId) : ''}" placeholder="${groupEditorMode === 'rename' ? '输入新分组名' : '输入新方案名称，如：日系水彩'}" />
           <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-vg-confirm">确定</button>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-cancel">取消</button>
         </div>`
-          : groupEditorMode === 'delete'
+          : !isAllMode && groupEditorMode === 'delete'
             ? `
-        <div class="hm-inline-confirm" style="margin-top:8px;">
+        <div class="hm-inline-confirm" style="margin-top:7px;">
           <span>确定删除分组「${escapeHtml(activeGroupId)}」？（滤镜库中的滤镜会完整保留）</span>
           <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-vg-del-confirm">确认删除</button>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-cancel">取消</button>
@@ -165,10 +177,14 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       }
     </div>
 
-    <div class="hm-btn-group" style="margin:10px 0;">
-      <button type="button" class="hm-btn ${groupPickerOpen ? 'hm-btn-primary' : ''} hm-btn-sm" id="hm-vg-pick-toggle">
-        ${groupPickerOpen ? '收起滤镜选择' : `+ 从滤镜库挑入（库 ${library.length}）`}
-      </button>
+    <div class="hm-btn-group" style="margin:8px 0;">
+      ${
+        !isAllMode
+          ? `<button type="button" class="hm-btn ${showPicker ? 'hm-btn-primary' : ''} hm-btn-sm" id="hm-vg-pick-toggle">
+               ${showPicker ? '收起选择' : `+ 挑入滤镜（${library.length}）`}
+             </button>`
+          : ''
+      }
       <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-import-group-btn">+ 导入分组</button>
       ${
         groupEntries.length > 0
@@ -179,15 +195,15 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </div>
 
     ${
-      groupPickerOpen
+      showPicker
         ? `
       <div class="hm-vg-picker" id="hm-vg-picker">
         <div class="hm-vg-picker-head">
           <span>点选滤镜加入或移出「${escapeHtml(activeGroupId)}」</span>
           ${
             library.length === 0
-              ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vg-go-lib">去滤镜库导入</button>`
-              : `<button type="button" class="hm-btn hm-btn-sm" id="hm-vg-pick-close">完成</button>`
+              ? `<button type="button" class="hm-btn hm-btn-xs" id="hm-vg-go-lib">去滤镜库导入</button>`
+              : `<button type="button" class="hm-btn hm-btn-xs" id="hm-vg-pick-close">完成</button>`
           }
         </div>
         ${
@@ -219,12 +235,14 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         : ''
     }
 
-    <div style="display:flex;flex-direction:column;gap:8px;" id="hm-vibe-group-list">
+    <div style="display:flex;flex-direction:column;gap:7px;" id="hm-vibe-group-list">
       ${
         groupEntries.length === 0
-          ? library.length > 0
-            ? `<div class="hm-notice">分组「${escapeHtml(activeGroupId)}」还没有滤镜。点击上方「+ 从滤镜库挑入」即可自由组合。</div>`
-            : `<div class="hm-notice">还没有画风滤镜。请先切换到「滤镜库」导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或从旧版继承，也可以直接点上方「+ 导入分组」。</div>`
+          ? isAllMode
+            ? `<div class="hm-notice">滤镜库还是空的。先切换到「滤镜库」导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或从旧版继承，这里会自动显示全部滤镜。</div>`
+            : library.length > 0
+              ? `<div class="hm-notice">分组「${escapeHtml(activeGroupId)}」还没有滤镜。点击上方「+ 挑入滤镜」即可自由组合。</div>`
+              : `<div class="hm-notice">还没有画风滤镜。请先切换到「滤镜库」导入滤镜，或直接点上方「+ 导入分组」。</div>`
           : groupEntries
               .map((entry, i) => {
                 const isEnabled = entry.enabled !== false;
@@ -249,23 +267,27 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                   <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(entry.id)}">Vibe</div>
                   <div class="hm-ref-body">
                     <div class="hm-rule-line" style="justify-content:space-between;gap:6px;">
-                      <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
                         <span class="hm-vibe-state${isEnabled ? ' is-on' : ''}">${isEnabled ? '已启用' : '已停用'}</span>
                         <span style="font-weight:600;color:var(--hm-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(entry.name || `滤镜 ${i + 1}`)}</span>
                       </div>
-                      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                      <div style="display:flex;align-items:center;gap:5px;flex-shrink:0;">
                         <label class="hm-switch hm-switch-sm" title="${isEnabled ? '点击停用此滤镜' : '点击启用此滤镜'}">
                           <input type="checkbox" class="hm-gv-en" ${isEnabled ? 'checked' : ''} />
                           <span class="hm-switch-track"></span>
                         </label>
-                        <button type="button" class="hm-rep-del hm-gv-remove" title="从本组移出（保留在滤镜库）">×</button>
+                        ${
+                          !isAllMode
+                            ? `<button type="button" class="hm-rep-del hm-gv-remove" title="从本组移出（保留在滤镜库）">×</button>`
+                            : ''
+                        }
                       </div>
                     </div>
                     <div class="hm-hint" style="margin:0;">
                       ${modelBadges ? `${escapeHtml(modelBadges)} · ` : ''}${escapeHtml(statusText)}
                     </div>
                     <div class="hm-slider-row">
-                      <span style="display:inline-flex;align-items:center;gap:3px;">参考强度${renderHelpBtn('控制本组生图时有多贴近这个滤镜的画风与质感。常用 0.50~0.70；不同分组可为同一滤镜设不同强度。', '参考强度说明')}</span>
+                      <span style="display:inline-flex;align-items:center;gap:3px;">参考强度${renderHelpBtn('控制生图时有多贴近这个滤镜的画风与质感。常用 0.50~0.70；不同分组可为同一滤镜设不同强度。', '参考强度说明')}</span>
                       <input type="range" class="hm-gv-str" min="0.05" max="1" step="0.05" value="${entry.strength ?? 0.6}" />
                       <span class="hm-gv-str-val">${Number(entry.strength ?? 0.6).toFixed(2)}</span>
                     </div>
@@ -277,23 +299,23 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </div>
   `;
 
-  // 渲染「滤镜库」页签
+  // 渲染「滤镜库」页签（纯粹的滤镜资产管理：导入、图片编码、导出、删除；分组操作统一归口「方案分组」）
   const renderLibraryTabHtml = () => `
-    <div class="hm-btn-group" style="margin:10px 0;">
-      <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-file-btn">+ 导入 Vibe / 组</button>
-      <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-upload">+ 上传图片编码</button>
+    <div class="hm-btn-group" style="margin:8px 0;">
+      <button type="button" class="hm-btn hm-btn-primary hm-btn-sm" id="hm-vibe-file-btn">+ 导入 Vibe</button>
+      <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-upload">+ 传图编码</button>
       <input type="file" id="hm-vibe-file" accept="image/*" style="display:none;" />
       ${
         legacyVibeCount > 0
-          ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-inherit-legacy">从旧版继承（${legacyVibeCount}）</button>`
+          ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-inherit-legacy">旧版继承（${legacyVibeCount}）</button>`
           : ''
       }
     </div>
 
-    <div style="display:flex;flex-direction:column;gap:8px;" id="hm-vibe-lib-list">
+    <div style="display:flex;flex-direction:column;gap:7px;" id="hm-vibe-lib-list">
       ${
         library.length === 0
-          ? `<div class="hm-notice">滤镜库为空。点上方「+ 导入 Vibe / 组」可导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或旧版分组/预设 <code>.json</code>；导入后统一存在这里，再按需编入「方案分组」。</div>`
+          ? `<div class="hm-notice">滤镜库为空。点上方「+ 导入 Vibe」可导入 <code>.naiv4vibe</code>、<code>.naiv4vibebundle</code> 或旧版预设/分组 <code>.json</code>；需要编组请在「方案分组」里挑入。</div>`
           : library
               .map((f, i) => {
                 const avail =
@@ -308,11 +330,8 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                 const sourceTag =
                   f.source === 'legacy' ? '旧版继承' : f.source === 'vibe-file' ? 'Vibe 文件' : '图片编码';
                 const memberGroups = getGroupsContainingVibe(f.id, cfg);
-                const inActiveGroup = activeGroupIdsSet.has(f.id);
-                const otherJoinableGroups = groupNames.filter(
-                  (g) => g !== activeGroupId && !memberGroups.includes(g)
-                );
                 const confirmingDel = confirmDeleteFilterId === f.id;
+                const hasActions = Boolean(f.imageId || hasAnyEncoding);
 
                 return `
                 <div class="hm-ref-card" data-lib-id="${escapeHtml(f.id)}">
@@ -325,56 +344,40 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                     <div class="hm-hint" style="margin:0;">
                       ${sourceTag}${modelBadges ? ` · ${escapeHtml(modelBadges)}` : ' · 未编码'}
                     </div>
-                    <div class="hm-vibe-group-tags">
-                      ${
-                        memberGroups.length > 0
-                          ? memberGroups
-                              .map((gn) => `<span class="hm-vibe-gtag">${escapeHtml(gn)}</span>`)
-                              .join('')
-                          : `<span class="hm-vibe-gtag is-empty">未加入分组</span>`
-                      }
-                    </div>
                     ${
                       f.imageId || currentEncKey === 'v3'
                         ? `<div class="hm-slider-row">
-                             <span style="display:inline-flex;align-items:center;gap:3px;">提取信息${renderHelpBtn('仅在「上传图片在线编码（2 Anlas）」或使用 NAI V3 模型时起作用：决定从原图提取多少细节（默认 1.00）。调低（如 0.40~0.60）只取色调笔触、不照搬构图。调整后需点「重编」生效。', '提取信息说明')}</span>
+                             <span style="display:inline-flex;align-items:center;gap:3px;">提取信息${renderHelpBtn('仅在「传图在线编码（2 Anlas）」或使用 NAI V3 模型时起作用：决定从原图提取多少细节（默认 1.00）。调低（如 0.40~0.60）只取色调笔触、不照搬构图。调整后需点「重编」生效。', '提取信息说明')}</span>
                              <input type="range" class="hm-lib-info" min="0.05" max="1" step="0.05" value="${f.infoExtracted ?? 1}" />
                              <span class="hm-lib-info-val">${Number(f.infoExtracted ?? 1).toFixed(2)}</span>
                            </div>`
                         : `<div class="hm-hint" style="margin:0;display:flex;align-items:center;gap:4px;">
-                             <span>已内置提取信息：${Number(f.infoExtracted ?? 1).toFixed(2)}</span>
+                             <span>内置提取信息：${Number(f.infoExtracted ?? 1).toFixed(2)}</span>
                              ${renderHelpBtn('已编码的 .naiv4vibe 或旧版继承滤镜已将提取信息写入编码中，出图时只需在「方案分组」调节参考强度。', '提取信息说明')}
                            </div>`
                     }
-                    <div class="hm-btn-group">
-                      <button type="button" class="hm-btn hm-btn-sm ${inActiveGroup ? '' : 'hm-btn-primary'} hm-lib-toggle-active">
-                        ${inActiveGroup ? `已入「${escapeHtml(activeGroupId)}」` : `+ 加入「${escapeHtml(activeGroupId)}」`}
-                      </button>
-                      ${
-                        otherJoinableGroups.length > 0
-                          ? `<select class="hm-select hm-lib-add-group" style="width:auto;min-height:28px;font-size:11.5px;padding:0 20px 0 7px;">
-                               <option value="">加入其他组...</option>
-                               ${otherJoinableGroups.map((og) => `<option value="${escapeHtml(og)}">${escapeHtml(og)}</option>`).join('')}
-                             </select>`
-                          : ''
-                      }
-                      ${
-                        f.imageId
-                          ? `<button type="button" class="hm-btn hm-btn-sm hm-lib-encode">${encoded ? '重编（2 Anlas）' : `编码 ${formatVibeEncodingKeyLabel(currentEncKey)}（2 Anlas）`}</button>`
-                          : ''
-                      }
-                      ${
-                        hasAnyEncoding
-                          ? `<button type="button" class="hm-btn hm-btn-sm hm-lib-export">导出</button>`
-                          : ''
-                      }
-                    </div>
+                    ${
+                      hasActions
+                        ? `<div class="hm-btn-group">
+                             ${
+                               f.imageId
+                                 ? `<button type="button" class="hm-btn hm-btn-xs hm-lib-encode">${encoded ? '重编（2 Anlas）' : `编码 ${formatVibeEncodingKeyLabel(currentEncKey)}（2 Anlas）`}</button>`
+                                 : ''
+                             }
+                             ${
+                               hasAnyEncoding
+                                 ? `<button type="button" class="hm-btn hm-btn-xs hm-lib-export">导出</button>`
+                                 : ''
+                             }
+                           </div>`
+                        : ''
+                    }
                     ${
                       confirmingDel
                         ? `<div class="hm-inline-confirm" style="margin-top:4px;">
-                             <span>${memberGroups.length > 0 ? `正在 ${memberGroups.length} 个分组中使用，确定彻底删除？` : '确定从滤镜库删除？'}</span>
-                             <button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-lib-del-yes">确认删</button>
-                             <button type="button" class="hm-btn hm-btn-sm hm-lib-del-no">取消</button>
+                             <span>${memberGroups.length > 0 ? `正在 ${memberGroups.length} 个分组中使用，确定删除？` : '确定从滤镜库删除？'}</span>
+                             <button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-lib-del-yes">确认删</button>
+                             <button type="button" class="hm-btn hm-btn-xs hm-lib-del-no">取消</button>
                            </div>`
                         : ''
                     }
@@ -386,9 +389,14 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </div>
   `;
 
+  const triggerSummary = trigCfg.enabled ? `已开 · ${(trigCfg.rules || []).length} 条` : '未开启';
+  const vibeSummary = refCfg.vibeEnabled
+    ? `${isAllMode ? '全部滤镜' : activeGroupId} · ${enabledVibeCount}/${groupEntries.length}`
+    : `未开 · 库 ${library.length}`;
+
   containerEl.innerHTML = `
     <!-- 场景自动换画风（触发器） -->
-    <section class="hm-section">
+    <section class="hm-section" data-sec-id="studio_triggers" data-sec-summary="${escapeHtml(triggerSummary)}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
           场景自动换画风
@@ -397,7 +405,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             '场景自动换画风说明'
           )}
         </h3>
-        <button type="button" class="hm-btn hm-btn-sm" id="hm-tr-add">+ 加一条规则</button>
+        <button type="button" class="hm-btn hm-btn-sm" id="hm-tr-add">+ 加规则</button>
       </div>
 
       <div class="hm-toggle-row">
@@ -410,10 +418,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         </label>
       </div>
 
-      <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;" id="hm-tr-list">
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;" id="hm-tr-list">
         ${
           (trigCfg.rules || []).length === 0
-            ? `<div class="hm-notice">暂无规则。可点击「+ 加一条规则」，如出现 <code>night|雨夜</code> 时自动切画风。</div>`
+            ? `<div class="hm-notice">暂无规则。可点击「+ 加规则」，如出现 <code>night|雨夜</code> 时自动切画风。</div>`
             : trigCfg.rules
                 .map((r, idx) => {
                   const isSwitch = r.action === 'switch_style';
@@ -421,12 +429,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                   <div class="hm-rule-card" data-tidx="${idx}">
                     <div class="hm-rule-line">
                       <span>当提示词出现</span>
-                      <input class="hm-input hm-tr-kw" style="flex:1;min-width:110px;min-height:32px;" value="${escapeHtml(r.keyword)}" placeholder="关键词（多个用 | 隔开）" />
+                      <input class="hm-input hm-tr-kw" style="flex:1;min-width:110px;min-height:30px;" value="${escapeHtml(r.keyword)}" placeholder="关键词（多个用 | 隔开）" />
                       <span>时</span>
                     </div>
                     <div class="hm-rule-line">
                       <span>执行</span>
-                      <select class="hm-select hm-tr-act" style="width:132px;min-height:32px;">
+                      <select class="hm-select hm-tr-act" style="width:124px;min-height:30px;">
                         <option value="switch_style"${r.action === 'switch_style' ? ' selected' : ''}>切换画风预设</option>
                         <option value="append_pos"${r.action === 'append_pos' ? ' selected' : ''}>追加正面词</option>
                         <option value="append_end"${r.action === 'append_end' ? ' selected' : ''}>追加后置词</option>
@@ -434,13 +442,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                       </select>
                       ${
                         isSwitch
-                          ? `<select class="hm-select hm-tr-val" style="flex:1;min-width:110px;min-height:32px;">
+                          ? `<select class="hm-select hm-tr-val" style="flex:1;min-width:105px;min-height:30px;">
                                <option value="">-- 选画风 --</option>
                                ${styleNames
                                  .map((s) => `<option value="${escapeHtml(s)}"${r.value === s ? ' selected' : ''}>${escapeHtml(s)}</option>`)
                                  .join('')}
                              </select>`
-                          : `<input class="hm-input hm-tr-val" style="flex:1;min-width:120px;min-height:32px;" value="${escapeHtml(r.value)}" placeholder="输入要追加的英文词" />`
+                          : `<input class="hm-input hm-tr-val" style="flex:1;min-width:115px;min-height:30px;" value="${escapeHtml(r.value)}" placeholder="输入要追加的英文词" />`
                       }
                     </div>
                     <div class="hm-rule-line" style="justify-content:space-between;">
@@ -448,7 +456,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
                         <input type="checkbox" class="hm-tr-rm" ${r.removeKeyword ? 'checked' : ''} />
                         <span>命中后删掉该暗号词</span>
                       </label>
-                      <button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-tr-del">删除</button>
+                      <button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-tr-del">删除</button>
                     </div>
                   </div>`;
                 })
@@ -458,12 +466,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     </section>
 
     <!-- 画风参考（Vibe）：方案分组 + 滤镜库 -->
-    <section class="hm-section">
+    <section class="hm-section" data-sec-id="studio_vibe" data-sec-summary="${escapeHtml(vibeSummary)}">
       <div class="hm-section-head">
         <h3 class="hm-section-title">
           画风参考（Vibe）
           ${renderHelpBtn(
-            '采用「滤镜库 + 方案分组」两层管理：\n1. 先在「滤镜库」统一导入并保管你的 Vibe 滤镜（.naiv4vibe / .naiv4vibebundle / 图片编码 / 旧版继承）。\n2. 再在「方案分组」里自由勾选滤镜编组、切换当前生效分组、单独启停每条滤镜及调节强度。\n点数消耗：\n· 导入 .naiv4vibe / 分组 JSON / 复用已编码缓存：0 点数（免费）。\n· 上传普通图片在线编码：消耗 2 付费/订阅点数（Anlas，编一次即可长期免费复用）。\n· 随图生图（Opus 常规尺寸内）：0 额外点数。\n提示：人物长相参考请直接在顶部「角色」页为角色绑定立绘。',
+            '采用「方案分组 + 滤镜库」分离设计：\n1. 「滤镜库」只负责导入、图片编码、导出与删除你的全部 Vibe 滤镜。\n2. 「方案分组」默认提供内置「全部滤镜」视图（直接启停所有滤镜），也可自建多个自定义分组自由挑选编组与调强度。\n点数消耗：\n· 导入 .naiv4vibe / 分组 JSON / 复用已编码缓存：0 点数（免费）。\n· 上传普通图片在线编码：消耗 2 付费/订阅点数（Anlas，编一次即可长期免费复用）。\n· 随图生图（Opus 常规尺寸内）：0 额外点数。\n提示：人物长相参考请直接在顶部「角色」页为角色绑定立绘。',
             '画风参考（Vibe）与点数说明'
           )}
         </h3>
@@ -686,6 +694,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     containerEl.querySelector('#hm-vibe-group-select')?.addEventListener('change', (e) => {
       refCfg.activeVibeGroupId = e.target.value;
       groupEditorMode = '';
+      if (e.target.value === VIBE_ALL_GROUP_ID) groupPickerOpen = false;
       saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
     });
@@ -695,11 +704,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       renderStudioExtras(containerEl, { showToast });
     });
     containerEl.querySelector('#hm-vg-rename')?.addEventListener('click', () => {
+      if (isAllMode) return;
       groupEditorMode = groupEditorMode === 'rename' ? '' : 'rename';
       renderStudioExtras(containerEl, { showToast });
     });
     containerEl.querySelector('#hm-vg-del')?.addEventListener('click', () => {
-      if (groupNames.length <= 1) return;
+      if (isAllMode || groupNames.length <= 1) return;
       groupEditorMode = groupEditorMode === 'delete' ? '' : 'delete';
       renderStudioExtras(containerEl, { showToast });
     });
@@ -711,8 +721,8 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     containerEl.querySelector('#hm-vg-confirm')?.addEventListener('click', () => {
       const inputEl = containerEl.querySelector('#hm-vg-name-input');
       const newName = (inputEl?.value || '').trim().slice(0, 24);
-      if (!newName) {
-        showToast('请输入分组名称', 'error');
+      if (!newName || newName === VIBE_ALL_GROUP_ID || newName === '全部滤镜') {
+        showToast('请输入有效的分组名称', 'error');
         return;
       }
       if (groupEditorMode === 'create') {
@@ -727,7 +737,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         saveConfig('references', true);
         renderStudioExtras(containerEl, { showToast });
         showToast(`已新建分组「${newName}」`, 'success');
-      } else if (groupEditorMode === 'rename') {
+      } else if (groupEditorMode === 'rename' && !isAllMode && activeGroup) {
         if (newName === activeGroupId) {
           groupEditorMode = '';
           renderStudioExtras(containerEl, { showToast });
@@ -748,10 +758,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     });
 
     containerEl.querySelector('#hm-vg-del-confirm')?.addEventListener('click', () => {
-      if (groupNames.length <= 1) return;
+      if (isAllMode || groupNames.length <= 1) return;
       const oldName = activeGroupId;
       delete vibeGroups[oldName];
-      refCfg.activeVibeGroupId = Object.keys(vibeGroups)[0];
+      refCfg.activeVibeGroupId = VIBE_ALL_GROUP_ID;
       groupEditorMode = '';
       saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
@@ -759,6 +769,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     });
 
     containerEl.querySelector('#hm-vg-export')?.addEventListener('click', async () => {
+      if (isAllMode) return;
       try {
         await exportVibeGroupAsJson(activeGroupId, cfg);
         showToast(`已导出分组「${activeGroupId}」(.json)`, 'success');
@@ -768,6 +779,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     });
 
     containerEl.querySelector('#hm-vg-pick-toggle')?.addEventListener('click', () => {
+      if (isAllMode) return;
       groupPickerOpen = !groupPickerOpen;
       renderStudioExtras(containerEl, { showToast });
     });
@@ -786,63 +798,88 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     });
 
     containerEl.querySelector('#hm-vibe-all-on')?.addEventListener('click', () => {
-      activeGroup.items.forEach((it) => {
-        if (it) it.enabled = true;
-      });
+      if (isAllMode) {
+        library.forEach((f) => {
+          if (f) f.allEnabled = true;
+        });
+      } else if (activeGroup) {
+        activeGroup.items.forEach((it) => {
+          if (it) it.enabled = true;
+        });
+      }
       saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
-      showToast('已启用本组全部滤镜', 'success');
+      showToast(isAllMode ? '已启用全部滤镜' : '已启用本组全部滤镜', 'success');
     });
     containerEl.querySelector('#hm-vibe-all-off')?.addEventListener('click', () => {
-      activeGroup.items.forEach((it) => {
-        if (it) it.enabled = false;
-      });
+      if (isAllMode) {
+        library.forEach((f) => {
+          if (f) f.allEnabled = false;
+        });
+      } else if (activeGroup) {
+        activeGroup.items.forEach((it) => {
+          if (it) it.enabled = false;
+        });
+      }
       saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
-      showToast('已停用本组全部滤镜');
+      showToast(isAllMode ? '已停用全部滤镜' : '已停用本组全部滤镜');
     });
 
-    // 从滤镜库挑入 / 移出
-    containerEl.querySelectorAll('[data-pick-id]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const vibeId = btn.dataset.pickId;
-        if (!vibeId) return;
-        if (activeGroupIdsSet.has(vibeId)) {
-          removeVibeFromGroup(activeGroupId, vibeId, cfg);
-        } else {
-          addVibeToGroup(activeGroupId, vibeId, cfg);
-          refCfg.vibeEnabled = true;
-        }
-        saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
+    // 从滤镜库挑入 / 移出（仅自定义分组）
+    if (!isAllMode) {
+      containerEl.querySelectorAll('[data-pick-id]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const vibeId = btn.dataset.pickId;
+          if (!vibeId) return;
+          if (activeGroupIdsSet.has(vibeId)) {
+            removeVibeFromGroup(activeGroupId, vibeId, cfg);
+          } else {
+            addVibeToGroup(activeGroupId, vibeId, cfg);
+            refCfg.vibeEnabled = true;
+          }
+          saveConfig('references', true);
+          renderStudioExtras(containerEl, { showToast });
+        });
       });
-    });
+    }
 
-    // 分组内单条滤镜的开关、强度与移出
+    // 卡片开关、强度与移出（同时兼容「全部滤镜」与自定义分组）
     containerEl.querySelectorAll('[data-gitem-id]').forEach((card) => {
       const vibeId = card.dataset.gitemId;
       const entry = groupEntries.find((e) => e.id === vibeId);
-      if (!entry || !entry._groupItem) return;
+      if (!entry) return;
 
       card.querySelector('.hm-gv-en')?.addEventListener('change', (e) => {
-        entry._groupItem.enabled = e.target.checked;
+        if (isAllMode) {
+          if (entry._filterRef) entry._filterRef.allEnabled = e.target.checked;
+        } else if (entry._groupItem) {
+          entry._groupItem.enabled = e.target.checked;
+        }
         saveConfig('references', true);
         renderStudioExtras(containerEl, { showToast });
       });
 
       card.querySelector('.hm-gv-str')?.addEventListener('input', (e) => {
-        entry._groupItem.strength = Number(e.target.value);
+        const val = Number(e.target.value);
+        if (isAllMode) {
+          if (entry._filterRef) entry._filterRef.defaultStrength = val;
+        } else if (entry._groupItem) {
+          entry._groupItem.strength = val;
+        }
         const valEl = card.querySelector('.hm-gv-str-val');
-        if (valEl) valEl.textContent = entry._groupItem.strength.toFixed(2);
+        if (valEl) valEl.textContent = val.toFixed(2);
         saveConfig('references');
       });
 
-      card.querySelector('.hm-gv-remove')?.addEventListener('click', () => {
-        removeVibeFromGroup(activeGroupId, vibeId, cfg);
-        saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
-        showToast(`已从「${activeGroupId}」移出（仍保留在滤镜库）`);
-      });
+      if (!isAllMode) {
+        card.querySelector('.hm-gv-remove')?.addEventListener('click', () => {
+          removeVibeFromGroup(activeGroupId, vibeId, cfg);
+          saveConfig('references', true);
+          renderStudioExtras(containerEl, { showToast });
+          showToast(`已从「${activeGroupId}」移出（仍保留在滤镜库）`);
+        });
+      }
     });
   } else {
     // ---------- 页签 2：滤镜库事件 ----------
@@ -911,30 +948,6 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         saveConfig('references');
       });
 
-      card.querySelector('.hm-lib-toggle-active')?.addEventListener('click', () => {
-        if (activeGroupIdsSet.has(vibeId)) {
-          removeVibeFromGroup(activeGroupId, vibeId, cfg);
-          saveConfig('references', true);
-          renderStudioExtras(containerEl, { showToast });
-          showToast(`已从「${activeGroupId}」移出`);
-        } else {
-          addVibeToGroup(activeGroupId, vibeId, cfg);
-          refCfg.vibeEnabled = true;
-          saveConfig('references', true);
-          renderStudioExtras(containerEl, { showToast });
-          showToast(`已加入分组「${activeGroupId}」`, 'success');
-        }
-      });
-
-      card.querySelector('.hm-lib-add-group')?.addEventListener('change', (e) => {
-        const targetGroupName = e.target.value;
-        if (!targetGroupName || !vibeGroups[targetGroupName]) return;
-        addVibeToGroup(targetGroupName, vibeId, cfg);
-        saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
-        showToast(`已加入分组「${targetGroupName}」`, 'success');
-      });
-
       card.querySelector('.hm-lib-encode')?.addEventListener('click', async (e) => {
         const btn = e.currentTarget;
         btn.disabled = true;
@@ -987,4 +1000,6 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       });
     });
   }
+
+  bindCollapsibleSections(containerEl);
 }
