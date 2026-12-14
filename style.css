@@ -39,13 +39,14 @@
   --hm-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* ==================== 极简悬浮球（纯图标、可拖拽、支持贴边吸附半隐藏，点击直开） ==================== */
+/* ==================== 极简调色盘悬浮球（圆形悬浮 / 半圆弧边贴边吸附，点击直开） ==================== */
 .hm-fab {
   position: fixed;
   z-index: 99980;
   width: 46px;
   height: 46px;
-  border-radius: 14px;
+  padding: 0;
+  border-radius: 999px;
   border: 1px solid var(--hm-border-strong);
   background: var(--hm-surface);
   color: var(--hm-accent);
@@ -54,25 +55,68 @@
   justify-content: center;
   cursor: pointer;
   touch-action: none;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34);
 }
 
 .hm-fab.is-dragging {
   cursor: grabbing;
+  border-radius: 999px;
 }
 
+/* 贴右边半圆形弧边吸附：顺滑弯弧贴合屏幕边缘，不突兀不占视野 */
 .hm-fab.is-docked.is-side-right {
-  transform: translateX(48%);
-  border-radius: 14px 0 0 14px;
+  border-radius: 999px 0 0 999px;
   border-right-width: 0;
-  padding-right: 14%;
+  padding-left: 3px;
+  box-shadow: -2px 0 10px rgba(0, 0, 0, 0.3), inset 1px 0 0 rgba(255, 255, 255, 0.1);
 }
 
+.hm-fab.is-docked.is-side-right::before,
+.hm-fab.is-docked.is-side-right::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+}
+
+.hm-fab.is-docked.is-side-right::before {
+  top: -8px;
+  background: radial-gradient(circle at 0 0, transparent 7.5px, var(--hm-surface) 8px);
+}
+
+.hm-fab.is-docked.is-side-right::after {
+  bottom: -8px;
+  background: radial-gradient(circle at 0 100%, transparent 7.5px, var(--hm-surface) 8px);
+}
+
+/* 贴左边半圆形弧边吸附 */
 .hm-fab.is-docked.is-side-left {
-  transform: translateX(-48%);
-  border-radius: 0 14px 14px 0;
+  border-radius: 0 999px 999px 0;
   border-left-width: 0;
-  padding-left: 14%;
+  padding-right: 3px;
+  box-shadow: 2px 0 10px rgba(0, 0, 0, 0.3), inset -1px 0 0 rgba(255, 255, 255, 0.1);
+}
+
+.hm-fab.is-docked.is-side-left::before,
+.hm-fab.is-docked.is-side-left::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+}
+
+.hm-fab.is-docked.is-side-left::before {
+  top: -8px;
+  background: radial-gradient(circle at 100% 0, transparent 7.5px, var(--hm-surface) 8px);
+}
+
+.hm-fab.is-docked.is-side-left::after {
+  bottom: -8px;
+  background: radial-gradient(circle at 100% 100%, transparent 7.5px, var(--hm-surface) 8px);
 }
 
 .hm-fab:hover:not(.is-dragging) {
@@ -2354,30 +2398,34 @@
 /* ==================== 画风预览条与预览整理弹窗 ==================== */
 .hm-style-preview-row {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 10px 0 8px;
-  padding: 9px 10px;
-  border-radius: var(--hm-radius-sm);
+  align-items: stretch;
+  gap: 14px;
+  margin: 10px 0 10px;
+  padding: 10px 12px;
+  border-radius: var(--hm-radius-md);
   background: var(--hm-surface-alt);
   border: 1px solid var(--hm-border);
 }
 
 .hm-style-preview-box {
-  width: 60px;
-  height: 76px;
-  border-radius: 8px;
+  width: 132px;
+  height: 176px;
+  border-radius: 10px;
   background: var(--hm-input-bg);
-  border: 1px solid var(--hm-border);
+  border: 1px solid var(--hm-border-strong);
   overflow: hidden;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--hm-text-muted);
   text-align: center;
-  padding: 4px;
+  padding: 6px;
+}
+
+.hm-style-preview-box.has-img {
+  padding: 0;
 }
 
 .hm-style-preview-box img {
@@ -2392,7 +2440,35 @@
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  justify-content: center;
+  gap: 8px;
+}
+
+.hm-style-preview-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--hm-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 420px) {
+  .hm-style-preview-row {
+    gap: 10px;
+    padding: 9px 10px;
+  }
+  .hm-style-preview-box {
+    width: 112px;
+    height: 150px;
+  }
+}
+
+@media (min-width: 768px) {
+  .hm-style-preview-box {
+    width: 156px;
+    height: 208px;
+  }
 }
 
 .hm-style-group-pills {

@@ -201,6 +201,7 @@ const SLOT_INLINE_CSS = `
 
 let scanIntervalId = null;
 let mutationObserver = null;
+let observedChatRoot = null;
 let scanDebounceTimer = null;
 let isScanningMessages = false;
 let scanRequestedWhileBusy = false;
@@ -214,6 +215,8 @@ const pregenTriggeredMd5 = new Set();
 const autoGenTriggeredMd5 = new Set();
 const autoExtProcessedMessages = new WeakSet();
 const slotStateByWrap = new WeakMap();
+const imgTapStateByImg = new WeakMap();
+const delegatedDocs = new WeakSet();
 
 function isStreamingNow() {
   return Date.now() < streamingUntil;
@@ -346,6 +349,67 @@ export function closeActiveImageMenu() {
   activePopMenu = null;
   activePopBackdrop = null;
   activePopAnchor = null;
+  // 兜底清理任何孤立残留的遮罩或快捷栏，绝不让透明层长期拦截页面点击
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll('.hm-pop-menu, .hm-pop-backdrop').forEach((n) => {
+      try {
+        n.remove();
+      } catch {
+        // 忽略
+      }
+    });
+  }
+}
+
+/**
+ * 同步重建/获取槽位状态（即使酒馆或第三方扩展通过 innerHTML 重写了 .mes_text，也能即时自愈）
+ */
+function getOrBuildSlotStateSync(wrapEl) {
+  if (!wrapEl) return null;
+  const existing = slotStateByWrap.get(wrapEl);
+  const frameEl = wrapEl.querySelector('.hm-img-frame');
+  const imgEl = frameEl ? frameEl.querySelector('img') : null;
+  if (existing && existing.imgEl === imgEl && existing.frameEl === frameEl) {
+    return existing;
+  }
+  const tag = wrapEl.dataset.hmTag || existing?.tag || '';
+  const md5Key = wrapEl.dataset.hmMd5 || existing?.md5Key || (tag ? computeTagMd5(tag) : '');
+  const state = {
+    wrapEl,
+    tag,
+    md5Key,
+    cached: existing?.cached || null,
+    imgEl,
+    frameEl,
+    pageBadgeEl: wrapEl.querySelector('.hm-img-page-badge'),
+    flashLeftEl: wrapEl.querySelector('.hm-img-tap-flash.is-left'),
+    flashRightEl: wrapEl.querySelector('.hm-img-tap-flash.is-right'),
+    flashTimer: null,
+    flipSeq: existing?.flipSeq || 0,
+  };
+  slotStateByWrap.set(wrapEl, state);
+  return state;
+}
+
+/**
+ * 异步确保槽位状态与缓存列表完整（用于 DOM 被酒馆重写/编辑取消后首次点击 ⋮ 或翻页时 0ms 自愈）
+ */
+async function ensureSlotState(wrapEl) {
+  const state = getOrBuildSlotStateSync(wrapEl);
+  if (!state) return null;
+  if (!state.cached && state.md5Key) {
+    const cached = await getCachedImageByTag(state.md5Key).catch(() => null);
+    if (cached) {
+      state.cached = cached;
+      if (state.pageBadgeEl && cached.total > 1) {
+        state.pageBadgeEl.textContent = `${cached.index + 1}/${cached.total}`;
+      }
+      if (cached.total > 1) {
+        prewarmAdjacentPages(cached.images, cached.index);
+      }
+    }
+  }
+  return state;
 }
 
 /**
@@ -396,7 +460,10 @@ function stopBubbleOnly(el) {
  * - 页码持久化走后台防抖写入，并顺手预热相邻页
  */
 async function flipSlotPageInPlace(wrapEl, delta) {
-  const state = slotStateByWrap.get(wrapEl);
+  let state = getOrBuildSlotStateSync(wrapEl);
+  if (!state?.cached) {
+    state = await ensureSlotState(wrapEl);
+  }
   if (!state || !state.cached || !Array.isArray(state.cached.images) || state.cached.images.length <= 1) {
     return null;
   }
@@ -707,8 +774,323 @@ function getEdgeZone(imgEl, clientX) {
   return 'center';
 }
 
+function getImgTapState(imgEl) {
+  let st = imgTapStateByImg.get(imgEl);
+  if (!st) {
+    st = { clickTimer: null, lastCenterTapAt: 0, lastDblRegenAt: 0 };
+    imgTapStateByImg.set(imgEl, st);
+  }
+  return st;
+}
+
+function fireSlotDblRegen(wrapEl, imgEl, tag, md5Key) {
+  const tap = getImgTapState(imgEl);
+  const now = Date.now();
+  if (now - tap.lastDblRegenAt < 450) return;
+  tap.lastDblRegenAt = now;
+  if (tap.clickTimer) {
+    clearTimeout(tap.clickTimer);
+    tap.clickTimer = null;
+  }
+  triggerSlotGenerate(wrapEl, tag, md5Key);
+}
+
+function isStandaloneChatImage(img) {
+  if (!img || img.tagName !== 'IMG') return false;
+  if (img.closest('.hm-slot-wrap, .avatar, .mesAvatarWrapper, .hm-panel-shell, #huimeng-root')) return false;
+  if (!img.closest('.mes_text')) return false;
+  if (img.classList.contains('avatar') || img.classList.contains('emoji')) return false;
+  const src = img.currentSrc || img.getAttribute('src') || '';
+  if (!src) return false;
+  if (img.complete && img.naturalWidth > 0 && img.naturalWidth < 90 && img.naturalHeight < 90) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 统一的文档级事件委托（挂在 document 与每个同源 iframe.contentDocument 上，每文档仅绑定一次）
+ * - 即使酒馆或第三方扩展通过 innerHTML 重写/克隆了 .mes_text，单击预览、双击重画、⋮ 快捷栏、左右翻页、折叠展开也永不失效
+ * - 同时监听酒馆的小铅笔编辑取消/保存与切页按钮，第一时间触发正文补扫恢复插图
+ */
+function ensureDocEventDelegation(doc) {
+  if (!doc || delegatedDocs.has(doc)) return;
+  delegatedDocs.add(doc);
+
+  // 防止按下 ⋮ 或折叠条时事件冒泡到底层图片
+  const onPressDown = (e) => {
+    const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+    if (!target || typeof target.closest !== 'function') return;
+    if (target.closest('.hm-img-kebab') || target.closest('.hm-collapse-pill')) {
+      e.stopPropagation();
+    }
+  };
+  doc.addEventListener('pointerdown', onPressDown, false);
+  doc.addEventListener('mousedown', onPressDown, false);
+  doc.addEventListener('touchstart', onPressDown, { passive: true });
+
+  doc.addEventListener(
+    'click',
+    (e) => {
+      const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (!target || typeof target.closest !== 'function') return;
+
+      // 1) 酒馆小铅笔编辑取消 / 完成 / 左右切换回复：立即解除流式标记并在酒馆重绘完 DOM 后补扫恢复图片
+      if (target.closest('.mes_edit_cancel, .mes_edit_done, .swipe_left, .swipe_right')) {
+        streamingUntil = 0;
+        closeActiveImageMenu();
+        scheduleScanGlobal(80, { forceRehydrate: true });
+        setTimeout(() => {
+          if (!isStreamingNow()) {
+            scanAllMessages({ forceRehydrate: true }).catch(() => {});
+          }
+        }, 380);
+        return;
+      }
+
+      // 2) 右上角 ⋮ 快捷操作按钮（绝不受 suppressImgClickUntil 阻断，DOM 重写后自动按 data-hm-* 自愈状态）
+      const kebabBtn = target.closest('.hm-slot-wrap .hm-img-kebab');
+      if (kebabBtn) {
+        const wrapEl = kebabBtn.closest('.hm-slot-wrap');
+        if (!wrapEl) return;
+        e.preventDefault();
+        e.stopPropagation();
+        suppressImgClickUntil = Date.now() + 360;
+        ensureSlotState(wrapEl)
+          .then((state) => {
+            if (!state || !kebabBtn.isConnected) return;
+            openImageActionMenu(kebabBtn, {
+              wrapEl,
+              tag: state.tag,
+              md5Key: state.md5Key,
+              cached: state.cached,
+            });
+          })
+          .catch(() => {});
+        return;
+      }
+
+      // 3) 折叠小条点击展开
+      const pill = target.closest('.hm-slot-wrap .hm-collapse-pill');
+      if (pill) {
+        const wrapEl = pill.closest('.hm-slot-wrap');
+        if (!wrapEl) return;
+        e.preventDefault();
+        e.stopPropagation();
+        wrapEl.dataset.hmCollapsed = 'false';
+        const tag = wrapEl.dataset.hmTag || '';
+        const md5Key = wrapEl.dataset.hmMd5 || computeTagMd5(tag);
+        getCachedImageByTag(md5Key)
+          .then((cached) => {
+            if (wrapEl.isConnected) {
+              renderSlotContent(wrapEl, tag, md5Key, cached);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      // 4) 副 AI 配图按钮
+      const extBtn = target.closest('.hm-ext-bar .hm-gen-btn');
+      if (extBtn) {
+        const mesEl = extBtn.closest('.mes_text');
+        if (!mesEl) return;
+        e.preventDefault();
+        e.stopPropagation();
+        runExternalAssistantForMessage(mesEl, extBtn);
+        return;
+      }
+
+      // 5) 绘梦槽位内的图片本体（左右 20% 极速翻页 / 手机双击重画 / 单击打开控制台）
+      const slotImg = target.closest('.hm-slot-wrap .hm-img-frame img');
+      if (slotImg) {
+        if (Date.now() < suppressImgClickUntil) return;
+        if (isPopMenuOpen()) {
+          closeActiveImageMenu();
+          return;
+        }
+        const wrapEl = slotImg.closest('.hm-slot-wrap');
+        if (!wrapEl) return;
+        const slotState = getOrBuildSlotStateSync(wrapEl);
+        if (!slotState) return;
+        const tap = getImgTapState(slotImg);
+
+        // 判断是否处于多图左右 20% 翻页区（即便刚被酒馆重写 DOM，仍可通过页码角标识别多图）
+        const hasMultiPages =
+          (slotState.cached && slotState.cached.total > 1) ||
+          Boolean(slotState.pageBadgeEl);
+
+        if (hasMultiPages) {
+          const zone = getEdgeZone(slotImg, e.clientX);
+          if (zone === 'left' || zone === 'right') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (tap.clickTimer) {
+              clearTimeout(tap.clickTimer);
+              tap.clickTimer = null;
+            }
+            tap.lastCenterTapAt = 0;
+            flashSlotEdge(slotState, zone);
+            flipSlotPageInPlace(wrapEl, zone === 'left' ? -1 : 1);
+            return;
+          }
+        }
+
+        const latestCfg = getConfig();
+        const now = Date.now();
+
+        // 兼容手机触屏端双击（部分移动浏览器双击仅触发两次快速 click 而不派发 dblclick）
+        if (latestCfg.general.dblClickRegen && now - tap.lastCenterTapAt <= 280) {
+          tap.lastCenterTapAt = 0;
+          e.preventDefault();
+          e.stopPropagation();
+          fireSlotDblRegen(wrapEl, slotImg, slotState.tag, slotState.md5Key);
+          return;
+        }
+        tap.lastCenterTapAt = now;
+
+        if (!latestCfg.general.clickToPreview) return;
+        if (tap.clickTimer) clearTimeout(tap.clickTimer);
+        const delay = latestCfg.general.dblClickRegen ? 230 : 0;
+        tap.clickTimer = setTimeout(async () => {
+          tap.clickTimer = null;
+          if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
+          const st = await ensureSlotState(wrapEl).catch(() => slotState);
+          const cur = st?.cached;
+          if (typeof onPreviewRequest === 'function') {
+            onPreviewRequest({
+              src: cur?.src || slotImg.currentSrc || slotImg.src || '',
+              rawTag: st?.tag || wrapEl.dataset.hmTag || '',
+              md5: st?.md5Key || wrapEl.dataset.hmMd5 || '',
+              entry: cur?.entry || null,
+              index: cur?.index ?? 0,
+              total: cur?.total ?? 1,
+              slotEl: wrapEl,
+            });
+          }
+        }, delay);
+        return;
+      }
+
+      // 6) 独立老图（未包在 .hm-slot-wrap 内的 Markdown / 旧版插件图片）
+      if (isStandaloneChatImage(target)) {
+        if (Date.now() < suppressImgClickUntil) return;
+        if (isPopMenuOpen()) {
+          closeActiveImageMenu();
+          return;
+        }
+        const latestCfg = getConfig();
+        if (!latestCfg.general.clickToPreview) return;
+        e.stopPropagation();
+        const tap = getImgTapState(target);
+        if (tap.clickTimer) clearTimeout(tap.clickTimer);
+        const delay = latestCfg.general.dblClickRegen ? 230 : 0;
+        tap.clickTimer = setTimeout(async () => {
+          tap.clickTimer = null;
+          if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
+          const currentSrc = target.currentSrc || target.src || '';
+          const hit = await findCachedEntryBySrc(currentSrc).catch(() => null);
+          const fallbackTag =
+            hit?.rawTag ||
+            target.dataset.tag ||
+            target.getAttribute('data-tag') ||
+            target.getAttribute('data-prompt') ||
+            '';
+          if (typeof onPreviewRequest === 'function') {
+            onPreviewRequest({
+              src: currentSrc,
+              rawTag: fallbackTag,
+              md5: hit?.md5 || '',
+              entry: hit || null,
+              index: hit?.index ?? 0,
+              total: hit?.total ?? 1,
+            });
+          }
+        }, delay);
+      }
+    },
+    false
+  );
+
+  doc.addEventListener(
+    'dblclick',
+    async (e) => {
+      const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (!target || typeof target.closest !== 'function') return;
+
+      // 1) 绘梦槽位内图片双击重画（左右 20% 多图翻页区跳过）
+      const slotImg = target.closest('.hm-slot-wrap .hm-img-frame img');
+      if (slotImg) {
+        if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
+        const wrapEl = slotImg.closest('.hm-slot-wrap');
+        if (!wrapEl) return;
+        const slotState = getOrBuildSlotStateSync(wrapEl);
+        if (!slotState) return;
+        const hasMultiPages =
+          (slotState.cached && slotState.cached.total > 1) ||
+          Boolean(slotState.pageBadgeEl);
+        if (hasMultiPages) {
+          const zone = getEdgeZone(slotImg, e.clientX);
+          if (zone === 'left' || zone === 'right') {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+        }
+        const latestCfg = getConfig();
+        if (!latestCfg.general.dblClickRegen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const tap = getImgTapState(slotImg);
+        tap.lastCenterTapAt = 0;
+        fireSlotDblRegen(wrapEl, slotImg, slotState.tag, slotState.md5Key);
+        return;
+      }
+
+      // 2) 独立老图双击重画
+      if (isStandaloneChatImage(target)) {
+        if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
+        const latestCfg = getConfig();
+        if (!latestCfg.general.dblClickRegen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const tap = getImgTapState(target);
+        if (tap.clickTimer) {
+          clearTimeout(tap.clickTimer);
+          tap.clickTimer = null;
+        }
+        const currentSrc = target.currentSrc || target.src || '';
+        const hit = await findCachedEntryBySrc(currentSrc).catch(() => null);
+        const foundTag =
+          hit?.rawTag ||
+          target.dataset.tag ||
+          target.getAttribute('data-tag') ||
+          target.getAttribute('data-prompt') ||
+          '';
+        if (!foundTag) {
+          notify('这张老图没有关联到生图 Tag，请单击打开控制台查看原图参数后再重画', 'info');
+          return;
+        }
+        try {
+          notify('正在按原 Tag 重新绘制...', 'info');
+          const mesText = (target.closest('.mes_text')?.innerText || '').trim();
+          const res = await generateImageWithNovelAI(foundTag, { messageText: mesText });
+          if (res?.src) {
+            target.src = res.src;
+            notify(`重绘完成（耗时 ${res.durationSec} 秒）`, 'success');
+          }
+        } catch (err) {
+          notify(err?.message || '重绘失败', 'error');
+        }
+      }
+    },
+    false
+  );
+}
+
 function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   const doc = wrapEl.ownerDocument || document;
+  ensureDocEventDelegation(doc);
   const cfg = getConfig();
   applyDisplayPrefsToSlot(wrapEl, cfg);
 
@@ -728,7 +1110,7 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     return;
   }
 
-  // 折叠态：仅显示一条精致的折叠小条，点击即展开
+  // 折叠态：仅显示一条精致的折叠小条，点击即展开（由文档级事件委托处理）
   const collapsed = wrapEl.dataset.hmCollapsed === 'true';
   if (collapsed) {
     slotStateByWrap.delete(wrapEl);
@@ -737,15 +1119,11 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     pill.className = 'hm-collapse-pill';
     pill.textContent =
       cached.total > 1 ? `已折叠图片（${cached.total} 张）· 点击展开` : '已折叠图片 · 点击展开';
-    pill.addEventListener('click', () => {
-      wrapEl.dataset.hmCollapsed = 'false';
-      renderSlotContent(wrapEl, tag, md5Key, cached, options);
-    });
     card.appendChild(pill);
     return;
   }
 
-  // 展开态：干净图片本体 + 右上角悬浮 ⋮ 按钮（多图时左上角迷你页码，轻点左/右 20% 边缘原地零抖动翻页）
+  // 展开态：干净图片本体 + 右上角悬浮 ⋮ 按钮（交互全部走文档级事件委托，DOM 重写也绝不失灵）
   const frame = doc.createElement('div');
   frame.className = 'hm-img-frame';
 
@@ -774,114 +1152,12 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
     setTimeout(() => prewarmAdjacentPages(cached.images, cached.index), 60);
   }
 
-  // 多图：轻点最左侧 20% 上一页、最右侧 20% 下一页；点击中间 60% 打开单张控制台，双击中间 60% 重画
-  let clickTimer = null;
-  let lastCenterTapAt = 0;
-  let lastDblRegenAt = 0;
-
-  const fireDblRegen = () => {
-    const now = Date.now();
-    if (now - lastDblRegenAt < 450) return;
-    lastDblRegenAt = now;
-    if (clickTimer) {
-      clearTimeout(clickTimer);
-      clickTimer = null;
-    }
-    triggerSlotGenerate(wrapEl, tag, md5Key);
-  };
-
-  img.addEventListener('click', (e) => {
-    if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
-
-    if (slotState.cached && slotState.cached.total > 1) {
-      const zone = getEdgeZone(img, e.clientX);
-      if (zone === 'left' || zone === 'right') {
-        e.preventDefault();
-        e.stopPropagation();
-        if (clickTimer) {
-          clearTimeout(clickTimer);
-          clickTimer = null;
-        }
-        lastCenterTapAt = 0;
-        flashSlotEdge(slotState, zone);
-        flipSlotPageInPlace(wrapEl, zone === 'left' ? -1 : 1);
-        return;
-      }
-    }
-
-    const latestCfg = getConfig();
-    const now = Date.now();
-
-    // 兼容手机触屏端双击（部分移动浏览器双击仅触发两次快速 click 而不派发 dblclick）
-    if (latestCfg.general.dblClickRegen && now - lastCenterTapAt <= 280) {
-      lastCenterTapAt = 0;
-      e.preventDefault();
-      e.stopPropagation();
-      fireDblRegen();
-      return;
-    }
-    lastCenterTapAt = now;
-
-    if (!latestCfg.general.clickToPreview) return;
-    if (clickTimer) clearTimeout(clickTimer);
-    const delay = latestCfg.general.dblClickRegen ? 230 : 0;
-    clickTimer = setTimeout(() => {
-      clickTimer = null;
-      if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
-      const cur = slotState.cached;
-      if (typeof onPreviewRequest === 'function' && cur) {
-        onPreviewRequest({
-          src: cur.src,
-          rawTag: tag,
-          md5: md5Key,
-          entry: cur.entry,
-          index: cur.index,
-          total: cur.total,
-          slotEl: wrapEl,
-        });
-      }
-    }, delay);
-  });
-
-  img.addEventListener('dblclick', (e) => {
-    if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
-
-    // 多图左右 20% 翻页区屏蔽双击重画，方便用户连续快点翻页
-    if (slotState.cached && slotState.cached.total > 1) {
-      const zone = getEdgeZone(img, e.clientX);
-      if (zone === 'left' || zone === 'right') {
-        e.preventDefault();
-        e.stopPropagation();
-        return;
-      }
-    }
-
-    const latestCfg = getConfig();
-    if (!latestCfg.general.dblClickRegen) return;
-    e.preventDefault();
-    e.stopPropagation();
-    lastCenterTapAt = 0;
-    fireDblRegen();
-  });
-
   const kebabBtn = doc.createElement('button');
   kebabBtn.type = 'button';
   kebabBtn.className = 'hm-img-kebab';
   kebabBtn.title = '图片操作';
   kebabBtn.setAttribute('aria-label', '图片快捷操作栏');
   kebabBtn.textContent = '⋮';
-  ['pointerdown', 'mousedown', 'touchstart'].forEach((evt) => {
-    kebabBtn.addEventListener(evt, (e) => {
-      e.stopPropagation();
-      suppressImgClickUntil = Date.now() + 500;
-    });
-  });
-  kebabBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    suppressImgClickUntil = Date.now() + 500;
-    openImageActionMenu(kebabBtn, { wrapEl, tag, md5Key, cached: slotState.cached });
-  });
 
   frame.append(img, kebabBtn);
 
@@ -926,8 +1202,10 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
 }
 
 async function triggerSlotGenerate(wrapEl, tag, md5Key) {
-  // 优先用内存里的现有缓存立刻渲染“正在重绘...”反馈，杜绝点击/双击后假死无反应
-  const memExisting = slotStateByWrap.get(wrapEl)?.cached || null;
+  // 优先用内存里的现有缓存立刻渲染“正在重绘...”反馈（若 DOM 曾被重写则从缓存索引自愈，不闪白）
+  const memExisting =
+    slotStateByWrap.get(wrapEl)?.cached ||
+    (md5Key ? await getCachedImageByTag(md5Key).catch(() => null) : null);
   if (memExisting) {
     renderSlotContent(wrapEl, tag, md5Key, memExisting, { loading: true });
   } else {
@@ -1014,40 +1292,7 @@ function triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement) {
     });
 }
 
-/**
- * 扫描单个容器元素内的 startTag ... endTag：
- * - 已有缓存图：直接替换为干净图片槽位
- * - 尚无缓存图：保留原始文本不动（绝不插入「生成插图」条），若开启自动画图则在后台静默生成，出图后再一步到位替换
- */
-export async function scanElementForImageTags(rootElement, { forceRehydrate = false } = {}) {
-  const cfg = getConfig();
-  if (!cfg.general.enabled || !rootElement) return 0;
-  const startTag = cfg.general.startTag;
-  const pattern = buildTagPattern(cfg);
-  if (!pattern || !startTag) return 0;
-
-  const doc = rootElement.ownerDocument || document;
-  injectSlotStyleToDoc(doc);
-
-  // 仅对尚未水合（或显式要求重刷）的槽位执行 hydrateSlot
-  const existingSlots = rootElement.querySelectorAll('.hm-slot-wrap');
-  for (const slot of existingSlots) {
-    const needsHydrate =
-      forceRehydrate
-        ? !slot.querySelector('img')
-        : slot.dataset.hmHydrated !== '1' && !slot.querySelector('img');
-    if (needsHydrate && !slot.dataset.hmRefreshing) {
-      slot.dataset.hmRefreshing = '1';
-      hydrateSlot(slot).finally(() => {
-        delete slot.dataset.hmRefreshing;
-      });
-    }
-  }
-
-  // O(1) 快速短路：若容器纯文本里根本不含 startTag，跳过昂贵的 TreeWalker 全量遍历
-  const rawTextFast = rootElement.textContent || '';
-  if (!rawTextFast.includes(startTag)) return 0;
-
+function buildDomTextMap(rootElement, doc) {
   const walker = doc.createTreeWalker(rootElement, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
       const parent = node.parentElement;
@@ -1076,97 +1321,381 @@ export async function scanElementForImageTags(rootElement, { forceRehydrate = fa
     logicalText += text;
     nodeInfos.push({ node, start, end: logicalText.length });
   }
+  return { nodeInfos, logicalText };
+}
 
-  if (!logicalText.includes(cfg.general.startTag)) return 0;
-
-  // 同层防误抓：跳过思考链与状态栏等受保护区块区间
-  const protectedRanges = findProtectedTagRanges(logicalText, cfg);
-  const isInsideProtected = (startIdx, endIdx) =>
-    protectedRanges.some((r) => startIdx >= r.start && endIdx <= r.end);
-
-  const matches = [];
-  let m;
-  while ((m = pattern.exec(logicalText)) !== null) {
-    const startIndex = m.index;
-    const endIndex = m.index + m[0].length;
-    if (isInsideProtected(startIndex, endIndex)) continue;
-    matches.push({
-      content: m[1],
-      startIndex,
-      endIndex,
-    });
+/**
+ * 构建忽略空白与 Markdown 修饰符（* _ ~ `）的规范化字符串及原索引映射，
+ * 用于在 Showdown 把 ### 变成 <h2>#</h2> 或把 _ 吃成 <em> 后仍能精准定位 DOM 中的原始 Tag 区间
+ */
+function buildNormalizedIndexMap(text) {
+  const chars = [];
+  const origIndices = [];
+  for (let i = 0; i < text.length; i++) {
+    let ch = text[i];
+    if (/\s/.test(ch)) continue;
+    if (ch === '*' || ch === '_' || ch === '~' || ch === '`') continue;
+    if (ch === '，') ch = ',';
+    else if (ch === '；') ch = ';';
+    else if (ch === '：') ch = ':';
+    else if (ch === '《') ch = '<';
+    else if (ch === '》') ch = '>';
+    else if (ch === '“' || ch === '”') ch = '"';
+    else if (ch === '‘' || ch === '’') ch = "'";
+    chars.push(ch);
+    origIndices.push(i);
   }
-  if (matches.length === 0) return 0;
+  return { norm: chars.join(''), origIndices };
+}
 
-  // 先查询每个匹配项的缓存状态（全部走内存索引 0ms），仅对已有缓存图的项执行 DOM 替换
-  const resolvedMatches = [];
-  for (const info of matches) {
-    const normalizedTag = normalizeTagForKey(info.content);
+function isMarkdownHashHeadingNode(node) {
+  if (!node) return false;
+  const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!el) return false;
+  const heading = el.closest?.('h1, h2, h3, h4, h5, h6');
+  if (!heading) return false;
+  const txt = (heading.textContent || '').trim();
+  return txt === '' || /^#{1,6}$/.test(txt);
+}
+
+function cleanupEmptyAncestorBlocks(candidates, stopRoot) {
+  const seen = new Set();
+  for (const el of candidates) {
+    let cur = el;
+    while (cur && cur !== stopRoot && cur.nodeType === Node.ELEMENT_NODE) {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      const tag = cur.tagName;
+      if (!/^(P|H1|H2|H3|H4|H5|H6|SPAN|EM|STRONG|DIV)$/.test(tag)) break;
+      if (cur.classList?.contains('hm-slot-wrap') || cur.querySelector?.('.hm-slot-wrap, img, video, iframe')) {
+        break;
+      }
+      const hasText = Boolean((cur.textContent || '').trim());
+      if (!hasText) {
+        const nextParent = cur.parentElement;
+        cur.remove();
+        cur = nextParent;
+      } else {
+        break;
+      }
+    }
+  }
+}
+
+function insertSlotAtLogicalRange(doc, rootElement, nodeInfos, startIndex, endIndex, normalizedTag, md5Key, cached, cfg) {
+  const touched = nodeInfos.filter((n) => startIndex < n.end && endIndex > n.start);
+  if (touched.length === 0) return false;
+
+  const first = touched[0];
+  const last = touched[touched.length - 1];
+  if (!first.node.isConnected || !last.node.isConnected) return false;
+
+  const parentCandidates = [first.node.parentElement, last.node.parentElement].filter(Boolean);
+  const range = doc.createRange();
+
+  try {
+    if (first.node.nodeType === Node.TEXT_NODE) {
+      const sOff = startIndex - first.start;
+      if (sOff < 0 || sOff > first.node.textContent.length) return false;
+      range.setStart(first.node, sOff);
+    } else {
+      range.setStartBefore(first.node);
+    }
+
+    if (last.node.nodeType === Node.TEXT_NODE) {
+      const eOff = endIndex - last.start;
+      if (eOff < 0 || eOff > last.node.textContent.length) return false;
+      range.setEnd(last.node, eOff);
+    } else {
+      range.setEndAfter(last.node);
+    }
+  } catch {
+    return false;
+  }
+
+  range.deleteContents();
+
+  const wrap = doc.createElement('div');
+  wrap.className = 'hm-slot-wrap';
+  wrap.dataset.hmTag = normalizedTag;
+  wrap.dataset.hmMd5 = md5Key;
+  wrap.dataset.hmHydrated = '1';
+  wrap.dataset.hmCollapsed = cfg.general.collapseByDefault ? 'true' : 'false';
+  applyDisplayPrefsToSlot(wrap, cfg);
+
+  const card = doc.createElement('div');
+  card.className = 'hm-slot-card';
+  card.dataset.scale = String(cfg.general.imageScale || '100');
+  wrap.appendChild(card);
+
+  range.insertNode(wrap);
+  cleanupEmptyAncestorBlocks(parentCandidates, rootElement);
+  renderSlotContent(wrap, normalizedTag, md5Key, cached);
+  return true;
+}
+
+/**
+ * 原文辅助兜底渲染：
+ * 当酒馆 Markdown（Showdown）把独立行 ### 转成 <h2>#</h2> 或把下划线吃成 <em> 时（常见于小铅笔编辑取消后或空行 ### 场景），
+ * 直接读取 ctx.chat[mesId].mes 中的原始无损 Tag，反查 DOM 中对应的文本区间并连同残留的 <h2>#</h2> 一并替换为图片槽位。
+ */
+async function recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg) {
+  const mesRoot = rootElement.closest?.('.mes');
+  const mesIdStr = mesRoot?.getAttribute?.('mesid');
+  if (mesIdStr === null || mesIdStr === undefined || mesIdStr === '') return 0;
+  const mesId = Number(mesIdStr);
+  if (!Number.isFinite(mesId)) return 0;
+
+  const ctx = getStContext();
+  const rawMes = Array.isArray(ctx.chat) ? ctx.chat[mesId]?.mes : '';
+  const startTag = cfg.general.startTag;
+  const endTag = cfg.general.endTag;
+  if (!rawMes || typeof rawMes !== 'string' || !startTag || !endTag) return 0;
+  if (!rawMes.includes(startTag)) return 0;
+
+  const safeRaw = stripProtectedTagBlocks(rawMes, cfg);
+  const pattern = buildTagPattern(cfg);
+  if (!pattern) return 0;
+
+  const rawMatches = [];
+  let m;
+  while ((m = pattern.exec(safeRaw)) !== null) {
+    const rawContent = m[1] || '';
+    const normalizedTag = normalizeTagForKey(rawContent);
     if (!normalizedTag) continue;
     const md5Key = computeTagMd5(normalizedTag);
-    const cached = await getCachedImageByTag(md5Key);
-    resolvedMatches.push({ info, normalizedTag, md5Key, cached });
+    if (rootElement.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`)) continue;
+    rawMatches.push({ rawContent, normalizedTag, md5Key });
+  }
+  if (rawMatches.length === 0) return 0;
+
+  let replaced = 0;
+
+  for (const item of rawMatches) {
+    const cached = await getCachedImageByTag(item.md5Key);
+    if (!cached || !cached.src) {
+      if (cfg.general.autoGenerate) {
+        triggerBackgroundAutoGenerate(item.normalizedTag, item.md5Key, rootElement);
+      }
+      continue;
+    }
+
+    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
+    if (!logicalText.trim()) continue;
+
+    const domMap = buildNormalizedIndexMap(logicalText);
+    const substitutedRaw = ctx.substituteParams(item.rawContent);
+    const tagMap = buildNormalizedIndexMap(substitutedRaw);
+    if (!tagMap.norm || tagMap.norm.length < 6) continue;
+
+    let normStart = domMap.norm.indexOf(tagMap.norm);
+    let normEnd = normStart !== -1 ? normStart + tagMap.norm.length : -1;
+
+    // 兜底：若中间有字符被 Markdown 替换，用首尾锚点精准定界
+    if (normStart === -1 && tagMap.norm.length >= 24) {
+      const headLen = Math.min(32, Math.floor(tagMap.norm.length / 2));
+      const tailLen = Math.min(28, Math.floor(tagMap.norm.length / 2));
+      const headAnchor = tagMap.norm.slice(0, headLen);
+      const tailAnchor = tagMap.norm.slice(-tailLen);
+      const hIdx = domMap.norm.indexOf(headAnchor);
+      if (hIdx !== -1) {
+        const tIdx = domMap.norm.indexOf(tailAnchor, hIdx + headLen);
+        const maxSpan = Math.max(tagMap.norm.length * 1.6 + 80, 400);
+        if (tIdx !== -1 && tIdx - hIdx <= maxSpan) {
+          normStart = hIdx;
+          normEnd = tIdx + tailLen;
+        }
+      }
+    }
+
+    if (normStart === -1 || normEnd <= normStart) continue;
+
+    let origStart = domMap.origIndices[normStart];
+    let origEnd = domMap.origIndices[normEnd - 1] + 1;
+
+    // 向前吞并紧邻的 startTag 文本或被 Showdown 转成 <h2>#</h2> 的开标签
+    const beforeSlice = logicalText.slice(Math.max(0, origStart - startTag.length - 16), origStart);
+    const trimmedBefore = beforeSlice.replace(/\s+$/, '');
+    if (trimmedBefore.endsWith(startTag)) {
+      const dropLen = beforeSlice.length - (trimmedBefore.length - startTag.length);
+      origStart -= dropLen;
+    } else if (startTag.includes('#')) {
+      const firstTouchedIdx = nodeInfos.findIndex((n) => origStart < n.end && origEnd > n.start);
+      for (let k = firstTouchedIdx - 1; k >= 0; k--) {
+        const prev = nodeInfos[k];
+        if (prev.node.nodeType === Node.TEXT_NODE && !(prev.node.textContent || '').trim()) {
+          continue;
+        }
+        if (prev.node.nodeType === Node.ELEMENT_NODE && prev.node.tagName === 'BR') {
+          continue;
+        }
+        if (isMarkdownHashHeadingNode(prev.node)) {
+          origStart = prev.start;
+        }
+        break;
+      }
+    }
+
+    // 向后吞并紧邻的 endTag 文本或被 Showdown 转成 <h2>#</h2> / 孤立 # 的闭标签
+    const afterSlice = logicalText.slice(origEnd, Math.min(logicalText.length, origEnd + endTag.length + 16));
+    const leadWsLen = (afterSlice.match(/^\s*/) || [''])[0].length;
+    if (afterSlice.slice(leadWsLen).startsWith(endTag)) {
+      origEnd += leadWsLen + endTag.length;
+    } else if (endTag.includes('#')) {
+      const lastTouchedIdx = (() => {
+        let idx = -1;
+        for (let k = 0; k < nodeInfos.length; k++) {
+          if (origStart < nodeInfos[k].end && origEnd > nodeInfos[k].start) idx = k;
+        }
+        return idx;
+      })();
+      for (let k = lastTouchedIdx + 1; k < nodeInfos.length; k++) {
+        const next = nodeInfos[k];
+        if (next.node.nodeType === Node.TEXT_NODE && !(next.node.textContent || '').trim()) {
+          continue;
+        }
+        if (next.node.nodeType === Node.ELEMENT_NODE && next.node.tagName === 'BR') {
+          continue;
+        }
+        if (isMarkdownHashHeadingNode(next.node)) {
+          origEnd = next.end;
+        }
+        break;
+      }
+    }
+
+    if (
+      insertSlotAtLogicalRange(
+        doc,
+        rootElement,
+        nodeInfos,
+        origStart,
+        origEnd,
+        item.normalizedTag,
+        item.md5Key,
+        cached,
+        cfg
+      )
+    ) {
+      replaced++;
+    }
+  }
+
+  return replaced;
+}
+
+/**
+ * 扫描单个容器元素内的 startTag ... endTag：
+ * - 已有缓存图：直接替换为干净图片槽位
+ * - 尚无缓存图：保留原始文本不动（绝不插入「生成插图」条），若开启自动画图则在后台静默生成，出图后再一步到位替换
+ * - 自动对被酒馆 Markdown 吃掉 ###（如变成 <h2>#</h2>）或编辑取消后的楼层做原文兜底恢复
+ */
+export async function scanElementForImageTags(rootElement, { forceRehydrate = false } = {}) {
+  const cfg = getConfig();
+  if (!cfg.general.enabled || !rootElement) return 0;
+  const startTag = cfg.general.startTag;
+  const pattern = buildTagPattern(cfg);
+  if (!pattern || !startTag) return 0;
+
+  const doc = rootElement.ownerDocument || document;
+  injectSlotStyleToDoc(doc);
+  ensureDocEventDelegation(doc);
+
+  // 检查已有槽位：未水合则水合；若因酒馆重写 innerHTML 丢失内存状态则无感自愈
+  const existingSlots = rootElement.querySelectorAll('.hm-slot-wrap');
+  for (const slot of existingSlots) {
+    const imgEl = slot.querySelector('.hm-img-frame img');
+    const isCollapsed = slot.dataset.hmCollapsed === 'true';
+    const needsHydrate =
+      forceRehydrate
+        ? !imgEl && !isCollapsed
+        : slot.dataset.hmHydrated !== '1' && !imgEl && !isCollapsed;
+
+    if (needsHydrate && !slot.dataset.hmRefreshing) {
+      slot.dataset.hmRefreshing = '1';
+      hydrateSlot(slot).finally(() => {
+        delete slot.dataset.hmRefreshing;
+      });
+    } else if (imgEl && !slotStateByWrap.has(slot)) {
+      // 无感恢复内存 slotState（DOM 被酒馆克隆/重写时确保翻页、⋮ 菜单立刻可用）
+      ensureSlotState(slot).then((st) => {
+        if (st?.cached?.src && imgEl.isConnected && imgEl.complete && imgEl.naturalWidth === 0) {
+          imgEl.src = st.cached.src;
+        }
+      }).catch(() => {});
+    }
   }
 
   let replacedCount = 0;
 
-  for (let i = resolvedMatches.length - 1; i >= 0; i--) {
-    const { info, normalizedTag, md5Key, cached } = resolvedMatches[i];
+  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（O(1) 快速短路）
+  const rawTextFast = rootElement.textContent || '';
+  if (rawTextFast.includes(startTag)) {
+    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
+    if (logicalText.includes(startTag)) {
+      // 同层防误抓：跳过思考链与状态栏等受保护区块区间
+      const protectedRanges = findProtectedTagRanges(logicalText, cfg);
+      const isInsideProtected = (startIdx, endIdx) =>
+        protectedRanges.some((r) => startIdx >= r.start && endIdx <= r.end);
 
-    // 尚无缓存图：保留原始代码不动，绝不插入「生成插图」条；开启自动画图则在后台静默生图
-    if (!cached || !cached.src) {
-      if (cfg.general.autoGenerate) {
-        triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement);
+      const matches = [];
+      let m;
+      while ((m = pattern.exec(logicalText)) !== null) {
+        const startIndex = m.index;
+        const endIndex = m.index + m[0].length;
+        if (isInsideProtected(startIndex, endIndex)) continue;
+        matches.push({
+          content: m[1],
+          startIndex,
+          endIndex,
+        });
       }
-      continue;
+
+      if (matches.length > 0) {
+        // 先查询每个匹配项的缓存状态（全部走内存索引 0ms），仅对已有缓存图的项执行 DOM 替换
+        const resolvedMatches = [];
+        for (const info of matches) {
+          const normalizedTag = normalizeTagForKey(info.content);
+          if (!normalizedTag) continue;
+          const md5Key = computeTagMd5(normalizedTag);
+          const cached = await getCachedImageByTag(md5Key);
+          resolvedMatches.push({ info, normalizedTag, md5Key, cached });
+        }
+
+        for (let i = resolvedMatches.length - 1; i >= 0; i--) {
+          const { info, normalizedTag, md5Key, cached } = resolvedMatches[i];
+
+          // 尚无缓存图：保留原始代码不动，绝不插入「生成插图」条；开启自动画图则在后台静默生图
+          if (!cached || !cached.src) {
+            if (cfg.general.autoGenerate) {
+              triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement);
+            }
+            continue;
+          }
+
+          if (
+            insertSlotAtLogicalRange(
+              doc,
+              rootElement,
+              nodeInfos,
+              info.startIndex,
+              info.endIndex,
+              normalizedTag,
+              md5Key,
+              cached,
+              cfg
+            )
+          ) {
+            replacedCount++;
+          }
+        }
+      }
     }
+  }
 
-    const touched = nodeInfos.filter((n) => info.startIndex < n.end && info.endIndex > n.start);
-    if (touched.length === 0) continue;
-
-    const first = touched[0];
-    const last = touched[touched.length - 1];
-    if (!first.node.isConnected || !last.node.isConnected) continue;
-    const range = doc.createRange();
-
-    try {
-      if (first.node.nodeType === Node.TEXT_NODE) {
-        const sOff = info.startIndex - first.start;
-        if (sOff < 0 || sOff > first.node.textContent.length) continue;
-        range.setStart(first.node, sOff);
-      } else {
-        range.setStartBefore(first.node);
-      }
-
-      if (last.node.nodeType === Node.TEXT_NODE) {
-        const eOff = info.endIndex - last.start;
-        if (eOff < 0 || eOff > last.node.textContent.length) continue;
-        range.setEnd(last.node, eOff);
-      } else {
-        range.setEndAfter(last.node);
-      }
-    } catch {
-      continue;
-    }
-
-    range.deleteContents();
-
-    const wrap = doc.createElement('div');
-    wrap.className = 'hm-slot-wrap';
-    wrap.dataset.hmTag = normalizedTag;
-    wrap.dataset.hmMd5 = md5Key;
-    wrap.dataset.hmHydrated = '1';
-    wrap.dataset.hmCollapsed = cfg.general.collapseByDefault ? 'true' : 'false';
-    applyDisplayPrefsToSlot(wrap, cfg);
-
-    const card = doc.createElement('div');
-    card.className = 'hm-slot-card';
-    card.dataset.scale = String(cfg.general.imageScale || '100');
-    wrap.appendChild(card);
-
-    range.insertNode(wrap);
-    renderSlotContent(wrap, normalizedTag, md5Key, cached);
-    replacedCount++;
+  // 路径 B：原文辅助兜底（解决 Showdown 把 ### 变成 <h2>#</h2> 或吃掉下划线导致 DOM 匹配不到的问题）
+  if (rootElement.classList?.contains('mes_text')) {
+    replacedCount += await recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg);
   }
 
   return replacedCount;
@@ -1306,6 +1835,7 @@ function mountExternalBarIfNeeded(mesEl) {
   if (mesEl.querySelector('.hm-ext-bar')) return;
 
   const doc = mesEl.ownerDocument || document;
+  ensureDocEventDelegation(doc);
   const bar = doc.createElement('div');
   bar.className = 'hm-ext-bar';
 
@@ -1313,7 +1843,6 @@ function mountExternalBarIfNeeded(mesEl) {
   btn.type = 'button';
   btn.className = 'hm-gen-btn';
   btn.textContent = '副 AI 配图';
-  btn.addEventListener('click', () => runExternalAssistantForMessage(mesEl, btn));
   bar.appendChild(btn);
 
   mesEl.appendChild(bar);
@@ -1379,91 +1908,17 @@ async function mountLegacyExtraImagesForMessage(mesEl) {
 
 /**
  * 兼容接管旧聊天里直接渲染出来的 <img>（例如旧版插件残留、Markdown 图片、未包在 .hm-slot-wrap 内的老图）
- * 让所有老图同样支持单击打开单张图片控制台、双击重新生成
+ * 交互已统一收口到文档级事件委托，此处仅补全可点击光标样式
  */
 function enhanceStandaloneChatImages(rootEl) {
   if (!rootEl) return;
+  const doc = rootEl.ownerDocument || document;
+  ensureDocEventDelegation(doc);
   const imgs = rootEl.querySelectorAll('img');
   imgs.forEach((img) => {
-    if (!img || img.dataset.hmStandaloneBound === '1') return;
-    if (img.closest('.hm-slot-wrap, .avatar, .mesAvatarWrapper, .hm-panel-shell')) return;
-    if (img.classList.contains('avatar') || img.classList.contains('emoji')) return;
-    const src = img.currentSrc || img.getAttribute('src') || '';
-    if (!src) return;
-    // 跳过小表情/小图标（若已加载完成）
-    if (img.complete && img.naturalWidth > 0 && img.naturalWidth < 90 && img.naturalHeight < 90) {
-      return;
+    if (isStandaloneChatImage(img) && img.style.cursor !== 'zoom-in') {
+      img.style.cursor = 'zoom-in';
     }
-
-    img.dataset.hmStandaloneBound = '1';
-    img.style.cursor = 'zoom-in';
-
-    let clickTimer = null;
-    img.addEventListener('click', (e) => {
-      if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
-      const latestCfg = getConfig();
-      if (!latestCfg.general.clickToPreview) return;
-      e.stopPropagation();
-      if (clickTimer) clearTimeout(clickTimer);
-      const delay = latestCfg.general.dblClickRegen ? 230 : 0;
-      clickTimer = setTimeout(async () => {
-        clickTimer = null;
-        if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
-        const currentSrc = img.currentSrc || img.src || '';
-        const hit = await findCachedEntryBySrc(currentSrc).catch(() => null);
-        const fallbackTag =
-          hit?.rawTag ||
-          img.dataset.tag ||
-          img.getAttribute('data-tag') ||
-          img.getAttribute('data-prompt') ||
-          '';
-        if (typeof onPreviewRequest === 'function') {
-          onPreviewRequest({
-            src: currentSrc,
-            rawTag: fallbackTag,
-            md5: hit?.md5 || '',
-            entry: hit || null,
-            index: hit?.index ?? 0,
-            total: hit?.total ?? 1,
-          });
-        }
-      }, delay);
-    });
-
-    img.addEventListener('dblclick', async (e) => {
-      if (Date.now() < suppressImgClickUntil || isPopMenuOpen()) return;
-      const latestCfg = getConfig();
-      if (!latestCfg.general.dblClickRegen) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (clickTimer) {
-        clearTimeout(clickTimer);
-        clickTimer = null;
-      }
-      const currentSrc = img.currentSrc || img.src || '';
-      const hit = await findCachedEntryBySrc(currentSrc).catch(() => null);
-      const foundTag =
-        hit?.rawTag ||
-        img.dataset.tag ||
-        img.getAttribute('data-tag') ||
-        img.getAttribute('data-prompt') ||
-        '';
-      if (!foundTag) {
-        notify('这张老图没有关联到生图 Tag，请单击打开控制台查看原图参数后再重画', 'info');
-        return;
-      }
-      try {
-        notify('正在按原 Tag 重新绘制...', 'info');
-        const mesText = (img.closest('.mes_text')?.innerText || '').trim();
-        const res = await generateImageWithNovelAI(foundTag, { messageText: mesText });
-        if (res?.src) {
-          img.src = res.src;
-          notify(`重绘完成（耗时 ${res.durationSec} 秒）`, 'success');
-        }
-      } catch (err) {
-        notify(err?.message || '重绘失败', 'error');
-      }
-    });
   });
 }
 
@@ -1473,6 +1928,8 @@ function enhanceStandaloneChatImages(rootEl) {
 export async function scanAllMessages({ forceRehydrate = false } = {}) {
   const cfg = getConfig();
   if (!cfg.general.enabled) return;
+
+  ensureChatObserver();
 
   if (isScanningMessages) {
     scanRequestedWhileBusy = true;
@@ -1601,22 +2058,51 @@ function hasExternalChatMutation(mutations) {
   return false;
 }
 
+// 严格防抖：短时间内多次消息渲染/DOM 变化合并为一次扫描
+function scheduleScanGlobal(delay = 220, opts = undefined) {
+  if (scanDebounceTimer) clearTimeout(scanDebounceTimer);
+  scanDebounceTimer = setTimeout(() => {
+    scanDebounceTimer = null;
+    scanAllMessages(opts).catch((e) => console.warn('[绘梦] 扫描消息异常:', e));
+  }, delay);
+}
+
+// 自动挂载/重挂聊天容器监听器（兼容酒馆启动慢导致 #chat 延后挂载或重建）
+function ensureChatObserver() {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+  const chatRoot = document.querySelector('#chat') || document.querySelector('#hm-preview-chat');
+  if (!chatRoot) return;
+  if (mutationObserver && observedChatRoot === chatRoot) return;
+  if (mutationObserver) {
+    try {
+      mutationObserver.disconnect();
+    } catch {
+      // 忽略
+    }
+  }
+  observedChatRoot = chatRoot;
+  mutationObserver = new MutationObserver((mutations) => {
+    if (!getConfig().general.enabled) return;
+    // 流式输出期间完全不动 DOM，杜绝和酒馆流式渲染互相覆盖导致闪烁抖动
+    if (isStreamingNow()) return;
+    // 忽略绘梦自身插入/更新的节点，彻底斩断 DOM 变更反馈死循环
+    if (!hasExternalChatMutation(mutations)) return;
+    scheduleScanGlobal(220);
+  });
+  mutationObserver.observe(chatRoot, { childList: true, subtree: true });
+}
+
 export function startChatRunner() {
   const ctx = getStContext();
   const { eventSource, eventTypes } = ctx;
 
-  // 严格防抖：短时间内多次消息渲染/DOM 变化合并为一次扫描
-  const scheduleScan = (delay = 220, opts = undefined) => {
-    if (scanDebounceTimer) clearTimeout(scanDebounceTimer);
-    scanDebounceTimer = setTimeout(() => {
-      scanDebounceTimer = null;
-      scanAllMessages(opts).catch((e) => console.warn('[绘梦] 扫描消息异常:', e));
-    }, delay);
-  };
+  if (typeof document !== 'undefined') {
+    ensureDocEventDelegation(document);
+  }
 
   const endStreamingAndScan = () => {
     streamingUntil = 0;
-    scheduleScan(160);
+    scheduleScanGlobal(160);
   };
 
   if (eventSource && typeof eventSource.on === 'function') {
@@ -1638,18 +2124,25 @@ export function startChatRunner() {
       }, 360);
     });
     eventSource.on(eventTypes.MESSAGE_RENDERED, () => {
-      if (!isStreamingNow()) scheduleScan(180);
+      if (!isStreamingNow()) scheduleScanGlobal(180);
     });
-    eventSource.on(eventTypes.MESSAGE_EDITED, () => scheduleScan(180));
-    eventSource.on(eventTypes.MESSAGE_SWIPED, () => scheduleScan(180));
+    eventSource.on(eventTypes.MESSAGE_EDITED, () => {
+      streamingUntil = 0;
+      scheduleScanGlobal(120, { forceRehydrate: true });
+    });
+    eventSource.on(eventTypes.MESSAGE_SWIPED, () => {
+      streamingUntil = 0;
+      scheduleScanGlobal(140, { forceRehydrate: true });
+    });
     eventSource.on(eventTypes.CHAT_CHANGED, () => {
       streamingUntil = 0;
       pregenTriggeredMd5.clear();
       autoGenTriggeredMd5.clear();
       closeActiveImageMenu();
+      ensureChatObserver();
       loadLegacyStegoStorage()
-        .then(() => scheduleScan(180, { forceRehydrate: true }))
-        .catch(() => scheduleScan(180, { forceRehydrate: true }));
+        .then(() => scheduleScanGlobal(180, { forceRehydrate: true }))
+        .catch(() => scheduleScanGlobal(180, { forceRehydrate: true }));
     });
     if (eventTypes.STREAM_TOKEN_RECEIVED) {
       eventSource.on(eventTypes.STREAM_TOKEN_RECEIVED, (text) => {
@@ -1665,11 +2158,11 @@ export function startChatRunner() {
       refreshAllRenderedSlotsDisplay();
     }
     if (reason === 'tags' || reason === 'toggle' || reason === 'insert-mode' || reason === 'cleaner') {
-      scheduleScan(180);
+      scheduleScanGlobal(180);
     }
   });
 
-  // 仅保留超低频兜底检查（15 秒且仅在页面可见且非流式期间运行）
+  // 轻量兜底检查（5 秒且仅在页面可见且非流式期间运行，O(1) 快速短路零卡顿）
   if (!scanIntervalId) {
     scanIntervalId = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -1677,21 +2170,9 @@ export function startChatRunner() {
       if (getConfig().general.enabled && !isScanningMessages) {
         scanAllMessages().catch(() => {});
       }
-    }, 15000);
+    }, 5000);
   }
 
-  const chatRoot = document.querySelector('#chat') || document.querySelector('#hm-preview-chat');
-  if (chatRoot && typeof MutationObserver !== 'undefined' && !mutationObserver) {
-    mutationObserver = new MutationObserver((mutations) => {
-      if (!getConfig().general.enabled) return;
-      // 流式输出期间完全不动 DOM，杜绝和酒馆流式渲染互相覆盖导致闪烁抖动
-      if (isStreamingNow()) return;
-      // 忽略绘梦自身插入/更新的节点，彻底斩断 DOM 变更反馈死循环
-      if (!hasExternalChatMutation(mutations)) return;
-      scheduleScan(260);
-    });
-    mutationObserver.observe(chatRoot, { childList: true, subtree: true });
-  }
-
-  scheduleScan(120);
+  ensureChatObserver();
+  scheduleScanGlobal(120);
 }

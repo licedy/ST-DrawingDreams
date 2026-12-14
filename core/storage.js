@@ -413,9 +413,9 @@ function getHuimengServerStorage() {
 }
 
 /**
- * 将任意图像 DataURL 转为 JPEG（节省约 60%-75% 存储空间）
+ * 将任意图像 DataURL 转为高画质 JPEG（兼容导出，默认提高到 0.98 避免发糊）
  */
-export async function convertDataUrlToJpeg(dataUrl, quality = 0.92) {
+export async function convertDataUrlToJpeg(dataUrl, quality = 0.98) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -429,6 +429,54 @@ export async function convertDataUrlToJpeg(dataUrl, quality = 0.92) {
       resolve(canvas.toDataURL('image/jpeg', quality));
     };
     img.onerror = () => reject(new Error('图片转 JPEG 失败'));
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * 画质优先的轻度无感压缩：
+ * - 优先使用高码率 WebP（quality 0.98），无传统 JPEG 4:2:0 色度抽样发糊与紫边，
+ *   在肉眼几乎看不出画质损失的前提下将原图适度压缩至约 40%~60% 体积；
+ * - 若浏览器不支持 WebP 编码则回退超高画质 JPEG（0.98）；
+ * - 若压缩后体积反而未明显减小，直接保留原图无损 PNG。
+ */
+export async function compressImageHighQuality(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) return resolve({ dataUrl, format: 'png' });
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+
+        // 优先高码率 WebP（保留透明通道与锐利线条，几乎无肉眼可见画质损失）
+        const webpUrl = canvas.toDataURL('image/webp', 0.98);
+        if (webpUrl && webpUrl.startsWith('data:image/webp')) {
+          if (webpUrl.length < dataUrl.length * 0.94) {
+            return resolve({ dataUrl: webpUrl, format: 'webp' });
+          }
+          return resolve({ dataUrl, format: 'png' });
+        }
+
+        // 不支持 WebP 编码时的兜底：超高画质 JPEG 0.98
+        ctx.fillStyle = '#ffffff';
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.fillRect(0, 0, w, h);
+        const jpegUrl = canvas.toDataURL('image/jpeg', 0.98);
+        if (jpegUrl && jpegUrl.startsWith('data:image/jpeg') && jpegUrl.length < dataUrl.length * 0.94) {
+          return resolve({ dataUrl: jpegUrl, format: 'jpeg' });
+        }
+        return resolve({ dataUrl, format: 'png' });
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => reject(new Error('高画质压缩加载图片失败'));
     img.src = dataUrl;
   });
 }
@@ -703,10 +751,13 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
   let format = 'png';
   if (cfg.storage.convertToJpeg) {
     try {
-      finalDataUrl = await convertDataUrlToJpeg(dataUrl, 0.92);
-      format = 'jpeg';
+      const compressed = await compressImageHighQuality(dataUrl);
+      if (compressed?.dataUrl) {
+        finalDataUrl = compressed.dataUrl;
+        format = compressed.format || 'webp';
+      }
     } catch (e) {
-      console.warn('[绘梦] 转 JPEG 失败，回退保存原 PNG:', e);
+      console.warn('[绘梦] 高画质轻度压缩失败，回退保存原 PNG:', e);
     }
   } else if (finalDataUrl.startsWith('data:image/jpeg')) {
     format = 'jpeg';

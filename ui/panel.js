@@ -93,12 +93,16 @@ function formatTime(ts) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function compressPreviewFile(file, maxSide = 512) {
+function compressPreviewFile(file, maxSide = 1600) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('读取图片失败'));
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
+      // 小于 600KB 的图片直接保留原图，零二次压缩损耗
+      if (file && typeof file.size === 'number' && file.size > 0 && file.size <= 600 * 1024) {
+        return resolve(dataUrl);
+      }
       const img = new Image();
       img.onload = () => {
         try {
@@ -115,7 +119,12 @@ function compressPreviewFile(file, maxSide = 512) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(img, 0, 0, tw, th);
-          resolve(canvas.toDataURL('image/jpeg', 0.88));
+          const webp = canvas.toDataURL('image/webp', 0.96);
+          if (webp && webp.startsWith('data:image/webp')) {
+            return resolve(webp.length < dataUrl.length ? webp : dataUrl);
+          }
+          const jpg = canvas.toDataURL('image/jpeg', 0.96);
+          resolve(jpg.length < dataUrl.length ? jpg : dataUrl);
         } catch {
           resolve(dataUrl);
         }
@@ -125,6 +134,15 @@ function compressPreviewFile(file, maxSide = 512) {
     };
     reader.readAsDataURL(file);
   });
+}
+
+function renameObjectKeyInPlace(obj, oldKey, newKey) {
+  if (!obj || typeof obj !== 'object' || oldKey === newKey || !(oldKey in obj)) return;
+  const entries = Object.entries(obj);
+  for (const k of Object.keys(obj)) delete obj[k];
+  for (const [k, v] of entries) {
+    obj[k === oldKey ? newKey : k] = v;
+  }
 }
 
 function getGalleryItemKey(item) {
@@ -397,7 +415,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const targetPreset = cfg.styles.presets[pendingUploadStyleName];
         if (!targetPreset) return;
         try {
-          const thumbUrl = await compressPreviewFile(file, 512);
+          const thumbUrl = await compressPreviewFile(file, 1600);
           const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
           targetPreset.previewImageId = id;
           saveConfig('styles', true);
@@ -861,6 +879,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                 .join('')}
             </select>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-s-new-profile">新建</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-ren-profile">改名</button>
             ${
               profileNames.length > 1
                 ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-del-profile">删除</button>`
@@ -868,10 +887,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             }
           </div>
           ${
-            inlineMode === 'new-profile'
+            inlineMode === 'new-profile' || inlineMode === 'ren-profile'
               ? `<div class="hm-inline-bar">
-                   <input class="hm-input" id="hm-s-new-profile-input" placeholder="输入新档案名，如：V5 竖图" />
-                   <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-new-profile-ok">保存</button>
+                   <input class="hm-input" id="hm-s-profile-input" value="${inlineMode === 'ren-profile' ? escapeHtml(cfg.novelai.activeProfileId) : ''}" placeholder="${inlineMode === 'ren-profile' ? '输入新的档案名称' : '输入新档案名，如：V5 竖图'}" />
+                   <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-profile-ok">保存</button>
                    <button type="button" class="hm-btn hm-btn-sm" id="hm-s-inline-cancel">取消</button>
                  </div>`
               : ''
@@ -1096,6 +1115,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                 .join('')}
             </select>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-s-new-style">新建</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-ren-style">改名</button>
             ${
               allStyleNames.length > 1
                 ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-del-style">删除</button>`
@@ -1103,10 +1123,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             }
           </div>
           ${
-            inlineMode === 'new-style'
+            inlineMode === 'new-style' || inlineMode === 'ren-style'
               ? `<div class="hm-inline-bar">
-                   <input class="hm-input" id="hm-s-new-style-input" placeholder="输入画风名，如：厚涂油画" />
-                   <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-new-style-ok">保存</button>
+                   <input class="hm-input" id="hm-s-style-input" value="${inlineMode === 'ren-style' ? escapeHtml(styleId) : ''}" placeholder="${inlineMode === 'ren-style' ? '输入新的画风名称' : '输入画风名，如：厚涂油画'}" />
+                   <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-style-ok">保存</button>
                    <button type="button" class="hm-btn hm-btn-sm" id="hm-s-inline-cancel">取消</button>
                  </div>`
               : ''
@@ -1115,13 +1135,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
         <!-- 当前画风预览图与所属分组条 -->
         <div class="hm-style-preview-row">
-          <div class="hm-style-preview-box" id="hm-style-preview-box">
+          <div class="hm-style-preview-box${stylePreset.previewImageId ? ' has-img' : ''}" id="hm-style-preview-box">
             <span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>
           </div>
           <div class="hm-style-preview-ops">
+            <div class="hm-style-preview-name" title="${escapeHtml(styleId)}">${escapeHtml(styleId)}</div>
             <div class="hm-input-row">
               <span class="hm-hint" style="white-space:nowrap;">所属分组</span>
-              <select class="hm-select" id="hm-s-style-assign-group" style="min-height:28px;font-size:12px;padding:2px 8px;">
+              <select class="hm-select" id="hm-s-style-assign-group" style="min-height:30px;font-size:12px;padding:2px 8px;">
                 ${styleGroups
                   .map(
                     (g) =>
@@ -1131,10 +1152,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               </select>
             </div>
             <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '换图' : '传图'}</button>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '更换预览图' : '上传预览图'}</button>
               ${stylePreset.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-clear-style-prev">清除</button>` : ''}
               <input type="file" id="hm-s-style-prev-file" accept="image/*" style="display:none;" />
             </div>
+            <div class="hm-hint" style="margin-top:2px;">${stylePreset.previewImageId ? '点击左侧高清预览图可放大查看' : '传图后按原图清晰度保存，不糊脸'}</div>
           </div>
         </div>
 
@@ -1247,17 +1269,45 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-new-profile').addEventListener('click', () => {
       inlineMode = inlineMode === 'new-profile' ? null : 'new-profile';
       renderStudioPage();
-      contentEl.querySelector('#hm-s-new-profile-input')?.focus();
+      contentEl.querySelector('#hm-s-profile-input')?.focus();
     });
-    contentEl.querySelector('#hm-s-new-profile-ok')?.addEventListener('click', () => {
-      const name = (contentEl.querySelector('#hm-s-new-profile-input')?.value || '').trim();
-      if (!name) return showToast('请先输入档案名称', 'error');
-      cfg.novelai.profiles[name] = { ...createDefaultNaiProfile(), ...profile };
-      cfg.novelai.activeProfileId = name;
-      inlineMode = null;
-      saveConfig('novelai-profile', true);
+    contentEl.querySelector('#hm-s-ren-profile')?.addEventListener('click', () => {
+      inlineMode = inlineMode === 'ren-profile' ? null : 'ren-profile';
       renderStudioPage();
-      showToast(`已新建档案「${name}」`, 'success');
+      const inp = contentEl.querySelector('#hm-s-profile-input');
+      inp?.focus();
+      inp?.select();
+    });
+    contentEl.querySelector('#hm-s-profile-ok')?.addEventListener('click', () => {
+      const name = (contentEl.querySelector('#hm-s-profile-input')?.value || '').trim();
+      if (!name) return showToast('请先输入档案名称', 'error');
+      if (inlineMode === 'ren-profile') {
+        const oldName = cfg.novelai.activeProfileId;
+        if (name === oldName) {
+          inlineMode = null;
+          renderStudioPage();
+          return;
+        }
+        if (Object.prototype.hasOwnProperty.call(cfg.novelai.profiles, name)) {
+          return showToast('已有同名档案，请换个名字', 'error');
+        }
+        renameObjectKeyInPlace(cfg.novelai.profiles, oldName, name);
+        cfg.novelai.activeProfileId = name;
+        inlineMode = null;
+        saveConfig('novelai-profile', true);
+        renderStudioPage();
+        showToast(`档案已改名为「${name}」`, 'success');
+      } else {
+        if (Object.prototype.hasOwnProperty.call(cfg.novelai.profiles, name)) {
+          return showToast('已有同名档案，请换个名字', 'error');
+        }
+        cfg.novelai.profiles[name] = { ...createDefaultNaiProfile(), ...profile };
+        cfg.novelai.activeProfileId = name;
+        inlineMode = null;
+        saveConfig('novelai-profile', true);
+        renderStudioPage();
+        showToast(`已新建档案「${name}」`, 'success');
+      }
     });
     contentEl.querySelector('#hm-s-del-profile')?.addEventListener('click', () => {
       const keys = Object.keys(cfg.novelai.profiles);
@@ -1380,7 +1430,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const thumbUrl = await compressPreviewFile(file, 512);
+        const thumbUrl = await compressPreviewFile(file, 1600);
         const imgId = await saveConfigImage(thumbUrl, stylePreset.previewImageId || '');
         stylePreset.previewImageId = imgId;
         saveConfig('styles', true);
@@ -1488,25 +1538,61 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-new-style').addEventListener('click', () => {
       inlineMode = inlineMode === 'new-style' ? null : 'new-style';
       renderStudioPage();
-      contentEl.querySelector('#hm-s-new-style-input')?.focus();
+      contentEl.querySelector('#hm-s-style-input')?.focus();
     });
-    contentEl.querySelector('#hm-s-new-style-ok')?.addEventListener('click', () => {
-      const name = (contentEl.querySelector('#hm-s-new-style-input')?.value || '').trim();
-      if (!name) return showToast('请先输入画风名称', 'error');
-      const targetGroup =
-        styleActiveGroup && styleActiveGroup !== STYLE_ALL_GROUP ? styleActiveGroup : '默认分组';
-      cfg.styles.presets[name] = {
-        fixedPrompt: '',
-        fixedPromptEnd: '',
-        negativePrompt: '',
-        previewImageId: '',
-        group: targetGroup,
-      };
-      cfg.styles.activePresetId = name;
-      inlineMode = null;
-      saveConfig('styles', true);
+    contentEl.querySelector('#hm-s-ren-style')?.addEventListener('click', () => {
+      inlineMode = inlineMode === 'ren-style' ? null : 'ren-style';
       renderStudioPage();
-      showToast(`已新建画风「${name}」`, 'success');
+      const inp = contentEl.querySelector('#hm-s-style-input');
+      inp?.focus();
+      inp?.select();
+    });
+    contentEl.querySelector('#hm-s-style-ok')?.addEventListener('click', () => {
+      const name = (contentEl.querySelector('#hm-s-style-input')?.value || '').trim();
+      if (!name) return showToast('请先输入画风名称', 'error');
+      if (inlineMode === 'ren-style') {
+        const oldName = styleId;
+        if (name === oldName) {
+          inlineMode = null;
+          renderStudioPage();
+          return;
+        }
+        if (Object.prototype.hasOwnProperty.call(cfg.styles.presets, name)) {
+          return showToast('已有同名画风，请换个名字', 'error');
+        }
+        renameObjectKeyInPlace(cfg.styles.presets, oldName, name);
+        cfg.styles.activePresetId = name;
+        // 同步更新场景触发器中引用该画风的规则
+        if (Array.isArray(cfg.triggers?.rules)) {
+          cfg.triggers.rules.forEach((rule) => {
+            if (rule && rule.stylePresetId === oldName) {
+              rule.stylePresetId = name;
+            }
+          });
+        }
+        inlineMode = null;
+        saveConfig('styles', true);
+        renderStudioPage();
+        showToast(`画风已改名为「${name}」`, 'success');
+      } else {
+        if (Object.prototype.hasOwnProperty.call(cfg.styles.presets, name)) {
+          return showToast('已有同名画风，请换个名字', 'error');
+        }
+        const targetGroup =
+          styleActiveGroup && styleActiveGroup !== STYLE_ALL_GROUP ? styleActiveGroup : '默认分组';
+        cfg.styles.presets[name] = {
+          fixedPrompt: '',
+          fixedPromptEnd: '',
+          negativePrompt: '',
+          previewImageId: '',
+          group: targetGroup,
+        };
+        cfg.styles.activePresetId = name;
+        inlineMode = null;
+        saveConfig('styles', true);
+        renderStudioPage();
+        showToast(`已新建画风「${name}」`, 'success');
+      }
     });
     contentEl.querySelector('#hm-s-del-style')?.addEventListener('click', async () => {
       const keys = Object.keys(cfg.styles.presets);
@@ -1785,8 +1871,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
         ${renderToggleHtml({
           id: 'hm-gal-jpeg',
-          title: '转成 JPEG 压缩保存',
-          help: '单张体积减少约 65%，画质几乎无感损失，手机端强烈建议开启。',
+          title: '高画质轻度压缩保存',
+          help: '以画质为优先（高码率 WebP 0.98），在肉眼几乎看不出画质差异的前提下适度瘦身约 40%～60%，告别传统 JPEG 暴力压缩发糊；关闭则原样保存无损 PNG。',
           checked: cfg.storage.convertToJpeg,
         })}
 

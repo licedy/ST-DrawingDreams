@@ -57,7 +57,7 @@ function readFileAsText(file) {
   });
 }
 
-function compressPreviewImage(dataUrl, maxSide = 420) {
+function compressPreviewImage(dataUrl, maxSide = 960) {
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
@@ -75,7 +75,9 @@ function compressPreviewImage(dataUrl, maxSide = 420) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, tw, th);
-        resolve(canvas.toDataURL('image/jpeg', 0.86));
+        const webp = canvas.toDataURL('image/webp', 0.94);
+        if (webp && webp.startsWith('data:image/webp')) return resolve(webp);
+        resolve(canvas.toDataURL('image/jpeg', 0.94));
       } catch {
         resolve(dataUrl);
       }

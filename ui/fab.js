@@ -1,7 +1,7 @@
 /**
- * 「绘梦」极简纯图标悬浮球
- * - 支持不透明度调节（15%~100%）与大小调节（30px~64px）
- * - 支持贴边吸附半隐藏：松手自动贴到左/右边缘只露出一部分节省视野，点击直接打开面板（无两段滑出、无多余特效）
+ * 「绘梦」极简调色盘悬浮球
+ * - 悬浮态：精致圆形小调色盘图标，支持大小（30px~64px）与不透明度（15%~100%）调节
+ * - 贴边吸附态：紧凑半圆形弧边紧贴屏幕左/右边缘节省视野，单次点击直接开合面板（无两段滑出与多余动画）
  * - 在原生 click 阶段触发并拦截冒泡，彻底杜绝手机端穿透误触面板内 <select> 等控件
  */
 
@@ -24,7 +24,7 @@ export function mountFab({ onTogglePanel }) {
   btn.setAttribute('aria-label', '打开绘梦');
   btn.title = '打开绘梦';
   btn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M12 3a9 9 0 0 0-9 9c0 4.97 4.03 9 9 9a2.5 2.5 0 0 0 2.5-2.5c0-.64-.24-1.22-.64-1.66a1.5 1.5 0 0 1 1.12-2.5H17a4 4 0 0 0 4-4c0-4.05-3.8-7.34-9-7.34Z"/>
       <circle cx="7.5" cy="11.5" r="1" fill="currentColor" stroke="none"/>
       <circle cx="10.5" cy="7.5" r="1" fill="currentColor" stroke="none"/>
@@ -49,16 +49,8 @@ export function mountFab({ onTogglePanel }) {
     const { g, size, opacity, edgeDock, pos, side } = getFabMetrics();
 
     btn.style.display = g.showFab ? 'flex' : 'none';
-    btn.style.width = `${size}px`;
     btn.style.height = `${size}px`;
     btn.style.opacity = String(opacity);
-
-    const svg = btn.querySelector('svg');
-    if (svg) {
-      const iconPx = Math.max(16, Math.round(size * 0.48));
-      svg.setAttribute('width', String(iconPx));
-      svg.setAttribute('height', String(iconPx));
-    }
 
     const maxBottom = Math.max(12, window.innerHeight - size - 12);
     const bottom = clamp(Number(pos.bottom ?? 76), 12, maxBottom);
@@ -66,7 +58,11 @@ export function mountFab({ onTogglePanel }) {
 
     btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
 
+    const svg = btn.querySelector('svg');
     if (edgeDock) {
+      // 紧凑半圆贴边吸附：只露出精致窄半圆弧耳与调色盘小图标
+      const dockedWidth = Math.max(24, Math.round(size * 0.64));
+      btn.style.width = `${dockedWidth}px`;
       btn.classList.add('is-docked', side === 'left' ? 'is-side-left' : 'is-side-right');
       if (side === 'left') {
         btn.style.left = '0px';
@@ -75,11 +71,22 @@ export function mountFab({ onTogglePanel }) {
         btn.style.right = '0px';
         btn.style.left = 'auto';
       }
+      if (svg) {
+        const iconPx = Math.max(14, Math.round(size * 0.4));
+        svg.setAttribute('width', String(iconPx));
+        svg.setAttribute('height', String(iconPx));
+      }
     } else {
+      btn.style.width = `${size}px`;
       const maxRight = Math.max(8, window.innerWidth - size - 8);
       const right = clamp(Number(pos.right ?? 14), 8, maxRight);
       btn.style.left = 'auto';
       btn.style.right = `${right}px`;
+      if (svg) {
+        const iconPx = Math.max(16, Math.round(size * 0.46));
+        svg.setAttribute('width', String(iconPx));
+        svg.setAttribute('height', String(iconPx));
+      }
     }
   };
 
@@ -118,6 +125,7 @@ export function mountFab({ onTogglePanel }) {
     const { size } = getFabMetrics();
     btn.classList.add('is-dragging');
     btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
+    btn.style.width = `${size}px`;
 
     const nextLeft = clamp(startLeft + dx, 4, Math.max(4, window.innerWidth - size - 4));
     const nextBottom = clamp(startBottom - dy, 12, Math.max(12, window.innerHeight - size - 12));

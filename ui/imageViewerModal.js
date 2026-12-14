@@ -44,7 +44,7 @@ function formatSourceLabel(source) {
   return '本地/对话原图';
 }
 
-function makePreviewThumbDataUrl(src, maxSide = 512) {
+function makePreviewThumbDataUrl(src, maxSide = 1600) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
@@ -63,7 +63,11 @@ function makePreviewThumbDataUrl(src, maxSide = 512) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, tw, th);
-        resolve(canvas.toDataURL('image/jpeg', 0.88));
+        const webp = canvas.toDataURL('image/webp', 0.96);
+        if (webp && webp.startsWith('data:image/webp')) {
+          return resolve(webp);
+        }
+        resolve(canvas.toDataURL('image/jpeg', 0.96));
       } catch (err) {
         reject(err);
       }
@@ -315,7 +319,7 @@ export async function openImageViewerModal({
       try {
         let thumbUrl = '';
         try {
-          thumbUrl = await makePreviewThumbDataUrl(curItem.src, 512);
+          thumbUrl = await makePreviewThumbDataUrl(curItem.src, 1600);
         } catch {
           thumbUrl = curItem.src.startsWith('data:') ? curItem.src : '';
         }
