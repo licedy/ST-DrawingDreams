@@ -11,19 +11,90 @@
  * - 角色参考图（NAI v4.5 / v5）：直接服务「角色与换装」页绑定的立绘参考图
  */
 
-import { getConfig, normalizeStyleVibeOverride } from './config.js';
+import { getConfig, saveConfig, normalizeStyleVibeOverride } from './config.js';
 import { getStContext } from './stBridge.js';
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
+import {
+  HUIMENG_CONFIG_FOLDER,
+  uploadServerFile,
+  uploadServerTextFile,
+  deleteServerFile,
+  fetchServerText,
+  fetchServerBytes,
+  loadServerManifest,
+  saveServerManifest,
+} from './serverFiles.js';
 
 export const CONFIG_IDB_NAME = 'chatu8_config_images';
 export const CONFIG_IDB_VERSION = 2;
 export const CONFIG_IDB_STORE = 'config_images';
+export const CONFIG_REGISTRY_MANIFEST = 'config_registry';
 export const VIBE_ALL_GROUP_ID = '__ALL__';
 
 let configDbInstance = null;
 let configDbPromise = null;
 
+const MAX_CONFIG_IMAGE_RUNTIME_CACHE = 96;
+const configImageRuntimeCache = new Map();
 const vibeTextRuntimeCache = new Map();
+
+function getRuntimeConfigImage(id) {
+  if (!id || !configImageRuntimeCache.has(id)) return null;
+  const val = configImageRuntimeCache.get(id);
+  configImageRuntimeCache.delete(id);
+  configImageRuntimeCache.set(id, val);
+  return val;
+}
+
+function putRuntimeConfigImage(id, dataUrl) {
+  if (!id || !dataUrl) return;
+  if (configImageRuntimeCache.has(id)) {
+    configImageRuntimeCache.delete(id);
+  }
+  configImageRuntimeCache.set(id, dataUrl);
+  while (configImageRuntimeCache.size > MAX_CONFIG_IMAGE_RUNTIME_CACHE) {
+    const oldest = configImageRuntimeCache.keys().next().value;
+    configImageRuntimeCache.delete(oldest);
+  }
+}
+
+function mimeToExt(mime) {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
+  if (m.includes('webp')) return 'webp';
+  if (m.includes('gif')) return 'gif';
+  return 'png';
+}
+
+function detectImageMimeFromBytes(bytes, fallback = 'image/png') {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return fallback;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif';
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45
+  ) {
+    return 'image/webp';
+  }
+  return fallback;
+}
+
+function setPendingThumbDataUrl(filterObj, dataUrl) {
+  if (!filterObj || typeof filterObj !== 'object') return;
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) return;
+  Object.defineProperty(filterObj, '_pendingThumbDataUrl', {
+    value: dataUrl,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
 
 function genUUID() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -51,6 +122,37 @@ function getLegacyServerConfigStorage() {
     // 忽略读取异常
   }
   return {};
+}
+
+function getSyncedAssetPathsMap(cfg = getConfig()) {
+  if (!cfg.references || typeof cfg.references !== 'object') {
+    cfg.references = {};
+  }
+  if (!cfg.references.assetPaths || typeof cfg.references.assetPaths !== 'object' || Array.isArray(cfg.references.assetPaths)) {
+    cfg.references.assetPaths = {};
+  }
+  return cfg.references.assetPaths;
+}
+
+function recordSyncedAssetPath(id, meta, { immediate = false } = {}) {
+  if (!id || !meta?.path) return;
+  const map = getSyncedAssetPathsMap();
+  map[id] = {
+    path: meta.path,
+    kind: meta.kind || 'image',
+    mimeType: meta.mimeType || '',
+    date: meta.date || Date.now(),
+  };
+  saveConfig('asset-paths', immediate);
+}
+
+function removeSyncedAssetPath(id) {
+  if (!id) return;
+  const map = getSyncedAssetPathsMap();
+  if (id in map) {
+    delete map[id];
+    saveConfig('asset-paths');
+  }
 }
 
 function decodeBase64ToUtf8(b64) {
@@ -180,125 +282,348 @@ export async function openConfigImagesDB() {
   return configDbPromise;
 }
 
-export async function saveConfigImage(dataUrl, existingId = '') {
-  const db = await openConfigImagesDB();
-  const id = existingId || `cfgimg_${genUUID()}`;
-  const isDataUrl = typeof dataUrl === 'string' && dataUrl.startsWith('data:');
-  const mime = isDataUrl ? dataUrl.slice(5, dataUrl.indexOf(';')) || 'image/png' : 'image/png';
-  const b64 = isDataUrl ? dataUrl.split(',')[1] : String(dataUrl || '');
-  const bytes = base64ToUint8(b64);
-
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
-    tx.objectStore(CONFIG_IDB_STORE).put({
-      id,
-      data: bytes.buffer,
-      mimeType: mime,
-      date: Date.now(),
-    });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  return id;
+export async function initServerConfigRegistry() {
+  return loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
 }
 
-export async function getConfigImage(id) {
-  if (!id) return null;
-
-  const serverEntry = getLegacyServerConfigStorage()[id];
-  if (serverEntry && serverEntry.path && typeof fetch === 'function') {
+async function hasExistingConfigIdb() {
+  if (configDbInstance) return true;
+  if (typeof indexedDB === 'undefined') return false;
+  if (typeof indexedDB.databases === 'function') {
     try {
-      const resp = await fetch(serverEntry.path);
-      if (resp.ok) {
-        const blob = await resp.blob();
-        if (blob && blob.size > 0) {
-          return await blobToDataUrl(blob, serverEntry.mimeType || 'image/png');
-        }
+      const list = await indexedDB.databases();
+      if (Array.isArray(list)) {
+        return list.some((d) => d && d.name === CONFIG_IDB_NAME);
       }
     } catch {
-      // 回退 IndexedDB
+      // 不支持枚举时回退常规打开
     }
   }
+  return true;
+}
 
+async function readIdbConfigRecord(id) {
+  if (!id || typeof indexedDB === 'undefined') return null;
   try {
+    if (!(await hasExistingConfigIdb())) return null;
     const db = await openConfigImagesDB();
-    const rec = await new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
       const req = tx.objectStore(CONFIG_IDB_STORE).get(id);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
+  } catch {
+    return null;
+  }
+}
+
+async function deleteIdbConfigRecord(id) {
+  if (!id || typeof indexedDB === 'undefined') return false;
+  try {
+    if (!(await hasExistingConfigIdb())) return false;
+    const db = await openConfigImagesDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
+      tx.objectStore(CONFIG_IDB_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function collectLegacyProtectedAssetIds() {
+  const ids = new Set();
+  try {
+    const legacy = getStContext().extensionSettings?.['st-chatu8'];
+    if (!legacy || typeof legacy !== 'object') return ids;
+    const addIfStr = (v) => {
+      if (typeof v === 'string' && v.trim()) ids.add(v.trim());
+    };
+    if (legacy.configImageStorage && typeof legacy.configImageStorage === 'object') {
+      Object.keys(legacy.configImageStorage).forEach((k) => addIfStr(k));
+    }
+    if (legacy.vibePresets && typeof legacy.vibePresets === 'object') {
+      for (const p of Object.values(legacy.vibePresets)) {
+        if (!p || typeof p !== 'object') continue;
+        addIfStr(p.imageId);
+        addIfStr(p.previewImageId);
+        addIfStr(p.vibeDataId);
+      }
+    }
+    if (legacy.vibeGroups && typeof legacy.vibeGroups === 'object') {
+      for (const g of Object.values(legacy.vibeGroups)) {
+        if (!g || !Array.isArray(g.vibes)) continue;
+        for (const gv of g.vibes) {
+          if (!gv || typeof gv !== 'object') continue;
+          addIfStr(gv.imageId);
+          addIfStr(gv.previewImageId);
+          addIfStr(gv.vibeDataId);
+        }
+      }
+    }
+    if (legacy.yushe && typeof legacy.yushe === 'object') {
+      for (const y of Object.values(legacy.yushe)) {
+        if (y && typeof y === 'object') addIfStr(y.previewImageId || y.imageId);
+      }
+    }
+    const charLists = [legacy.characters, legacy.characterPresets, legacy.character_presets];
+    for (const cList of charLists) {
+      const arr = Array.isArray(cList) ? cList : cList && typeof cList === 'object' ? Object.values(cList) : [];
+      for (const c of arr) {
+        if (c && typeof c === 'object') {
+          addIfStr(c.imageId);
+          addIfStr(c.avatarImageId);
+        }
+      }
+    }
+  } catch {
+    // 忽略扫描异常
+  }
+  return ids;
+}
+
+export async function saveConfigImage(dataUrl, existingId = '') {
+  const id = existingId || `cfgimg_${genUUID()}`;
+  const rawStr = String(dataUrl || '').trim();
+  if (!rawStr) throw new Error('图片数据为空');
+
+  const isDataUrl = rawStr.startsWith('data:');
+  let mime = 'image/png';
+  let b64 = rawStr;
+  if (isDataUrl) {
+    const semiIdx = rawStr.indexOf(';');
+    const commaIdx = rawStr.indexOf(',');
+    if (semiIdx > 5) mime = rawStr.slice(5, semiIdx) || 'image/png';
+    b64 = commaIdx !== -1 ? rawStr.slice(commaIdx + 1) : '';
+  }
+  const cleanB64 = b64.replace(/\s+/g, '');
+  const bytes = base64ToUint8(cleanB64);
+  if (!bytes || bytes.byteLength === 0) {
+    throw new Error('无效的图片 Base64 数据');
+  }
+  if (!isDataUrl) {
+    mime = detectImageMimeFromBytes(bytes, 'image/png');
+  }
+  const fullDataUrl = `data:${mime};base64,${cleanB64}`;
+
+  // 优先直接写入酒馆正常存储空间（user/images/huimeng_config/），并同步记录真实路径到 assetPaths（跟随 TauriTavern 跨端同步）
+  try {
+    const assetMap = getSyncedAssetPathsMap();
+    const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
+    const prevPath = assetMap[id]?.path || registry[id]?.path || '';
+    if (prevPath && String(prevPath).includes(`/${HUIMENG_CONFIG_FOLDER}/`)) {
+      await deleteServerFile(prevPath);
+    }
+    const uploaded = await uploadServerFile({
+      base64: cleanB64,
+      format: mimeToExt(mime),
+      folder: HUIMENG_CONFIG_FOLDER,
+      filename: id,
+    });
+    const entryMeta = {
+      path: uploaded.path,
+      kind: 'image',
+      mimeType: mime,
+      size: bytes.byteLength,
+      date: Date.now(),
+    };
+    registry[id] = entryMeta;
+    recordSyncedAssetPath(id, entryMeta);
+    await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry);
+    putRuntimeConfigImage(id, fullDataUrl);
+    return id;
+  } catch (srvErr) {
+    // 仅在无后端纯离线静态环境回退
+    try {
+      const db = await openConfigImagesDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
+        tx.objectStore(CONFIG_IDB_STORE).put({
+          id,
+          data: bytes.buffer,
+          mimeType: mime,
+          date: Date.now(),
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      putRuntimeConfigImage(id, fullDataUrl);
+      return id;
+    } catch {
+      throw srvErr;
+    }
+  }
+}
+
+export async function getConfigImage(id, { autoMigrate = true } = {}) {
+  if (!id) return null;
+  const cached = getRuntimeConfigImage(id);
+  if (cached) return cached;
+
+  // 1) 优先从跟随 TauriTavern 同步的 assetPaths 或外置 config_registry 读取真实服务端路径
+  const syncedEntry = getSyncedAssetPathsMap()[id];
+  const registry = syncedEntry?.path ? null : await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
+  const hmEntry = (syncedEntry?.path ? syncedEntry : null) || registry?.[id];
+  if (hmEntry && hmEntry.path) {
+    const bytes = await fetchServerBytes(hmEntry.path);
+    if (bytes && bytes.byteLength > 0) {
+      const mime = detectImageMimeFromBytes(bytes, hmEntry.mimeType || 'image/png');
+      const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
+      putRuntimeConfigImage(id, dataUrl);
+      if (!syncedEntry?.path) {
+        recordSyncedAssetPath(id, hmEntry);
+      }
+      return dataUrl;
+    }
+  }
+
+  // 2) 兼容读取旧版 st-chatu8 酒馆服务端配置存储
+  const serverEntry = getLegacyServerConfigStorage()[id];
+  if (serverEntry && serverEntry.path) {
+    const bytes = await fetchServerBytes(serverEntry.path);
+    if (bytes && bytes.byteLength > 0) {
+      const mime = detectImageMimeFromBytes(bytes, serverEntry.mimeType || 'image/png');
+      const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
+      putRuntimeConfigImage(id, dataUrl);
+      if (autoMigrate) {
+        saveConfigImage(dataUrl, id).catch(() => {});
+      }
+      return dataUrl;
+    }
+  }
+
+  // 3) 只读兼容历史遗留浏览器 IndexedDB（读取成功后后台自动迁入酒馆正常存储空间）
+  try {
+    const rec = await readIdbConfigRecord(id);
     if (!rec) return null;
     const { rawData, mimeType } = unwrapLegacyRecordData(rec);
     if (!rawData) return null;
     const mime = mimeType || 'image/png';
+    let dataUrl = null;
     if (typeof rawData === 'string') {
-      return rawData.startsWith('data:') ? rawData : `data:${mime};base64,${rawData}`;
+      dataUrl = rawData.startsWith('data:') ? rawData : `data:${mime};base64,${rawData}`;
+    } else if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
+      dataUrl = await blobToDataUrl(rawData, mime);
+    } else {
+      const bytes =
+        rawData instanceof Uint8Array
+          ? rawData
+          : ArrayBuffer.isView(rawData)
+            ? new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength)
+            : new Uint8Array(rawData);
+      const realMime = detectImageMimeFromBytes(bytes, mime);
+      dataUrl = `data:${realMime};base64,${uint8ToBase64(bytes)}`;
     }
-    if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
-      return await blobToDataUrl(rawData, mime);
+    if (dataUrl) {
+      putRuntimeConfigImage(id, dataUrl);
+      if (autoMigrate) {
+        saveConfigImage(dataUrl, id).catch(() => {});
+      }
     }
-    const bytes = rawData instanceof Uint8Array
-      ? rawData
-      : ArrayBuffer.isView(rawData)
-        ? new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength)
-        : new Uint8Array(rawData);
-    return `data:${mime};base64,${uint8ToBase64(bytes)}`;
+    return dataUrl;
   } catch {
     return null;
   }
 }
 
 export async function saveConfigText(text, existingId = '') {
-  const db = await openConfigImagesDB();
   const id = existingId || `cfgtxt_${genUUID()}`;
   const str = String(text || '');
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
-    tx.objectStore(CONFIG_IDB_STORE).put({
-      id,
-      data: str,
-      mimeType: 'application/json',
-      date: Date.now(),
+
+  // 优先直接写入酒馆正常存储空间（user/images/huimeng_config/）并同步写入 assetPaths
+  try {
+    const assetMap = getSyncedAssetPathsMap();
+    const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
+    const prevPath = assetMap[id]?.path || registry[id]?.path || '';
+    if (prevPath && String(prevPath).includes(`/${HUIMENG_CONFIG_FOLDER}/`)) {
+      await deleteServerFile(prevPath);
+    }
+    const uploaded = await uploadServerTextFile({
+      text: str,
+      folder: HUIMENG_CONFIG_FOLDER,
+      filename: id,
     });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  vibeTextRuntimeCache.set(id, str);
-  return id;
+    const entryMeta = {
+      path: uploaded.path,
+      kind: 'text',
+      mimeType: 'application/json',
+      size: str.length,
+      date: Date.now(),
+    };
+    registry[id] = entryMeta;
+    recordSyncedAssetPath(id, entryMeta);
+    await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry);
+    vibeTextRuntimeCache.set(id, str);
+    return id;
+  } catch (srvErr) {
+    try {
+      const db = await openConfigImagesDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
+        tx.objectStore(CONFIG_IDB_STORE).put({
+          id,
+          data: str,
+          mimeType: 'application/json',
+          date: Date.now(),
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      vibeTextRuntimeCache.set(id, str);
+      return id;
+    } catch {
+      throw srvErr;
+    }
+  }
 }
 
-export async function getConfigText(id) {
+export async function getConfigText(id, { autoMigrate = true } = {}) {
   if (!id) return null;
   if (vibeTextRuntimeCache.has(id)) {
     return vibeTextRuntimeCache.get(id);
   }
 
+  // 1) 优先从跟随 TauriTavern 同步的 assetPaths 或外置 config_registry 读取
+  const syncedEntry = getSyncedAssetPathsMap()[id];
+  const registry = syncedEntry?.path ? null : await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
+  const hmEntry = (syncedEntry?.path ? syncedEntry : null) || registry?.[id];
+  if (hmEntry && hmEntry.path) {
+    const rawText = await fetchServerText(hmEntry.path, { bustCache: false });
+    const normalized = normalizeDecodedConfigText(rawText);
+    if (normalized) {
+      vibeTextRuntimeCache.set(id, normalized);
+      if (!syncedEntry?.path) {
+        recordSyncedAssetPath(id, hmEntry);
+      }
+      return normalized;
+    }
+  }
+
+  // 2) 兼容读取旧版 st-chatu8 酒馆服务端存储
   const serverEntry = getLegacyServerConfigStorage()[id];
-  if (serverEntry && serverEntry.path && typeof fetch === 'function') {
+  if (serverEntry && serverEntry.path) {
     try {
-      const resp = await fetch(serverEntry.path);
-      if (resp.ok) {
-        const rawText = await resp.text();
-        const normalized = normalizeDecodedConfigText(rawText);
-        if (normalized) {
-          vibeTextRuntimeCache.set(id, normalized);
-          return normalized;
+      const rawText = await fetchServerText(serverEntry.path, { bustCache: false });
+      const normalized = normalizeDecodedConfigText(rawText);
+      if (normalized) {
+        vibeTextRuntimeCache.set(id, normalized);
+        if (autoMigrate) {
+          saveConfigText(normalized, id).catch(() => {});
         }
+        return normalized;
       }
     } catch (err) {
       console.warn('[绘梦] 从旧版服务端读取 Vibe 配置失败，尝试本地库:', id, err?.message || err);
     }
   }
 
+  // 3) 只读兼容历史遗留浏览器 IndexedDB（读取后后台静默迁移至酒馆存储空间）
   try {
-    const db = await openConfigImagesDB();
-    const rec = await new Promise((resolve, reject) => {
-      const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
-      const req = tx.objectStore(CONFIG_IDB_STORE).get(id);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => reject(req.error);
-    });
+    const rec = await readIdbConfigRecord(id);
     if (!rec) return null;
     const { rawData } = unwrapLegacyRecordData(rec);
     if (rawData === undefined || rawData === null) return null;
@@ -309,11 +634,12 @@ export async function getConfigText(id) {
     } else if (typeof Blob !== 'undefined' && rawData instanceof Blob) {
       decoded = normalizeDecodedConfigText(await rawData.text());
     } else if (rawData instanceof ArrayBuffer || ArrayBuffer.isView(rawData)) {
-      const bytes = rawData instanceof Uint8Array
-        ? rawData
-        : ArrayBuffer.isView(rawData)
-          ? new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength)
-          : new Uint8Array(rawData);
+      const bytes =
+        rawData instanceof Uint8Array
+          ? rawData
+          : ArrayBuffer.isView(rawData)
+            ? new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength)
+            : new Uint8Array(rawData);
       decoded = normalizeDecodedConfigText(new TextDecoder('utf-8').decode(bytes));
     } else if (typeof rawData === 'object') {
       decoded = JSON.stringify(rawData);
@@ -321,6 +647,9 @@ export async function getConfigText(id) {
 
     if (decoded) {
       vibeTextRuntimeCache.set(id, decoded);
+      if (autoMigrate) {
+        saveConfigText(decoded, id).catch(() => {});
+      }
       return decoded;
     }
   } catch {
@@ -332,16 +661,28 @@ export async function getConfigText(id) {
 export async function deleteConfigImage(id) {
   if (!id) return;
   vibeTextRuntimeCache.delete(id);
+  configImageRuntimeCache.delete(id);
+
   try {
-    const db = await openConfigImagesDB();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
-      tx.objectStore(CONFIG_IDB_STORE).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    const assetMap = getSyncedAssetPathsMap();
+    const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
+    const targetPath = assetMap[id]?.path || registry[id]?.path || '';
+    if (targetPath && String(targetPath).includes(`/${HUIMENG_CONFIG_FOLDER}/`)) {
+      await deleteServerFile(targetPath);
+    }
+    removeSyncedAssetPath(id);
+    if (registry[id]) {
+      delete registry[id];
+      await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry);
+    }
   } catch {
-    // 忽略删除异常
+    // 忽略服务端删除异常
+  }
+
+  // 若旧版 st-chatu8 未引用该 ID，一并清理浏览器遗留缓存
+  const protectedLegacyIds = collectLegacyProtectedAssetIds();
+  if (!protectedLegacyIds.has(id)) {
+    await deleteIdbConfigRecord(id);
   }
 }
 
@@ -562,12 +903,17 @@ export function extractEncodingFromVibeJson(vibeObj, encKey) {
 
 export function extractVibePreviewDataUrl(vibeObj) {
   if (!vibeObj || typeof vibeObj !== 'object') return null;
-  const candidate = vibeObj.thumbnail || vibeObj.image;
+  const candidate = vibeObj.thumbnail || vibeObj.preview || vibeObj.image;
   if (typeof candidate !== 'string' || !candidate.trim()) return null;
   const trimmed = candidate.trim();
   if (trimmed.startsWith('data:image/')) return trimmed;
-  if (/^[A-Za-z0-9+/=\r\n]+$/.test(trimmed) && trimmed.length > 64) {
-    return `data:image/png;base64,${trimmed.replace(/\s+/g, '')}`;
+  const cleanB64 = trimmed.replace(/\s+/g, '');
+  if (/^[A-Za-z0-9+/=]+$/.test(cleanB64) && cleanB64.length > 64) {
+    let mime = 'image/png';
+    if (cleanB64.startsWith('/9j/')) mime = 'image/jpeg';
+    else if (cleanB64.startsWith('UklGR')) mime = 'image/webp';
+    else if (cleanB64.startsWith('R0lG')) mime = 'image/gif';
+    return `data:${mime};base64,${cleanB64}`;
   }
   return null;
 }
@@ -577,6 +923,9 @@ export async function resolveVibeItemThumbnail(vibeItem) {
   if (vibeItem.previewImageId) {
     const customUrl = await getConfigImage(vibeItem.previewImageId).catch(() => null);
     if (customUrl) return customUrl;
+  }
+  if (typeof vibeItem._pendingThumbDataUrl === 'string' && vibeItem._pendingThumbDataUrl.startsWith('data:image/')) {
+    return vibeItem._pendingThumbDataUrl;
   }
   if (typeof vibeItem.thumbnail === 'string' && vibeItem.thumbnail.startsWith('data:image/')) {
     return vibeItem.thumbnail;
@@ -613,12 +962,20 @@ function clampInfo(v, fallback = 1) {
 
 /**
  * 内部辅助：向 vibeLibrary 写入或复用一条滤镜（按 id / vibeDataId / imageId 去重并补齐缺失信息）
+ * - 绝不再丢弃 >28KB 的预览缩略图，也绝不把 Base64 塞进 settings.json；
+ *   所有内联 thumbnail 通过不可枚举属性 _pendingThumbDataUrl 暂存并立即落盘至酒馆 user/images/huimeng_config/
  */
 export function upsertFilterIntoLibrary(library, raw) {
   if (!raw || typeof raw !== 'object') return null;
   if (!raw.vibeDataId && !raw.imageId && !(raw.encodings && Object.keys(raw.encodings).length > 0)) {
     return null;
   }
+
+  const rawInlineThumb =
+    (typeof raw.thumbnail === 'string' && raw.thumbnail.startsWith('data:image/') ? raw.thumbnail : '') ||
+    (typeof raw._pendingThumbDataUrl === 'string' && raw._pendingThumbDataUrl.startsWith('data:image/')
+      ? raw._pendingThumbDataUrl
+      : '');
 
   const existing = library.find(
     (item) =>
@@ -634,17 +991,23 @@ export function upsertFilterIntoLibrary(library, raw) {
       existing.imageId = String(raw.imageId);
       repaired = true;
     }
+    if (!existing.previewImageId && raw.previewImageId) {
+      existing.previewImageId = String(raw.previewImageId);
+      repaired = true;
+    }
     if (!existing.vibeDataId && raw.vibeDataId) {
       existing.vibeDataId = String(raw.vibeDataId);
       repaired = true;
     }
-    if (
-      !existing.thumbnail &&
-      typeof raw.thumbnail === 'string' &&
-      raw.thumbnail.startsWith('data:image/') &&
-      raw.thumbnail.length <= 28000
-    ) {
-      existing.thumbnail = raw.thumbnail;
+    if (typeof existing.thumbnail === 'string' && existing.thumbnail.startsWith('data:image/')) {
+      if (!existing._pendingThumbDataUrl) {
+        setPendingThumbDataUrl(existing, existing.thumbnail);
+      }
+      existing.thumbnail = '';
+      repaired = true;
+    }
+    if (!existing.previewImageId && !existing._pendingThumbDataUrl && rawInlineThumb) {
+      setPendingThumbDataUrl(existing, rawInlineThumb);
       repaired = true;
     }
     if (raw.encodings && typeof raw.encodings === 'object') {
@@ -674,18 +1037,13 @@ export function upsertFilterIntoLibrary(library, raw) {
     return { filter: existing, added: false, repaired };
   }
 
-  const smallThumb =
-    typeof raw.thumbnail === 'string' && raw.thumbnail.startsWith('data:image/') && raw.thumbnail.length <= 28000
-      ? raw.thumbnail
-      : '';
-
   const filter = {
     id: raw.id || `vibe_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: String(raw.name || '画风滤镜').trim().slice(0, 28),
     imageId: String(raw.imageId || ''),
     previewImageId: String(raw.previewImageId || ''),
     vibeDataId: String(raw.vibeDataId || ''),
-    thumbnail: smallThumb,
+    thumbnail: '',
     defaultStrength: clampStrength(raw.defaultStrength ?? raw.strength, 0.6),
     allEnabled: raw.allEnabled !== false,
     infoExtracted: clampInfo(raw.infoExtracted ?? raw.infoExtract, 1),
@@ -694,6 +1052,10 @@ export function upsertFilterIntoLibrary(library, raw) {
     source: raw.source || 'vibe-file',
     legacyKey: raw.legacyKey || '',
   };
+
+  if (!filter.previewImageId && rawInlineThumb) {
+    setPendingThumbDataUrl(filter, rawInlineThumb);
+  }
 
   library.push(filter);
   return { filter, added: true, repaired: false };
@@ -778,11 +1140,17 @@ export function ensureVibeStore(cfg = getConfig()) {
     ref.vibeGroups['默认分组'] = { name: '默认分组', items: [] };
   }
 
-  // 建立滤镜库索引并清理失效引用
+  // 建立滤镜库索引并清理失效引用（同时将历史残留的内联 thumbnail 剥离出 settings.json）
   const libMap = new Map();
   for (const f of ref.vibeLibrary) {
     f.allEnabled = f.allEnabled !== false;
     f.defaultStrength = clampStrength(f.defaultStrength, 0.6);
+    if (typeof f.thumbnail === 'string' && f.thumbnail.startsWith('data:image/')) {
+      if (!f._pendingThumbDataUrl) {
+        setPendingThumbDataUrl(f, f.thumbnail);
+      }
+      f.thumbnail = '';
+    }
     libMap.set(f.id, f);
   }
   for (const grp of Object.values(ref.vibeGroups)) {
@@ -1067,7 +1435,7 @@ export async function hydrateVibeGroupMetadata(vibeList) {
 }
 
 /**
- * 将单条 vibeObj 写入 chatu8_config_images 并构造滤镜库标准条目
+ * 将单条 vibeObj 写入酒馆正常存储空间（user/images/huimeng_config/）并构造滤镜库标准条目
  */
 async function persistVibeObjectAsFilter(
   vibeObj,
@@ -1076,6 +1444,7 @@ async function persistVibeObjectAsFilter(
     strength,
     infoExtracted,
     imageId = '',
+    previewImageId = '',
     thumbnail = '',
     source = 'vibe-file',
     idxSeed = 0,
@@ -1093,10 +1462,20 @@ async function persistVibeObjectAsFilter(
     try {
       const imgDataUrl = vibeObj.image.startsWith('data:')
         ? vibeObj.image
-        : `data:image/png;base64,${vibeObj.image}`;
+        : `data:image/png;base64,${vibeObj.image.replace(/\s+/g, '')}`;
       resolvedImageId = await saveConfigImage(imgDataUrl);
     } catch {
       resolvedImageId = '';
+    }
+  }
+
+  let resolvedPreviewId = previewImageId || '';
+  const preview = thumbnail || extractVibePreviewDataUrl(vibeObj);
+  if (!resolvedPreviewId && preview) {
+    try {
+      resolvedPreviewId = await saveConfigImage(preview);
+    } catch {
+      resolvedPreviewId = '';
     }
   }
 
@@ -1105,15 +1484,13 @@ async function persistVibeObjectAsFilter(
     encodings[mk] = vibeDataId;
   }
 
-  const preview = thumbnail || extractVibePreviewDataUrl(vibeObj);
-  const smallThumb = preview && preview.length <= 28000 ? preview : '';
-
   return {
     id: `vibe_${Date.now()}_${idxSeed}_${Math.random().toString(36).slice(2, 6)}`,
     name: String(name || vibeObj.name || `画风滤镜 ${idxSeed + 1}`).trim().slice(0, 28),
     imageId: resolvedImageId,
+    previewImageId: resolvedPreviewId,
     vibeDataId,
-    thumbnail: smallThumb,
+    thumbnail: '',
     defaultStrength: clampStrength(strength ?? vibeObj.importInfo?.strength, 0.6),
     infoExtracted: clampInfo(infoExtracted ?? vibeObj.importInfo?.information_extracted, 1),
     encodings,
@@ -1223,12 +1600,15 @@ export async function importVibeFileOrGroupText(
       if (!vibeObj) continue;
       const presetHit = presetByVibeId.get(oldVdId);
       const oldImgId = presetHit?.preset?.imageId || '';
+      const oldPreviewId = presetHit?.preset?.previewImageId || '';
       const mappedImgId = (oldImgId && presetImagesMap[oldImgId]) || '';
+      const mappedPreviewId = (oldPreviewId && presetImagesMap[oldPreviewId]) || '';
       const filter = await persistVibeObjectAsFilter(vibeObj, {
         name: presetHit?.presetName || vibeObj.name || `导入滤镜 #${idx + 1}`,
         strength: presetHit?.preset?.strength,
         infoExtracted: presetHit?.preset?.infoExtract ?? presetHit?.preset?.infoExtracted,
         imageId: mappedImgId,
+        previewImageId: mappedPreviewId,
         thumbnail: presetHit?.preset?.thumbnail || '',
         source: 'vibe-file',
         idxSeed: idx++,
@@ -1261,6 +1641,9 @@ export async function importVibeFileOrGroupText(
         if (!vRef || typeof vRef !== 'object' || !vRef.vibeDataId) return;
         const libFilter = oldVdToFilter.get(vRef.vibeDataId);
         if (!libFilter) return;
+        if (!libFilter.previewImageId && vRef.previewImageId && presetImagesMap[vRef.previewImageId]) {
+          libFilter.previewImageId = presetImagesMap[vRef.previewImageId];
+        }
         if (vRef.name && /^导入滤镜 #\d+$/.test(libFilter.name)) {
           libFilter.name = String(vRef.name).trim().slice(0, 28);
         }
@@ -1319,6 +1702,7 @@ export async function importVibeFileOrGroupText(
     for (const [pName, preset] of Object.entries(parsed.presets)) {
       if (!preset || typeof preset !== 'object') continue;
       const mappedImgId = preset.imageId && imgMap[preset.imageId] ? imgMap[preset.imageId] : '';
+      const mappedPreviewId = preset.previewImageId && imgMap[preset.previewImageId] ? imgMap[preset.previewImageId] : '';
       const rawVd = preset.vibeDataId ? vibeDataDict[preset.vibeDataId] : null;
       const vibeObj = rawVd ? parseVibeFileContent(rawVd)[0] : null;
 
@@ -1329,15 +1713,21 @@ export async function importVibeFileOrGroupText(
           strength: preset.strength,
           infoExtracted: preset.infoExtract ?? preset.infoExtracted,
           imageId: mappedImgId,
+          previewImageId: mappedPreviewId,
           thumbnail: preset.thumbnail || '',
           source: 'vibe-file',
           idxSeed: idx++,
         });
-      } else if (mappedImgId) {
+      } else if (mappedImgId || mappedPreviewId) {
+        let thumbPreviewId = mappedPreviewId;
+        if (!thumbPreviewId && typeof preset.thumbnail === 'string' && preset.thumbnail.startsWith('data:image/')) {
+          thumbPreviewId = await saveConfigImage(preset.thumbnail).catch(() => '');
+        }
         filter = {
           id: `vibe_preset_${Date.now()}_${idx++}_${Math.random().toString(36).slice(2, 6)}`,
           name: String(preset.name || pName).slice(0, 28),
           imageId: mappedImgId,
+          previewImageId: thumbPreviewId,
           vibeDataId: '',
           thumbnail: '',
           defaultStrength: clampStrength(preset.strength, 0.6),
@@ -1404,9 +1794,28 @@ export async function exportVibeGroupAsJson(groupId, cfg = getConfig()) {
     const parsed = parseVibeFileContent(rawText)[0];
     if (!parsed) continue;
 
+    let exportPreviewId = v.previewImageId || '';
+    if (exportPreviewId && !presetImages[exportPreviewId]) {
+      const prevData = await getConfigImage(exportPreviewId).catch(() => null);
+      if (prevData) presetImages[exportPreviewId] = prevData;
+    }
+    if (v.imageId && !presetImages[v.imageId]) {
+      const imgData = await getConfigImage(v.imageId).catch(() => null);
+      if (imgData) presetImages[v.imageId] = imgData;
+    }
+    if (!exportPreviewId && !v.imageId) {
+      const resolvedThumb = await resolveVibeItemThumbnail(v).catch(() => null);
+      if (resolvedThumb) {
+        exportPreviewId = `prev_${v.id}`;
+        presetImages[exportPreviewId] = resolvedThumb;
+      }
+    }
+
     vibeData[textId] = parsed;
     exportedVibes.push({
       vibeDataId: textId,
+      imageId: v.imageId || '',
+      previewImageId: exportPreviewId,
       strength: Number(v.strength ?? 0.6),
       name: v.name || '',
       enabled: v.enabled !== false,
@@ -1417,14 +1826,10 @@ export async function exportVibeGroupAsJson(groupId, cfg = getConfig()) {
       name: presetName,
       vibeDataId: textId,
       imageId: v.imageId || '',
-      thumbnail: v.thumbnail || '',
+      previewImageId: exportPreviewId,
+      thumbnail: '',
       strength: Number(v.strength ?? 0.6),
     };
-
-    if (v.imageId && !presetImages[v.imageId]) {
-      const imgData = await getConfigImage(v.imageId).catch(() => null);
-      if (imgData) presetImages[v.imageId] = imgData;
-    }
   }
 
   if (exportedVibes.length === 0) {
@@ -1552,6 +1957,7 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
       name: preset.name || pName,
       vibeDataId: preset.vibeDataId || '',
       imageId: preset.imageId || '',
+      previewImageId: preset.previewImageId || '',
       thumbnail: preset.thumbnail || '',
       defaultStrength: preset.strength ?? 0.6,
       infoExtracted: preset.infoExtract ?? preset.infoExtracted ?? 1,
@@ -1591,9 +1997,21 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
 
       const vdId = gv.vibeDataId || presetRef?.vibeDataId || '';
       const imgId = gv.imageId || presetRef?.imageId || '';
+      const prevImgId = gv.previewImageId || presetRef?.previewImageId || '';
+      const thumbStr = gv.thumbnail || presetRef?.thumbnail || '';
       if (!vdId && !imgId) return;
 
       let libFilter = vdId ? filterByVibeDataId.get(vdId) : null;
+      if (libFilter && (prevImgId || thumbStr)) {
+        const patchRes = upsertFilterIntoLibrary(library, {
+          id: libFilter.id,
+          vibeDataId: vdId,
+          imageId: imgId,
+          previewImageId: prevImgId,
+          thumbnail: thumbStr,
+        });
+        if (patchRes?.repaired) repairedCount++;
+      }
       if (!libFilter) {
         const modelStr = gv.model || presetRef?.model || legacy.novelaimode || '';
         const encKey = modelStr ? getVibeEncodingKeyForModel(modelStr) : '';
@@ -1607,7 +2025,8 @@ export function importLegacyVibes(legacy, cfg = getConfig()) {
           name: gv.name || matched?.presetName || `${groupTitle} #${idx + 1}`,
           vibeDataId: vdId,
           imageId: imgId,
-          thumbnail: gv.thumbnail || presetRef?.thumbnail || '',
+          previewImageId: prevImgId,
+          thumbnail: thumbStr,
           defaultStrength: gv.strength ?? presetRef?.strength ?? 0.6,
           infoExtracted: gv.infoExtract ?? gv.infoExtracted ?? presetRef?.infoExtract ?? 1,
           encodings,
@@ -2017,3 +2436,211 @@ export async function resolveDirectorRefPayloadForModel(actualModel, extraBoundR
     count: imagesCached.length,
   };
 }
+
+let syncAssetsQueue = Promise.resolve();
+
+/**
+ * 全量同步并迁移所有配置级资源（Vibe 预览图、Vibe 原图与编码、画风封面、角色参考图）到酒馆正常存储空间：
+ * 1) 将内联 thumbnail / _pendingThumbDataUrl 全部落盘为酒馆文件，保证 settings.json 零 Base64 膨胀
+ * 2) 将仍停留在浏览器 IndexedDB 或旧版目录的 ID 自动上传到 user/images/huimeng_config/，实现手机/电脑无缝同步
+ * 3) 对缺少 previewImageId 的 .naiv4vibe 滤镜自动从底层编码 JSON 提取内嵌预览图落盘修复
+ * 4) 自动清理浏览器 chatu8_config_images 中属于绘梦且已完成上云的残留缓存（保留 st-chatu8 引用项不破坏旧版）
+ */
+export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache = true } = {}) {
+  const job = syncAssetsQueue.then(async () => {
+    ensureVibeStore(cfg);
+    let migratedCount = 0;
+    let recoveredPreviews = 0;
+    let cleanedIdbCount = 0;
+    let cfgChanged = false;
+    const assetMap = getSyncedAssetPathsMap(cfg);
+    const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
+    // 双向对齐 assetPaths 与 config_registry，确保老数据与跨端同步路径一致
+    for (const [aid, entry] of Object.entries(registry)) {
+      if (entry?.path && !assetMap[aid]?.path) {
+        assetMap[aid] = {
+          path: entry.path,
+          kind: entry.kind || 'image',
+          mimeType: entry.mimeType || '',
+          date: entry.date || Date.now(),
+        };
+        cfgChanged = true;
+      }
+    }
+
+    const ensureImageOnServer = async (id) => {
+      if (!id || typeof id !== 'string') return false;
+      if (assetMap[id]?.path || registry[id]?.path) {
+        if (!assetMap[id]?.path && registry[id]?.path) {
+          assetMap[id] = {
+            path: registry[id].path,
+            kind: 'image',
+            mimeType: registry[id].mimeType || '',
+            date: registry[id].date || Date.now(),
+          };
+          cfgChanged = true;
+        }
+        return true;
+      }
+      const dataUrl = await getConfigImage(id, { autoMigrate: false }).catch(() => null);
+      if (!dataUrl) return false;
+      try {
+        await saveConfigImage(dataUrl, id);
+        migratedCount++;
+        cfgChanged = true;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    const ensureTextOnServer = async (id) => {
+      if (!id || typeof id !== 'string') return false;
+      if (assetMap[id]?.path || registry[id]?.path) {
+        if (!assetMap[id]?.path && registry[id]?.path) {
+          assetMap[id] = {
+            path: registry[id].path,
+            kind: 'text',
+            mimeType: 'application/json',
+            date: registry[id].date || Date.now(),
+          };
+          cfgChanged = true;
+        }
+        return true;
+      }
+      const txt = await getConfigText(id, { autoMigrate: false }).catch(() => null);
+      if (!txt) return false;
+      try {
+        await saveConfigText(txt, id);
+        migratedCount++;
+        cfgChanged = true;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    // 1) 同步 Vibe 滤镜库预览图、原图与编码
+    const library = Array.isArray(cfg.references?.vibeLibrary) ? cfg.references.vibeLibrary : [];
+    for (const v of library) {
+      if (!v || typeof v !== 'object') continue;
+
+      const inlineThumb =
+        (typeof v._pendingThumbDataUrl === 'string' && v._pendingThumbDataUrl.startsWith('data:image/')
+          ? v._pendingThumbDataUrl
+          : '') ||
+        (typeof v.thumbnail === 'string' && v.thumbnail.startsWith('data:image/') ? v.thumbnail : '');
+
+      if (inlineThumb) {
+        try {
+          const savedPrevId = await saveConfigImage(inlineThumb, v.previewImageId || '');
+          if (v.previewImageId !== savedPrevId) {
+            v.previewImageId = savedPrevId;
+            cfgChanged = true;
+          }
+          recoveredPreviews++;
+        } catch {
+          // 忽略单张失败
+        }
+        if (v.thumbnail) {
+          v.thumbnail = '';
+          cfgChanged = true;
+        }
+        delete v._pendingThumbDataUrl;
+      } else if (v.thumbnail) {
+        v.thumbnail = '';
+        cfgChanged = true;
+      }
+
+      if (v.previewImageId) await ensureImageOnServer(v.previewImageId);
+      if (v.imageId) await ensureImageOnServer(v.imageId);
+      if (v.vibeDataId) await ensureTextOnServer(v.vibeDataId);
+
+      const encValues = v.encodings && typeof v.encodings === 'object' ? Object.values(v.encodings) : [];
+      for (const tid of encValues) {
+        if (tid && tid !== v.vibeDataId) {
+          await ensureTextOnServer(tid);
+        }
+      }
+
+      // 若早先导入 .naiv4vibe 时 >28KB 预览图曾被丢弃，自动从底层编码 JSON 找回预览图并落盘
+      if (!v.previewImageId && !v.imageId) {
+        const textId = v.vibeDataId || encValues[0] || '';
+        if (textId) {
+          const rawTxt = await getConfigText(textId).catch(() => null);
+          const parsed = parseVibeFileContent(rawTxt)[0];
+          const extracted = extractVibePreviewDataUrl(parsed);
+          if (extracted) {
+            try {
+              v.previewImageId = await saveConfigImage(extracted);
+              recoveredPreviews++;
+              cfgChanged = true;
+            } catch {
+              // 忽略
+            }
+          }
+        }
+      }
+    }
+
+    // 2) 同步画风预设封面预览图
+    if (cfg.styles?.presets && typeof cfg.styles.presets === 'object') {
+      for (const preset of Object.values(cfg.styles.presets)) {
+        if (preset?.previewImageId) {
+          await ensureImageOnServer(preset.previewImageId);
+        }
+      }
+    }
+
+    // 3) 同步角色卡片绑定参考立绘图
+    if (Array.isArray(cfg.characters?.items)) {
+      for (const ch of cfg.characters.items) {
+        if (ch?.refImageId) {
+          await ensureImageOnServer(ch.refImageId);
+        }
+      }
+    }
+
+    // 4) 立即刷盘 config_registry
+    await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry, { immediate: true });
+
+    // 5) 清理浏览器 IndexedDB 中已落盘到酒馆存储且未被旧版 st-chatu8 引用的残留缓存
+    if (cleanBrowserCache && typeof indexedDB !== 'undefined' && (await hasExistingConfigIdb())) {
+      try {
+        const protectedIds = collectLegacyProtectedAssetIds();
+        const db = await openConfigImagesDB();
+        const allKeys = await new Promise((resolve, reject) => {
+          const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
+          const req = tx.objectStore(CONFIG_IDB_STORE).getAllKeys();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => reject(req.error);
+        });
+        for (const key of allKeys) {
+          const k = String(key || '');
+          if (!k || protectedIds.has(k)) continue;
+          if (registry[k]?.path) {
+            const ok = await deleteIdbConfigRecord(k);
+            if (ok) cleanedIdbCount++;
+          }
+        }
+      } catch {
+        // 忽略无 IndexedDB 或清理异常
+      }
+    }
+
+    if (cfgChanged) {
+      saveConfig('asset-sync', true);
+    }
+
+    return { migratedCount, recoveredPreviews, cleanedIdbCount, cfgChanged };
+  });
+
+  syncAssetsQueue = job.catch(() => ({
+    migratedCount: 0,
+    recoveredPreviews: 0,
+    cleanedIdbCount: 0,
+    cfgChanged: false,
+  }));
+  return job;
+}
+

@@ -147,6 +147,79 @@ const ALLOWED_TABS = new Set([
   'send_data',
 ]);
 
+// 本地预览台模拟 SillyTavern 服务端正常存储空间（user/images/<ch_name>/<filename>.<format>）
+const previewUserImages = new Map();
+
+function guessPreviewMime(filePath) {
+  const lower = String(filePath || '').toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
+  return 'image/png';
+}
+
+app.use(express.json({ limit: '60mb' }));
+
+app.post('/api/images/upload', (req, res) => {
+  const { image, format = 'png', ch_name = 'default', filename } = req.body || {};
+  if (!image || typeof image !== 'string') {
+    return res.status(400).json({ error: 'Missing base64 image data' });
+  }
+  const safeFolder = String(ch_name || 'default')
+    .trim()
+    .replace(/[\\/:*?"<>|..]+/g, '_') || 'default';
+  const safeExt = String(format || 'png')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '') || 'png';
+  const baseName = String(filename || `${Date.now()}`)
+    .trim()
+    .replace(/[\\/:*?"<>|..]+/g, '_') || `${Date.now()}`;
+
+  let finalName = baseName;
+  let relPath = `user/images/${safeFolder}/${finalName}.${safeExt}`;
+  let suffix = 1;
+  while (previewUserImages.has(relPath)) {
+    finalName = `${baseName}_${suffix++}`;
+    relPath = `user/images/${safeFolder}/${finalName}.${safeExt}`;
+  }
+
+  const rawB64 = image.includes(',') ? image.split(',')[1] : image;
+  const buf = Buffer.from(rawB64, 'base64');
+  previewUserImages.set(relPath, {
+    buffer: buf,
+    mimeType: guessPreviewMime(relPath),
+    updatedAt: Date.now(),
+  });
+  return res.json({ path: relPath });
+});
+
+app.post('/api/images/delete', (req, res) => {
+  const rawPath = String(req.body?.path || '').trim().replace(/^\/+/, '');
+  if (!rawPath || !rawPath.startsWith('user/images/')) {
+    return res.status(400).json({ error: 'Invalid path' });
+  }
+  previewUserImages.delete(rawPath);
+  return res.json({ ok: true });
+});
+
+app.get(/^\/user\/images\/(.+)$/, (req, res) => {
+  let subPath = req.params[0] || '';
+  try {
+    subPath = decodeURIComponent(subPath);
+  } catch {
+    // 保持原路径
+  }
+  const key = `user/images/${subPath}`;
+  const entry = previewUserImages.get(key);
+  if (!entry) {
+    return res.status(404).type('text/plain').send('Not found');
+  }
+  res.setHeader('Content-Type', entry.mimeType || 'application/octet-stream');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  return res.send(entry.buffer);
+});
+
 app.use('/scripts/extensions/third-party/huimeng', express.static(ROOT_DIR));
 app.use('/scripts/extensions/third-party/st-chatu8', express.static(path.join(ROOT_DIR, '_legacy')));
 app.use('/_legacy', express.static(path.join(ROOT_DIR, '_legacy')));

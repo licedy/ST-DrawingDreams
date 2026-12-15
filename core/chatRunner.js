@@ -21,7 +21,7 @@ import {
   loadLegacyStegoStorage,
 } from './storage.js';
 import { generateImageWithNovelAI, isTagGenerating } from './novelai.js';
-import { findProtectedTagRanges, stripProtectedTagBlocks } from './cleaner.js';
+import { findProtectedTagRanges, stripProtectedTagBlocks, getConfiguredStripTags } from './cleaner.js';
 import { downloadCleanImage } from './sanitizer.js';
 import { generateTagWithAssistant } from './assistant.js';
 
@@ -394,11 +394,99 @@ export function setChatRunnerCallbacks({ onPreview, onNotify, onEditTag, onInpai
   onInpaintRequest = onInpaint || null;
 }
 
-function buildTagPattern(cfg) {
-  const start = cfg.general.startTag;
-  const end = cfg.general.endTag;
-  if (!start || !end) return null;
-  return new RegExp(`${escapeRegExp(start)}([\\s\\S]*?)${escapeRegExp(end)}`, 'g');
+const SAFE_HTML_TAGS = new Set([
+  'DIV', 'P', 'SPAN', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'FOOTER', 'ASIDE',
+  'BLOCKQUOTE', 'UL', 'OL', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BR', 'HR',
+  'EM', 'STRONG', 'B', 'I', 'U', 'S', 'DEL', 'INS', 'MARK', 'SMALL', 'SUB', 'SUP',
+  'A', 'IMG', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TD', 'TH', 'DETAILS', 'SUMMARY',
+]);
+
+function buildProtectedDomTagSet(cfg = getConfig()) {
+  const set = new Set();
+  for (const raw of getConfiguredStripTags(cfg)) {
+    const clean = String(raw || '').replace(/^[<\s/]+|[>\s]+$/g, '').toUpperCase();
+    if (clean && !SAFE_HTML_TAGS.has(clean)) {
+      set.add(clean);
+    }
+  }
+  return set;
+}
+
+/**
+ * 安全扫描文本中的 startTag ... endTag 块：
+ * - 严禁未闭合的 startTag 跨越后续另一个 startTag（彻底杜绝第一个 image### 漏闭标签或闭标签被转义时，误把第二个 image### 里的 ### 当作闭标签而吞掉中间全部正文）
+ * - 对称分隔符（如 ###...###）自动拦截跨段落长篇中文叙事正文，防止误吞章节标题间的小说内容
+ */
+export function findSafeTagMatches(text, startTag, endTag, protectedRanges = []) {
+  if (!text || !startTag || !endTag) return [];
+  const overlapsProtected = (s, e) =>
+    Array.isArray(protectedRanges) &&
+    protectedRanges.some((r) => s < r.end && e > r.start);
+
+  const matches = [];
+  let cursor = 0;
+
+  while (cursor < text.length) {
+    const sIdx = text.indexOf(startTag, cursor);
+    if (sIdx === -1) break;
+
+    const contentStart = sIdx + startTag.length;
+    if (overlapsProtected(sIdx, contentStart)) {
+      cursor = contentStart;
+      continue;
+    }
+
+    if (startTag !== endTag) {
+      const nextStartIdx = text.indexOf(startTag, contentStart);
+      const eIdx = text.indexOf(endTag, contentStart);
+      if (eIdx === -1) break;
+
+      // 若下一个 startTag 出现在当前找到的 endTag 之前（或 startTag 本身包含 endTag 后缀如 image### 与 ###），说明当前 startTag 未正常闭合，跳到下一个 startTag，绝不跨段吞掉中间正文
+      const hitsNextStart =
+        nextStartIdx !== -1 &&
+        (nextStartIdx < eIdx || (nextStartIdx === eIdx && startTag.length > endTag.length));
+      if (hitsNextStart) {
+        cursor = nextStartIdx;
+        continue;
+      }
+
+      const endIndex = eIdx + endTag.length;
+      if (overlapsProtected(sIdx, endIndex)) {
+        cursor = nextStartIdx !== -1 && nextStartIdx < endIndex ? nextStartIdx : endIndex;
+        continue;
+      }
+
+      matches.push({
+        content: text.slice(contentStart, eIdx),
+        startIndex: sIdx,
+        endIndex,
+      });
+      cursor = endIndex;
+    } else {
+      const eIdx = text.indexOf(endTag, contentStart);
+      if (eIdx === -1) break;
+      const endIndex = eIdx + endTag.length;
+      if (overlapsProtected(sIdx, endIndex)) {
+        cursor = endIndex;
+        continue;
+      }
+      const candidate = text.slice(contentStart, eIdx);
+      const strippedVars = candidate.replace(/\$[^$\n]{1,120}\$/g, '');
+      const cjkCount = (strippedVars.match(/[\u4e00-\u9fff]/g) || []).length;
+      if (cjkCount > 80 && /\n\s*\n/.test(strippedVars)) {
+        cursor = eIdx;
+        continue;
+      }
+      matches.push({
+        content: candidate,
+        startIndex: sIdx,
+        endIndex,
+      });
+      cursor = endIndex;
+    }
+  }
+
+  return matches;
 }
 
 function applyDisplayPrefsToSlot(wrapEl, cfg = getConfig()) {
@@ -1545,15 +1633,83 @@ function triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement) {
     });
 }
 
-function buildDomTextMap(rootElement, doc) {
+/**
+ * 识别 Markdown（Showdown / Marked）将独立成行的 ### 转成的纯井号标题节点：
+ * - Showdown: "\n###\n" -> <h2>#</h2>（H2 + 1 个 '#' = 3 个 '#'）
+ * - Marked / CommonMark: "\n###\n" -> <h3></h3>（H3 + 0 个 '#' = 3 个 '#'）
+ */
+function getPureHashHeadingCount(el) {
+  if (!el || el.nodeType !== Node.ELEMENT_NODE) return 0;
+  const m = /^H([1-6])$/.exec(el.tagName);
+  if (!m) return 0;
+  if (el.querySelector && el.querySelector('.hm-slot-wrap, img, video, iframe, button')) return 0;
+  const txt = (el.textContent || '').trim();
+  if (txt === '') {
+    return Number(m[1]);
+  }
+  if (/^#{1,6}$/.test(txt)) {
+    return Number(m[1]) + txt.length;
+  }
+  return 0;
+}
+
+function isMarkdownHashHeadingNode(node) {
+  if (!node) return false;
+  const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+  if (!el) return false;
+  const heading = el.closest?.('h1, h2, h3, h4, h5, h6');
+  return getPureHashHeadingCount(heading) > 0;
+}
+
+function buildDomTextMap(rootElement, doc, cfg = getConfig()) {
+  const protectedTagSet = buildProtectedDomTagSet(cfg);
+  const isInsideProtectedDom = (el) => {
+    let cur = el;
+    while (cur && cur !== rootElement && cur.nodeType === Node.ELEMENT_NODE) {
+      if (protectedTagSet.has(cur.tagName)) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
   const walker = doc.createTreeWalker(rootElement, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
-      const parent = node.parentElement;
-      if (node.nodeType === Node.ELEMENT_NODE && node.tagName !== 'BR') {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        if (CODE_TAGS.has(node.tagName) || protectedTagSet.has(node.tagName)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (
+          node.classList &&
+          (node.classList.contains('hm-slot-wrap') ||
+            node.classList.contains('hm-ext-bar') ||
+            node.classList.contains('image-tag-button') ||
+            node.classList.contains('st-chatu8-image-span'))
+        ) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        const cls = typeof node.className === 'string' ? node.className : '';
+        if (cls && CODE_CLASSES.some((c) => cls.includes(c))) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (node.tagName === 'BR') {
+          return NodeFilter.FILTER_ACCEPT;
+        }
+        // 将独立成行被转成 <h2>#</h2> / <h3></h3> 的闭/开标签原地还原为真实 ### 文本映射并整体接管该节点
+        if (getPureHashHeadingCount(node) > 0) {
+          return NodeFilter.FILTER_ACCEPT;
+        }
         return NodeFilter.FILTER_SKIP;
       }
+
+      const parent = node.parentElement;
       if (!parent) return NodeFilter.FILTER_REJECT;
       if (CODE_TAGS.has(parent.tagName)) return NodeFilter.FILTER_REJECT;
+      if (getPureHashHeadingCount(parent) > 0 || getPureHashHeadingCount(parent.closest?.('h1, h2, h3, h4, h5, h6')) > 0) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (isInsideProtectedDom(parent)) {
+        return NodeFilter.FILTER_REJECT;
+      }
       if (parent.closest('.hm-slot-wrap, .hm-ext-bar, .image-tag-button, .st-chatu8-image-span')) {
         return NodeFilter.FILTER_REJECT;
       }
@@ -1570,7 +1726,15 @@ function buildDomTextMap(rootElement, doc) {
   let node;
   while ((node = walker.nextNode())) {
     const start = logicalText.length;
-    const text = node.nodeType === Node.TEXT_NODE ? node.textContent : '\n';
+    let text = '\n';
+    if (node.nodeType === Node.TEXT_NODE) {
+      text = node.textContent;
+    } else if (node.tagName !== 'BR') {
+      const hashCount = getPureHashHeadingCount(node);
+      if (hashCount > 0) {
+        text = `\n${'#'.repeat(hashCount)}\n`;
+      }
+    }
     logicalText += text;
     nodeInfos.push({ node, start, end: logicalText.length });
   }
@@ -1599,16 +1763,6 @@ function buildNormalizedIndexMap(text) {
     origIndices.push(i);
   }
   return { norm: chars.join(''), origIndices };
-}
-
-function isMarkdownHashHeadingNode(node) {
-  if (!node) return false;
-  const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
-  if (!el) return false;
-  const heading = el.closest?.('h1, h2, h3, h4, h5, h6');
-  if (!heading) return false;
-  const txt = (heading.textContent || '').trim();
-  return txt === '' || /^#{1,6}$/.test(txt);
 }
 
 function cleanupEmptyAncestorBlocks(candidates, stopRoot) {
@@ -1677,6 +1831,16 @@ function insertSlotAtLogicalRange(
     return false;
   }
 
+  // 安全铁律：任何标签替换区间绝不允许跨越或吞掉已渲染的插图槽位
+  try {
+    const fragCheck = range.cloneContents();
+    if (fragCheck.querySelector && fragCheck.querySelector('.hm-slot-wrap')) {
+      return false;
+    }
+  } catch {
+    // 忽略克隆检查异常
+  }
+
   range.deleteContents();
 
   const wrap = doc.createElement('div');
@@ -1721,6 +1885,23 @@ function getTagScanSpecs(cfg) {
   return specs;
 }
 
+function extractRawMessageTextForElement(rootElement) {
+  const mesRoot = rootElement?.closest?.('.mes');
+  const mesIdStr = mesRoot?.getAttribute?.('mesid');
+  if (mesIdStr === null || mesIdStr === undefined || mesIdStr === '') return '';
+  const mesId = Number(mesIdStr);
+  if (!Number.isFinite(mesId)) return '';
+
+  const ctx = getStContext();
+  const msgObj = Array.isArray(ctx.chat) ? ctx.chat[mesId] : null;
+  if (!msgObj) return '';
+  let rawMes = typeof msgObj.mes === 'string' ? msgObj.mes : '';
+  if (!rawMes && Array.isArray(msgObj.swipes) && Number.isInteger(msgObj.swipe_id)) {
+    rawMes = String(msgObj.swipes[msgObj.swipe_id] || '');
+  }
+  return rawMes;
+}
+
 /**
  * 原文辅助兜底渲染：
  * 当酒馆 Markdown（Showdown）把独立行 ### 转成 <h2>#</h2> 或把下划线吃成 <em> 时（常见于小铅笔编辑取消后或空行 ### 场景），
@@ -1732,21 +1913,10 @@ async function recoverMarkdownMangledTagsFromRawMessage(
   cfg,
   { allowAutoGenerate = false } = {}
 ) {
-  const mesRoot = rootElement.closest?.('.mes');
-  const mesIdStr = mesRoot?.getAttribute?.('mesid');
-  if (mesIdStr === null || mesIdStr === undefined || mesIdStr === '') return 0;
-  const mesId = Number(mesIdStr);
-  if (!Number.isFinite(mesId)) return 0;
-
-  const ctx = getStContext();
-  const msgObj = Array.isArray(ctx.chat) ? ctx.chat[mesId] : null;
-  if (!msgObj) return 0;
-  let rawMes = typeof msgObj.mes === 'string' ? msgObj.mes : '';
-  if (!rawMes && Array.isArray(msgObj.swipes) && Number.isInteger(msgObj.swipe_id)) {
-    rawMes = String(msgObj.swipes[msgObj.swipe_id] || '');
-  }
+  const rawMes = extractRawMessageTextForElement(rootElement);
   if (!rawMes) return 0;
 
+  const ctx = getStContext();
   const specs = getTagScanSpecs(cfg);
   const safeRaw = stripProtectedTagBlocks(rawMes, cfg);
   let replaced = 0;
@@ -1754,16 +1924,18 @@ async function recoverMarkdownMangledTagsFromRawMessage(
   for (const spec of specs) {
     const { startTag, endTag, cacheOnly } = spec;
     if (!safeRaw.includes(startTag)) continue;
-    const pattern = new RegExp(`${escapeRegExp(startTag)}([\\s\\S]*?)${escapeRegExp(endTag)}`, 'g');
+    const foundBlocks = findSafeTagMatches(safeRaw, startTag, endTag);
+    if (foundBlocks.length === 0) continue;
 
+    // 统计本条消息内每个 md5 的预期出现总次数，支持同楼层多个相同或不同 Tag 精准对齐
+    const expectedCountByMd5 = new Map();
     const rawMatches = [];
-    let m;
-    while ((m = pattern.exec(safeRaw)) !== null) {
-      const rawContent = m[1] || '';
+    for (const blk of foundBlocks) {
+      const rawContent = blk.content || '';
       const normalizedTag = normalizeTagForKey(rawContent);
       if (!normalizedTag) continue;
       const md5Key = computeTagMd5(normalizedTag);
-      if (rootElement.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`)) continue;
+      expectedCountByMd5.set(md5Key, (expectedCountByMd5.get(md5Key) || 0) + 1);
       rawMatches.push({ rawContent, normalizedTag, md5Key });
     }
     if (rawMatches.length === 0) continue;
@@ -1771,7 +1943,14 @@ async function recoverMarkdownMangledTagsFromRawMessage(
     for (const item of rawMatches) {
       const cached = await findCachedImageForTag(item.rawContent, item.normalizedTag);
       const effectiveMd5 = cached?.md5 || item.md5Key;
-      if (rootElement.querySelector(`.hm-slot-wrap[data-hm-md5="${effectiveMd5}"]`)) continue;
+      const expectedTotal = Math.max(
+        expectedCountByMd5.get(item.md5Key) || 1,
+        expectedCountByMd5.get(effectiveMd5) || 0
+      );
+      const renderedCount = rootElement.querySelectorAll(
+        `.hm-slot-wrap[data-hm-md5="${effectiveMd5}"], .hm-slot-wrap[data-hm-md5="${item.md5Key}"]`
+      ).length;
+      if (renderedCount >= expectedTotal) continue;
 
       const hasCachedImg = Boolean(cached && cached.src);
       // 跨格式历史兼容项（cacheOnly）仅命中已有缓存图才替换，避免误伤无关 HTML 标签
@@ -1779,7 +1958,7 @@ async function recoverMarkdownMangledTagsFromRawMessage(
         continue;
       }
 
-      const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
+      const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc, cfg);
       if (!logicalText.trim()) continue;
 
       const domMap = buildNormalizedIndexMap(logicalText);
@@ -1790,20 +1969,24 @@ async function recoverMarkdownMangledTagsFromRawMessage(
       let normStart = domMap.norm.indexOf(tagMap.norm);
       let normEnd = normStart !== -1 ? normStart + tagMap.norm.length : -1;
 
-      // 兜底：若中间有字符被 Markdown 替换，用首尾锚点精准定界
+      // 兜底：若中间有字符被 Markdown 替换，用首尾锚点严格近距定界（严禁跨段跳到同楼层另一张图的锚点）
       if (normStart === -1 && tagMap.norm.length >= 24) {
         const headLen = Math.min(32, Math.floor(tagMap.norm.length / 2));
         const tailLen = Math.min(28, Math.floor(tagMap.norm.length / 2));
         const headAnchor = tagMap.norm.slice(0, headLen);
         const tailAnchor = tagMap.norm.slice(-tailLen);
-        const hIdx = domMap.norm.indexOf(headAnchor);
-        if (hIdx !== -1) {
+        let searchPos = 0;
+        const maxSpan = Math.ceil(tagMap.norm.length * 1.18) + 28;
+        while (searchPos < domMap.norm.length) {
+          const hIdx = domMap.norm.indexOf(headAnchor, searchPos);
+          if (hIdx === -1) break;
           const tIdx = domMap.norm.indexOf(tailAnchor, hIdx + headLen);
-          const maxSpan = Math.max(tagMap.norm.length * 1.6 + 80, 400);
-          if (tIdx !== -1 && tIdx - hIdx <= maxSpan) {
+          if (tIdx !== -1 && tIdx + tailLen - hIdx <= maxSpan) {
             normStart = hIdx;
             normEnd = tIdx + tailLen;
+            break;
           }
+          searchPos = hIdx + 1;
         }
       }
 
@@ -1952,43 +2135,54 @@ export async function scanElementForImageTags(
 
   let replacedCount = 0;
 
-  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（含历史旧聊天经典标签只读兼容）
+  // 预先提取当前消息原文中的无损 Tag 表（用于在 Showdown 把 _ 吃成 <em> 时无损找回原始下划线）
+  const rawMes = rootElement.classList?.contains('mes_text')
+    ? extractRawMessageTextForElement(rootElement)
+    : '';
+  const safeRawForLookup = rawMes ? stripProtectedTagBlocks(rawMes, cfg) : '';
+  const ctx = rawMes ? getStContext() : null;
+
+  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（含独立行 ### -> <h2>#</h2> / <h3></h3> 原地还原）
   for (const spec of specs) {
     const { startTag, endTag, cacheOnly } = spec;
-    const rawTextFast = rootElement.textContent || '';
-    if (!rawTextFast.includes(startTag)) continue;
-
-    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
+    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc, cfg);
     if (!logicalText.includes(startTag)) continue;
 
     // 同层防误抓：跳过思考链与状态栏等受保护区块区间
     const protectedRanges = findProtectedTagRanges(logicalText, cfg);
-    const isInsideProtected = (startIdx, endIdx) =>
-      protectedRanges.some((r) => startIdx >= r.start && endIdx <= r.end);
-
-    const pattern = new RegExp(`${escapeRegExp(startTag)}([\\s\\S]*?)${escapeRegExp(endTag)}`, 'g');
-    const matches = [];
-    let m;
-    while ((m = pattern.exec(logicalText)) !== null) {
-      const startIndex = m.index;
-      const endIndex = m.index + m[0].length;
-      if (isInsideProtected(startIndex, endIndex)) continue;
-      matches.push({
-        content: m[1],
-        startIndex,
-        endIndex,
-      });
-    }
-
+    const matches = findSafeTagMatches(logicalText, startTag, endTag, protectedRanges);
     if (matches.length === 0) continue;
+
+    // 若存在酒馆消息原文，将 DOM 文本（可能被 Markdown 剥去 _ / *）精确对齐回原文无损 Tag
+    let rawByNorm = null;
+    if (safeRawForLookup && safeRawForLookup.includes(startTag)) {
+      const rawBlocks = findSafeTagMatches(safeRawForLookup, startTag, endTag);
+      if (rawBlocks.length > 0) {
+        rawByNorm = new Map();
+        for (const rb of rawBlocks) {
+          const sub = ctx ? ctx.substituteParams(rb.content) : rb.content;
+          const nm = buildNormalizedIndexMap(sub).norm;
+          if (nm && !rawByNorm.has(nm)) {
+            rawByNorm.set(nm, rb.content);
+          }
+        }
+      }
+    }
 
     // 查询每个匹配项的缓存状态（支持旧版 MD5 变体与缓存指纹反查）
     const resolvedMatches = [];
     for (const info of matches) {
-      const normalizedTag = normalizeTagForKey(info.content);
+      let effectiveRawContent = info.content;
+      if (rawByNorm) {
+        const domNorm = buildNormalizedIndexMap(info.content).norm;
+        if (domNorm && rawByNorm.has(domNorm)) {
+          effectiveRawContent = rawByNorm.get(domNorm);
+        }
+      }
+      const normalizedTag = normalizeTagForKey(effectiveRawContent);
       if (!normalizedTag) continue;
       const md5Key = computeTagMd5(normalizedTag);
-      const cached = await findCachedImageForTag(info.content, normalizedTag);
+      const cached = await findCachedImageForTag(effectiveRawContent, normalizedTag);
       resolvedMatches.push({ info, normalizedTag, md5Key: cached?.md5 || md5Key, cached });
     }
 
@@ -2031,7 +2225,7 @@ export async function scanElementForImageTags(
     }
   }
 
-  // 路径 B：原文辅助兜底（解决 Showdown 把 ### 变成 <h2>#</h2> 或吃掉下划线导致 DOM 匹配不到的问题）
+  // 路径 B：原文辅助兜底（解决极端 Markdown 过滤器改写开闭标签本身导致 DOM 直接匹配不到的问题）
   if (rootElement.classList?.contains('mes_text')) {
     replacedCount += await recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg, {
       allowAutoGenerate,
@@ -2529,12 +2723,13 @@ async function handleStreamingText(streamText) {
   if (typeof streamText !== 'string' || !streamText.includes(cfg.general.startTag)) return;
 
   const safeText = stripProtectedTagBlocks(streamText, cfg);
-  const pattern = buildTagPattern(cfg);
-  if (!pattern) return;
+  const startTag = cfg.general.startTag;
+  const endTag = cfg.general.endTag;
+  if (!startTag || !endTag) return;
 
-  let m;
-  while ((m = pattern.exec(safeText)) !== null) {
-    const tag = normalizeTagForKey(m[1]);
+  const streamMatches = findSafeTagMatches(safeText, startTag, endTag);
+  for (const blk of streamMatches) {
+    const tag = normalizeTagForKey(blk.content);
     if (!tag) continue;
     const md5Key = computeTagMd5(tag);
     if (pregenTriggeredMd5.has(md5Key)) continue;

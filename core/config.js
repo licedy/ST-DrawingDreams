@@ -5,11 +5,32 @@
  */
 
 import { getStContext } from './stBridge.js';
-import { importLegacyVibes } from './references.js';
+import {
+  importLegacyVibes,
+  syncConfigAssetsToServer,
+  getConfigImage,
+  getConfigText,
+  saveConfigImage,
+  saveConfigText,
+  resolveVibeItemThumbnail,
+} from './references.js';
+import { loadServerManifest, saveServerManifest, registerManifestPathHooks } from './serverFiles.js';
 
 export const EXTENSION_ID = 'huimeng';
 export const LEGACY_EXTENSION_ID = 'st-chatu8';
 export const MAX_GEN_LOGS = 50;
+export const GEN_LOGS_MANIFEST = 'gen_logs';
+
+function attachRuntimeLogsProperty(targetObj, initialLogs = []) {
+  const safeLogs = Array.isArray(initialLogs) ? initialLogs.slice(0, MAX_GEN_LOGS) : [];
+  Object.defineProperty(targetObj, 'logs', {
+    value: safeLogs,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  return targetObj;
+}
 
 export function createDefaultNaiProfile() {
   return {
@@ -96,12 +117,13 @@ export function createDefaultConfig() {
       ],
     },
     storage: {
-      target: 'browser', // browser | server
+      target: 'browser', // 'browser'（存到浏览器 IndexedDB）| 'server'（存到酒馆服务端）——仅控制聊天生图缓存，插件配置与 Vibe 始终存服务端正常目录以支持 TauriTavern 跨端同步
       compressionMode: 'none', // 'none'（原始无损PNG）| 'lossless_png'（100%无损PNG精简压缩）| 'webp_hq'（极高画质WebP 0.98）
       convertToJpeg: false, // 兼容旧版开关：旧配置开启时自动迁移为 'webp_hq'
       quickDelete: false,
       packClean: false,
-      serverStorage: {}, // { [md5]: { images: [...], index: 0, rawTag: '' } }
+      serverStorage: {}, // 旧版内联字段（已自动迁出至外置 gallery_index，始终保持空对象以防拖慢 settings.json）
+      manifestPaths: {}, // 外置索引文件真实服务端路径指针（仅几十字路径，跟随 TauriTavern 同步）
     },
     // 场景自动换画风（提示词触发器）
     triggers: {
@@ -121,6 +143,7 @@ export function createDefaultConfig() {
         '默认分组': { name: '默认分组', items: [] }, // items: [{ vibeId, enabled, strength }]
       },
       vibes: [], // 兼容更早版本平铺结构，会自动迁入 vibeLibrary + 默认分组
+      assetPaths: {}, // 配置资源服务端路径表 { [id]: { path, kind, mimeType } }，跟随 TauriTavern settings.json 跨端同步且零 Base64
       charRefEnabled: false,
       charRefs: [],
     },
@@ -168,7 +191,6 @@ export function createDefaultConfig() {
         selectedEntries: {},
       },
     },
-    logs: [],
   };
 }
 
@@ -187,6 +209,8 @@ function deepMergeDefaults(defaults, saved) {
       key === 'profiles' ||
       key === 'presets' ||
       key === 'serverStorage' ||
+      key === 'manifestPaths' ||
+      key === 'assetPaths' ||
       key === 'selectedWorlds' ||
       key === 'selectedEntries' ||
       key === 'vibeGroups'
@@ -218,10 +242,28 @@ function emitConfigChange(reason = 'update') {
 export function getConfig() {
   const ctx = getStContext();
   if (!ctx.extensionSettings[EXTENSION_ID] || !isPlainObject(ctx.extensionSettings[EXTENSION_ID])) {
-    ctx.extensionSettings[EXTENSION_ID] = createDefaultConfig();
+    const fresh = attachRuntimeLogsProperty(createDefaultConfig(), []);
+    Object.defineProperty(fresh, '__huimengHydrated', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+    ctx.extensionSettings[EXTENSION_ID] = fresh;
   } else if (!ctx.extensionSettings[EXTENSION_ID].__huimengHydrated) {
     const rawSaved = ctx.extensionSettings[EXTENSION_ID];
+    const legacyInlineLogs = Array.isArray(rawSaved.logs) ? rawSaved.logs : [];
     const merged = deepMergeDefaults(createDefaultConfig(), rawSaved);
+    delete merged.logs;
+
+    // 保留用户自选的聊天图片存储位置（存到浏览器 / 存到酒馆服务端）
+    merged.storage.target = merged.storage.target === 'server' ? 'server' : 'browser';
+    if (!isPlainObject(merged.storage.manifestPaths)) {
+      merged.storage.manifestPaths = {};
+    }
+    if (!isPlainObject(merged.references.assetPaths)) {
+      merged.references.assetPaths = {};
+    }
+
     // 兼容迁移旧版 convertToJpeg 开关 -> 三档压缩模式
     const rawCompressionMode = rawSaved?.storage?.compressionMode;
     if (
@@ -256,7 +298,17 @@ export function getConfig() {
       merged.styles.activePresetId = Object.keys(merged.styles.presets)[0];
     }
     if (!Array.isArray(merged.styles.replacements)) merged.styles.replacements = [];
-    if (!Array.isArray(merged.logs)) merged.logs = [];
+
+    // 将生图日志挂载为不可枚举内存属性，脱离 settings.json 序列化，彻底消除每次出图重写庞大 settings.json 的性能开销
+    attachRuntimeLogsProperty(merged, legacyInlineLogs);
+    if (legacyInlineLogs.length > 0) {
+      Object.defineProperty(merged, '__legacyLogsPendingFlush', {
+        value: true,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
 
     // 确保 Vibe 滤镜库与方案分组结构完整（兼容旧版 vibeGroups[].vibes 与平铺 vibes）
     if (!Array.isArray(merged.references.vibeLibrary)) {
@@ -282,6 +334,52 @@ export function getConfig() {
     ctx.extensionSettings[EXTENSION_ID] = merged;
   }
   return ctx.extensionSettings[EXTENSION_ID];
+}
+
+registerManifestPathHooks({
+  getPath(name) {
+    const cfg = getConfig();
+    return cfg?.storage?.manifestPaths?.[name] || '';
+  },
+  setPath(name, nextPath) {
+    const cfg = getConfig();
+    if (!cfg.storage.manifestPaths || typeof cfg.storage.manifestPaths !== 'object') {
+      cfg.storage.manifestPaths = {};
+    }
+    if (cfg.storage.manifestPaths[name] !== nextPath) {
+      cfg.storage.manifestPaths[name] = nextPath;
+      saveConfig('manifest-path');
+    }
+  },
+});
+
+export async function initServerLogsStorage() {
+  const cfg = getConfig();
+  const remoteLogs = await loadServerManifest(GEN_LOGS_MANIFEST, []);
+  const localLegacy = Array.isArray(cfg.logs) ? cfg.logs : [];
+
+  if (localLegacy.length > 0 || remoteLogs.length > 0) {
+    const seen = new Set();
+    const combined = [];
+    for (const item of [...localLegacy, ...remoteLogs]) {
+      if (!item || typeof item !== 'object') continue;
+      const key = item.id || `${item.time}_${item.rawTag || ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combined.push(item);
+    }
+    combined.sort((a, b) => (b.time || 0) - (a.time || 0));
+    attachRuntimeLogsProperty(cfg, combined.slice(0, MAX_GEN_LOGS));
+  } else {
+    attachRuntimeLogsProperty(cfg, []);
+  }
+
+  if (cfg.__legacyLogsPendingFlush) {
+    cfg.__legacyLogsPendingFlush = false;
+    await saveServerManifest(GEN_LOGS_MANIFEST, cfg.logs, { immediate: true });
+    saveConfig('slim-logs', true);
+  }
+  return cfg.logs;
 }
 
 export function getStorageCompressionMode(cfg = getConfig()) {
@@ -418,7 +516,9 @@ export function pickEffectiveStylePreset(cfg = getConfig()) {
 
 export function appendGenLog(entry) {
   const cfg = getConfig();
-  if (!Array.isArray(cfg.logs)) cfg.logs = [];
+  if (!Array.isArray(cfg.logs)) {
+    attachRuntimeLogsProperty(cfg, []);
+  }
   const item = {
     id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     time: Date.now(),
@@ -437,27 +537,32 @@ export function appendGenLog(entry) {
   if (cfg.logs.length > MAX_GEN_LOGS) {
     cfg.logs.length = MAX_GEN_LOGS;
   }
-  saveConfig('logs');
+  saveServerManifest(GEN_LOGS_MANIFEST, cfg.logs).catch(() => {});
+  emitConfigChange('logs');
   return item;
 }
 
 export function clearGenLogs() {
   const cfg = getConfig();
-  cfg.logs = [];
-  saveConfig('logs', true);
+  attachRuntimeLogsProperty(cfg, []);
+  saveServerManifest(GEN_LOGS_MANIFEST, cfg.logs, { immediate: true }).catch(() => {});
+  emitConfigChange('logs');
 }
 
-export function exportConfigJson({ includeLogs = false, includeServerIndex = false } = {}) {
+export function exportConfigJson({ includeLogs = false } = {}) {
   const cfg = getConfig();
   const clone = JSON.parse(JSON.stringify(cfg));
-  if (!includeLogs) clone.logs = [];
-  if (!includeServerIndex && clone.storage) {
+  if (clone.storage) {
+    clone.storage.target = clone.storage.target === 'server' ? 'server' : 'browser';
     clone.storage.serverStorage = {};
+  }
+  if (includeLogs && Array.isArray(cfg.logs)) {
+    clone.logs = [...cfg.logs];
   }
   return JSON.stringify(
     {
       format: 'huimeng-config',
-      schemaVersion: 1,
+      schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       data: clone,
     },
@@ -466,7 +571,89 @@ export function exportConfigJson({ includeLogs = false, includeServerIndex = fal
   );
 }
 
-export function importConfigJson(jsonText) {
+/**
+ * 导出包含完整关联资源包（Vibe 预览图、原图、编码数据、画风封面、角色参考立绘）的全量备份 JSON
+ * - 跨酒馆实例或换电脑导入时，所有 Vibe 预览图与参考图 100% 完整还原并直接写入酒馆存储空间
+ */
+export async function exportFullConfigBundleJson({ includeLogs = false } = {}) {
+  const cfg = getConfig();
+  await syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
+
+  const clone = JSON.parse(JSON.stringify(cfg));
+  if (clone.storage) {
+    clone.storage.target = clone.storage.target === 'server' ? 'server' : 'browser';
+    clone.storage.serverStorage = {};
+  }
+  if (includeLogs && Array.isArray(cfg.logs)) {
+    clone.logs = [...cfg.logs];
+  }
+
+  const imageIds = new Set();
+  const textIds = new Set();
+
+  const vibeList = Array.isArray(clone.references?.vibeLibrary) ? clone.references.vibeLibrary : [];
+  const liveVibes = Array.isArray(cfg.references?.vibeLibrary) ? cfg.references.vibeLibrary : [];
+
+  for (let i = 0; i < vibeList.length; i++) {
+    const v = vibeList[i];
+    if (!v || typeof v !== 'object') continue;
+    v.thumbnail = '';
+    if (v.previewImageId) imageIds.add(v.previewImageId);
+    if (v.imageId) imageIds.add(v.imageId);
+    if (v.vibeDataId) textIds.add(v.vibeDataId);
+    if (v.encodings && typeof v.encodings === 'object') {
+      for (const tid of Object.values(v.encodings)) {
+        if (tid) textIds.add(tid);
+      }
+    }
+    if (!v.previewImageId && !v.imageId) {
+      const liveItem = liveVibes[i] || v;
+      const fallbackThumb = await resolveVibeItemThumbnail(liveItem).catch(() => null);
+      if (fallbackThumb) {
+        const synthId = `cfgimg_prev_${v.id}`;
+        v.previewImageId = synthId;
+        imageIds.add(synthId);
+        await saveConfigImage(fallbackThumb, synthId).catch(() => {});
+      }
+    }
+  }
+
+  if (clone.styles?.presets && typeof clone.styles.presets === 'object') {
+    for (const preset of Object.values(clone.styles.presets)) {
+      if (preset?.previewImageId) imageIds.add(preset.previewImageId);
+    }
+  }
+
+  if (Array.isArray(clone.characters?.items)) {
+    for (const ch of clone.characters.items) {
+      if (ch?.refImageId) imageIds.add(ch.refImageId);
+    }
+  }
+
+  const assets = { images: {}, texts: {} };
+  for (const imgId of imageIds) {
+    const dataUrl = await getConfigImage(imgId).catch(() => null);
+    if (dataUrl) assets.images[imgId] = dataUrl;
+  }
+  for (const txtId of textIds) {
+    const txt = await getConfigText(txtId).catch(() => null);
+    if (txt) assets.texts[txtId] = txt;
+  }
+
+  return JSON.stringify(
+    {
+      format: 'huimeng-config',
+      schemaVersion: 2,
+      exportedAt: new Date().toISOString(),
+      data: clone,
+      assets,
+    },
+    null,
+    2
+  );
+}
+
+export async function importConfigJson(jsonText) {
   let parsed;
   try {
     parsed = JSON.parse(jsonText);
@@ -478,13 +665,42 @@ export function importConfigJson(jsonText) {
     throw new Error('这份文件不是有效的绘梦配置备份');
   }
 
-  const current = getConfig();
-  const preservedServerStorage = current.storage?.serverStorage || {};
-  const merged = deepMergeDefaults(createDefaultConfig(), payload);
-  // 保留当前已有的酒馆图片索引，避免导入纯配置时丢失索引
-  if (!merged.storage.serverStorage || Object.keys(merged.storage.serverStorage).length === 0) {
-    merged.storage.serverStorage = preservedServerStorage;
+  // 先将备份包内附带的 Vibe 预览图、编码数据、画风封面与角色立绘还原写入酒馆正常存储空间
+  const bundleAssets = isPlainObject(parsed?.assets) ? parsed.assets : null;
+  if (bundleAssets) {
+    if (isPlainObject(bundleAssets.images)) {
+      for (const [id, dataUrl] of Object.entries(bundleAssets.images)) {
+        if (id && typeof dataUrl === 'string' && dataUrl.length > 32) {
+          await saveConfigImage(dataUrl, id).catch(() => {});
+        }
+      }
+    }
+    if (isPlainObject(bundleAssets.texts)) {
+      for (const [id, txt] of Object.entries(bundleAssets.texts)) {
+        if (id && (typeof txt === 'string' || isPlainObject(txt))) {
+          const str = typeof txt === 'string' ? txt : JSON.stringify(txt);
+          await saveConfigText(str, id).catch(() => {});
+        }
+      }
+    }
   }
+
+  const current = getConfig();
+  const freshlyUploadedPaths = isPlainObject(current?.references?.assetPaths)
+    ? { ...current.references.assetPaths }
+    : {};
+  const preservedLogs = Array.isArray(current.logs) ? current.logs : [];
+  const incomingLogs = Array.isArray(payload.logs) && payload.logs.length > 0 ? payload.logs : preservedLogs;
+
+  const merged = deepMergeDefaults(createDefaultConfig(), payload);
+  delete merged.logs;
+  merged.storage.target = merged.storage.target === 'server' ? 'server' : 'browser';
+  merged.storage.serverStorage = {};
+  merged.references.assetPaths = {
+    ...(isPlainObject(merged.references?.assetPaths) ? merged.references.assetPaths : {}),
+    ...freshlyUploadedPaths,
+  };
+  attachRuntimeLogsProperty(merged, incomingLogs);
 
   Object.defineProperty(merged, '__huimengHydrated', {
     value: true,
@@ -494,6 +710,7 @@ export function importConfigJson(jsonText) {
 
   const ctx = getStContext();
   ctx.extensionSettings[EXTENSION_ID] = merged;
+  await syncConfigAssetsToServer(merged, { cleanBrowserCache: true }).catch(() => {});
   saveConfig('import', true);
   return merged;
 }
@@ -618,6 +835,8 @@ export function importFromLegacyChatu8() {
         fixedPrompt: String(y.fixedPrompt || ''),
         fixedPromptEnd: String(y.fixedPrompt_end || ''),
         negativePrompt: String(y.negativePrompt || ''),
+        previewImageId: String(y.previewImageId || y.imageId || cfg.styles.presets[name]?.previewImageId || ''),
+        group: String(y.group || cfg.styles.presets[name]?.group || '默认分组'),
       };
       importedStyleCount++;
     }
@@ -667,9 +886,14 @@ export function importFromLegacyChatu8() {
   cfg.general.dblClickRegen = toBool(legacy.dbclike, true);
   summary.push('标记与显示习惯');
 
-  // 6. 存储偏好
-  cfg.storage.target = toBool(legacy.jiuguanchucun, false) ? 'server' : 'browser';
-  cfg.storage.convertToJpeg = toBool(legacy.convertToJpegStorage, false);
+  // 6. 存储设置（继承旧版图片保存位置偏好，保留浏览器/酒馆服务端可选）
+  if (legacy.jiuguanchucun === true || legacy.jiuguanchucun === 'true') {
+    cfg.storage.target = 'server';
+  }
+  if (toBool(legacy.convertToJpegStorage, false) && cfg.storage.compressionMode === 'none') {
+    cfg.storage.compressionMode = 'webp_hq';
+    cfg.storage.convertToJpeg = true;
+  }
 
   // 7. 尝试导入旧版角色预设（如有）
   let legacyCharCount = 0;
@@ -738,13 +962,14 @@ export function importFromLegacyChatu8() {
     summary.push(`${legacyCharCount} 个角色预设`);
   }
 
-  // 8. 继承旧版 Vibe 画风参考预设与组合（直接复用 chatu8_config_images 原缓存）
+  // 8. 继承旧版 Vibe 画风参考预设与组合，并立即同步所有预览图与编码至酒馆正常存储空间
   const vibeRes = importLegacyVibes(legacy, cfg);
   if (vibeRes.importedCount > 0) {
     summary.push(`${vibeRes.importedCount} 条 Vibe 画风参考`);
   }
 
   saveConfig('legacy-import', true);
+  syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
   return {
     importedSummary: summary.join('、'),
     legacyServerImageCount: isPlainObject(legacy.jiuguanStorage) ? Object.keys(legacy.jiuguanStorage).length : 0,

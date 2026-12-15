@@ -1,0 +1,445 @@
+/**
+ * 「绘梦」酒馆正常存储空间（user/images/）文件与外置索引引擎
+ * - 所有配置图片（Vibe 预览图、原图、画风封面、角色参考立绘）、Vibe 编码数据、图库插图与日志索引
+ *   统一存放在酒馆服务端正常文件目录 user/images/ 下（通过 /api/images/upload 与 /api/images/delete）
+ * - 彻底脱离浏览器 IndexedDB 缓存与容易拖慢酒馆启动/保存性能的 settings.json（extension_settings）
+ * - 跨手机/电脑访问同一酒馆或备份酒馆 user/images 目录时，Vibe 预览图与所有数据 100% 自动同步
+ */
+
+import { getStContext } from './stBridge.js';
+import { uint8ToBase64, base64ToUint8 } from './zip.js';
+
+export const HUIMENG_DATA_FOLDER = 'huimeng_data';
+export const HUIMENG_CONFIG_FOLDER = 'huimeng_config';
+
+const FALLBACK_MANIFEST_PREFIX = 'huimeng_srv_manifest_v1_';
+
+/**
+ * 规范化为浏览器可直接 fetch / <img src> 访问的 URL（确保以 / 开头，保留 data:/blob:/http(s):）
+ */
+export function normalizeServerUrl(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://')
+  ) {
+    return trimmed;
+  }
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
+/**
+ * 规范化为酒馆 /api/images/delete 所需的相对路径（去除前导 / 与查询参数）
+ */
+export function normalizeDeletePath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  const noQuery = rawPath.trim().split('?')[0].split('#')[0];
+  return noQuery.replace(/^\/+/, '');
+}
+
+export function sanitizeUploadFilename(name, fallback = 'hm_file') {
+  const cleaned = String(name || '')
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || fallback;
+}
+
+/**
+ * 上传二进制 Base64 文件到酒馆正常存储空间（user/images/<folder>/<filename>.<format>）
+ */
+export async function uploadServerFile({
+  base64,
+  format = 'png',
+  folder = HUIMENG_CONFIG_FOLDER,
+  filename = '',
+} = {}) {
+  if (typeof fetch !== 'function') {
+    throw new Error('当前环境不支持网络请求');
+  }
+  let cleanBase64 = String(base64 || '').trim();
+  if (cleanBase64.startsWith('data:')) {
+    const commaIdx = cleanBase64.indexOf(',');
+    cleanBase64 = commaIdx !== -1 ? cleanBase64.slice(commaIdx + 1) : '';
+  }
+  cleanBase64 = cleanBase64.replace(/\s+/g, '');
+  if (!cleanBase64) {
+    throw new Error('上传内容为空');
+  }
+
+  const safeExt = String(format || 'png')
+    .toLowerCase()
+    .replace(/^image\//, '')
+    .replace(/[^a-z0-9]/g, '') || 'png';
+
+  const ctx = getStContext();
+  const payload = {
+    image: cleanBase64,
+    format: safeExt,
+  };
+  if (folder) {
+    payload.ch_name = String(folder).trim();
+  }
+  if (filename) {
+    payload.filename = sanitizeUploadFilename(filename);
+  }
+
+  const resp = await fetch('/api/images/upload', {
+    method: 'POST',
+    headers: ctx.getRequestHeaders(),
+    body: JSON.stringify(payload),
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => resp.statusText);
+    throw new Error(`写入酒馆存储空间失败（HTTP ${resp.status}）：${String(errText || '').slice(0, 120)}`);
+  }
+
+  const json = await resp.json();
+  const savedPath = String(json?.path || '').trim();
+  if (!savedPath) {
+    throw new Error('酒馆存储接口未返回文件路径');
+  }
+
+  return {
+    path: normalizeDeletePath(savedPath),
+    url: normalizeServerUrl(savedPath),
+  };
+}
+
+/**
+ * 上传 UTF-8 文本/JSON 到酒馆正常存储空间（SillyTavern /api/images/upload 原样落盘 Buffer，零重编码损耗）
+ */
+export async function uploadServerTextFile({
+  text,
+  folder = HUIMENG_CONFIG_FOLDER,
+  filename = '',
+} = {}) {
+  const bytes = new TextEncoder().encode(String(text ?? ''));
+  const base64 = uint8ToBase64(bytes);
+  return uploadServerFile({
+    base64,
+    format: 'png',
+    folder,
+    filename,
+  });
+}
+
+/**
+ * 从酒馆正常存储空间删除文件（严格保护旧版 st-chatu8 目录，绝不误删）
+ */
+export async function deleteServerFile(rawPath) {
+  const delPath = normalizeDeletePath(rawPath);
+  if (!delPath || !delPath.startsWith('user/images/')) return false;
+  // 铁律：严禁触碰旧版 st-chatu8 的文件目录
+  if (delPath.includes('/chatu8List/') || delPath.includes('/chatu8_config/')) {
+    return false;
+  }
+  if (typeof fetch !== 'function') return false;
+
+  try {
+    const ctx = getStContext();
+    const resp = await fetch('/api/images/delete', {
+      method: 'POST',
+      headers: ctx.getRequestHeaders(),
+      body: JSON.stringify({ path: delPath }),
+    });
+    return Boolean(resp.ok);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从酒馆正常存储空间读取文本内容（默认附加时间戳防静态 ETag 旧缓存）
+ */
+export async function fetchServerText(rawPath, { bustCache = true } = {}) {
+  const baseUrl = normalizeServerUrl(rawPath);
+  if (!baseUrl || typeof fetch !== 'function') return null;
+
+  const url =
+    bustCache && !baseUrl.startsWith('data:') && !baseUrl.startsWith('blob:')
+      ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
+      : baseUrl;
+
+  try {
+    const ctx = getStContext();
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: ctx.getRequestHeaders(),
+      cache: 'no-store',
+    });
+    if (!resp.ok) return null;
+    return await resp.text();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 从酒馆正常存储空间读取二进制字节
+ */
+export async function fetchServerBytes(rawPath, { bustCache = false } = {}) {
+  const baseUrl = normalizeServerUrl(rawPath);
+  if (!baseUrl || typeof fetch !== 'function') return null;
+
+  const url =
+    bustCache && !baseUrl.startsWith('data:') && !baseUrl.startsWith('blob:')
+      ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`
+      : baseUrl;
+
+  try {
+    const ctx = getStContext();
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: ctx.getRequestHeaders(),
+      cache: bustCache ? 'no-store' : 'default',
+    });
+    if (!resp.ok) return null;
+    return new Uint8Array(await resp.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+/* ==================== 外置 JSON 清单管理器（彻底脱离 settings.json） ==================== */
+
+const manifestStates = new Map();
+let lifecycleBound = false;
+
+function cloneDefault(fallbackValue) {
+  if (Array.isArray(fallbackValue)) return [...fallbackValue];
+  if (fallbackValue && typeof fallbackValue === 'object') return { ...fallbackValue };
+  return fallbackValue;
+}
+
+let manifestPathHooks = {
+  getPath: null,
+  setPath: null,
+};
+
+export function registerManifestPathHooks({ getPath, setPath } = {}) {
+  manifestPathHooks = {
+    getPath: typeof getPath === 'function' ? getPath : null,
+    setPath: typeof setPath === 'function' ? setPath : null,
+  };
+}
+
+function getManifestCanonicalPath(name) {
+  const safeName = sanitizeUploadFilename(name, 'manifest');
+  return `user/images/${HUIMENG_DATA_FOLDER}/${safeName}.png`;
+}
+
+function getRecordedManifestPath(name) {
+  try {
+    const p = manifestPathHooks.getPath ? manifestPathHooks.getPath(name) : '';
+    return typeof p === 'string' && p.trim() ? normalizeDeletePath(p) : '';
+  } catch {
+    return '';
+  }
+}
+
+function recordManifestPath(name, nextPath) {
+  try {
+    if (manifestPathHooks.setPath && nextPath) {
+      manifestPathHooks.setPath(name, normalizeDeletePath(nextPath));
+    }
+  } catch {
+    // 忽略钩子异常
+  }
+}
+
+function decodeManifestJson(rawText) {
+  if (!rawText || typeof rawText !== 'string') return undefined;
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return undefined;
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // 兼容若被包装为 base64 字符串的情况
+  }
+  try {
+    let b64 = cleaned;
+    if (b64.startsWith('data:')) {
+      const idx = b64.indexOf(',');
+      if (idx !== -1) b64 = b64.slice(idx + 1);
+    }
+    const jsonStr = new TextDecoder('utf-8').decode(base64ToUint8(b64.replace(/\s+/g, '')));
+    return JSON.parse(jsonStr);
+  } catch {
+    return undefined;
+  }
+}
+
+function getOrCreateManifestState(name, fallbackValue) {
+  const key = sanitizeUploadFilename(name, 'manifest');
+  if (!manifestStates.has(key)) {
+    manifestStates.set(key, {
+      name: key,
+      loaded: false,
+      loadPromise: null,
+      data: cloneDefault(fallbackValue),
+      lastPath: getManifestCanonicalPath(key),
+      dirty: false,
+      timer: null,
+      writeChain: Promise.resolve(),
+    });
+  }
+  return manifestStates.get(key);
+}
+
+function ensureManifestFlushListeners() {
+  if (lifecycleBound || typeof window === 'undefined') return;
+  lifecycleBound = true;
+  const flushAll = () => {
+    for (const st of manifestStates.values()) {
+      if (st.dirty) {
+        flushManifestNow(st).catch(() => {});
+      }
+    }
+  };
+  window.addEventListener('pagehide', flushAll);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushAll();
+    });
+  }
+}
+
+async function flushManifestNow(state) {
+  if (state.timer) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  state.dirty = false;
+  const snapshotJson = JSON.stringify(state.data);
+
+  const task = state.writeChain.then(async () => {
+    const canonicalPath = getManifestCanonicalPath(state.name);
+    const recordedPath = getRecordedManifestPath(state.name);
+    const oldPaths = new Set([canonicalPath, state.lastPath, recordedPath].filter(Boolean));
+    for (const oldP of oldPaths) {
+      await deleteServerFile(oldP);
+    }
+    try {
+      const res = await uploadServerTextFile({
+        text: snapshotJson,
+        folder: HUIMENG_DATA_FOLDER,
+        filename: state.name,
+      });
+      const actualPath = res.path || canonicalPath;
+      state.lastPath = actualPath;
+      recordManifestPath(state.name, actualPath);
+      return true;
+    } catch (err) {
+      // 仅在纯离线静态 HTML（无酒馆后端）时兜底，绝不污染酒馆 settings.json
+      const ctx = getStContext();
+      if (!ctx.isST && typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem(`${FALLBACK_MANIFEST_PREFIX}${state.name}`, snapshotJson);
+        } catch {
+          // 忽略超限
+        }
+      } else {
+        console.warn(`[绘梦] 保存外置索引 ${state.name} 到酒馆存储失败:`, err?.message || err);
+      }
+      return false;
+    }
+  });
+
+  state.writeChain = task.catch(() => false);
+  return task;
+}
+
+/**
+ * 同步读取内存中的外置清单（未加载完成前返回当前默认值或已缓存值）
+ */
+export function peekServerManifest(name, fallbackValue = {}) {
+  const st = getOrCreateManifestState(name, fallbackValue);
+  return st.data;
+}
+
+export function isServerManifestLoaded(name) {
+  const key = sanitizeUploadFilename(name, 'manifest');
+  return Boolean(manifestStates.get(key)?.loaded);
+}
+
+/**
+ * 从酒馆正常存储空间（user/images/huimeng_data/<name>.png）加载外置 JSON 清单
+ */
+export async function loadServerManifest(name, fallbackValue = {}, { forceReload = false } = {}) {
+  const st = getOrCreateManifestState(name, fallbackValue);
+  if (st.loaded && !forceReload) return st.data;
+  if (st.loadPromise && !forceReload) return st.loadPromise;
+
+  st.loadPromise = (async () => {
+    try {
+      await st.writeChain.catch(() => {});
+      const canonicalPath = getManifestCanonicalPath(st.name);
+      const recordedPath = getRecordedManifestPath(st.name);
+      const tryPaths = Array.from(new Set([recordedPath, st.lastPath, canonicalPath].filter(Boolean)));
+      let parsed;
+      for (const candidatePath of tryPaths) {
+        const rawText = await fetchServerText(candidatePath, { bustCache: true });
+        parsed = decodeManifestJson(rawText);
+        if (parsed !== undefined) {
+          st.lastPath = candidatePath;
+          break;
+        }
+      }
+
+      if (parsed === undefined) {
+        const ctx = getStContext();
+        if (!ctx.isST && typeof localStorage !== 'undefined') {
+          const localRaw = localStorage.getItem(`${FALLBACK_MANIFEST_PREFIX}${st.name}`);
+          parsed = decodeManifestJson(localRaw);
+        }
+      }
+
+      if (parsed !== undefined && parsed !== null) {
+        const expectArray = Array.isArray(fallbackValue);
+        if (expectArray && Array.isArray(parsed)) {
+          st.data = parsed;
+        } else if (!expectArray && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          st.data = parsed;
+        }
+      }
+      st.loaded = true;
+      return st.data;
+    } finally {
+      st.loadPromise = null;
+    }
+  })();
+
+  return st.loadPromise;
+}
+
+/**
+ * 将外置 JSON 清单保存到酒馆正常存储空间（默认 220ms 合并防抖，immediate=true 立即串行落盘）
+ */
+export function saveServerManifest(name, nextData, { immediate = false, delayMs = 220 } = {}) {
+  ensureManifestFlushListeners();
+  const st = getOrCreateManifestState(name, Array.isArray(nextData) ? [] : {});
+  if (nextData !== undefined) {
+    st.data = nextData;
+  }
+  st.loaded = true;
+  st.dirty = true;
+
+  if (immediate) {
+    return flushManifestNow(st);
+  }
+
+  if (st.timer) clearTimeout(st.timer);
+  st.timer = setTimeout(() => {
+    st.timer = null;
+    if (st.dirty) {
+      flushManifestNow(st).catch(() => {});
+    }
+  }, delayMs);
+  return Promise.resolve(true);
+}

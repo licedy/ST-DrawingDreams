@@ -6,8 +6,9 @@
  */
 
 import { initStBridge } from './core/stBridge.js';
-import { getConfig, importFromLegacyChatu8 } from './core/config.js';
-import { loadLegacyStegoStorage } from './core/storage.js';
+import { getConfig, importFromLegacyChatu8, initServerLogsStorage } from './core/config.js';
+import { loadLegacyStegoStorage, initServerGalleryStorage } from './core/storage.js';
+import { syncConfigAssetsToServer } from './core/references.js';
 import { startChatRunner, scanAllMessages, setChatRunnerCallbacks } from './core/chatRunner.js';
 import { createHuimengPanel, showToast } from './ui/panel.js';
 import { mountFab } from './ui/fab.js';
@@ -100,8 +101,13 @@ export async function bootstrapHuimeng(options = {}) {
 
   startChatRunner();
 
-  // 启动时静默预载旧版 st-chatu8 酒馆服务端隐写缓存列表，加载完立即补扫一次正文
-  loadLegacyStegoStorage()
+  // 启动时静默预载外置日志/服务端图库索引、将配置级资源（Vibe 预览图/编码/封面/角色参考图）同步落盘至酒馆目录，并读取旧版隐写缓存后补扫正文
+  Promise.allSettled([
+    initServerLogsStorage(),
+    initServerGalleryStorage(),
+    syncConfigAssetsToServer(getConfig(), { cleanBrowserCache: true }),
+    loadLegacyStegoStorage(),
+  ])
     .then(() => scanAllMessages({ forceRehydrate: true }))
     .catch(() => {});
 

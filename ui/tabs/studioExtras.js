@@ -26,6 +26,7 @@ import {
   removeVibeFromGroup,
   deleteVibeFromLibrary,
   upsertFilterIntoLibrary,
+  syncConfigAssetsToServer,
   VIBE_ALL_GROUP_ID,
 } from '../../core/references.js';
 import { renderHelpBtn } from '../helpTip.js';
@@ -823,6 +824,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         }
       }
       if (totalVibes > 0) {
+        await syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
         if (totalGroups > 0) {
           vibeSubTab = 'groups';
           refCfg.vibeEnabled = true;
@@ -1106,7 +1108,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       }
     });
 
-    // 从旧版 st-chatu8 一键继承（滤镜入库 + 分组还原）
+    // 从旧版 st-chatu8 一键继承（滤镜入库 + 分组还原 + 预览图落盘同步）
     containerEl.querySelector('#hm-vibe-inherit-legacy')?.addEventListener('click', async () => {
       const latestLegacy = getLegacyChatu8Settings();
       const res = importLegacyVibes(latestLegacy, cfg);
@@ -1114,6 +1116,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       if (nextLib.length > 0) {
         await hydrateVibeGroupMetadata(nextLib).catch(() => {});
       }
+      await syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
       saveConfig('references', true);
       if (res.groupCount > 0) vibeSubTab = 'groups';
       renderStudioExtras(containerEl, { showToast });

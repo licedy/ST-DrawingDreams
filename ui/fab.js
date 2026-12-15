@@ -24,7 +24,12 @@ export function mountFab({ onTogglePanel }) {
   btn.setAttribute('aria-label', '打开绘梦');
   btn.title = '打开绘梦';
   btn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg class="hm-fab-slime-bg" viewBox="0 0 36 96" preserveAspectRatio="none" aria-hidden="true">
+      <path class="hm-fab-slime-fill" d="M 36 0 C 36 19, 3 25, 3 48 C 3 71, 36 77, 36 96 Z" />
+      <path class="hm-fab-slime-shine" d="M 34.2 8 C 32 21.5, 6 27, 6 48 C 6 69, 32 74.5, 34.2 88" />
+      <path class="hm-fab-slime-stroke" d="M 36 0.5 C 36 19, 3 25, 3 48 C 3 71, 36 77, 36 95.5" />
+    </svg>
+    <svg class="hm-fab-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M12 3a9 9 0 0 0-9 9c0 4.97 4.03 9 9 9a2.5 2.5 0 0 0 2.5-2.5c0-.64-.24-1.22-.64-1.66a1.5 1.5 0 0 1 1.12-2.5H17a4 4 0 0 0 4-4c0-4.05-3.8-7.34-9-7.34Z"/>
       <circle cx="7.5" cy="11.5" r="1" fill="currentColor" stroke="none"/>
       <circle cx="10.5" cy="7.5" r="1" fill="currentColor" stroke="none"/>
@@ -53,16 +58,16 @@ export function mountFab({ onTogglePanel }) {
 
     btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
 
-    const svg = btn.querySelector('svg');
+    const iconSvg = btn.querySelector('.hm-fab-icon');
     if (edgeDock) {
-      // 极窄圆滑贴边标签：仅露出约 18~20px 宽度，轻巧贴边不挡正文
-      const dockedWidth = clamp(Math.round(size * 0.4), 16, 22);
-      const dockedHeight = Math.max(36, Math.round(size * 0.84));
+      // 史莱姆液滴流线吸附态：上下内凹弯液面平滑融进屏幕边缘，中部圆润饱满鼓起托住调色盘图标
+      const dockedWidth = clamp(Math.round(size * 0.68), 24, 40);
+      const dockedHeight = clamp(Math.round(size * 1.92), 68, 114);
       btn.style.width = `${dockedWidth}px`;
       btn.style.height = `${dockedHeight}px`;
 
-      const maxBottom = Math.max(12, window.innerHeight - dockedHeight - 12);
-      const bottom = clamp(Number(pos.bottom ?? 76), 12, maxBottom);
+      const maxBottom = Math.max(8, window.innerHeight - dockedHeight - 8);
+      const bottom = clamp(Number(pos.bottom ?? 76), 8, maxBottom);
       btn.style.bottom = `${bottom}px`;
 
       btn.classList.add('is-docked', side === 'left' ? 'is-side-left' : 'is-side-right');
@@ -73,10 +78,10 @@ export function mountFab({ onTogglePanel }) {
         btn.style.right = '0px';
         btn.style.left = 'auto';
       }
-      if (svg) {
-        const iconPx = clamp(Math.round(size * 0.29), 12, 15);
-        svg.setAttribute('width', String(iconPx));
-        svg.setAttribute('height', String(iconPx));
+      if (iconSvg) {
+        const iconPx = clamp(Math.round(size * 0.37), 14, 20);
+        iconSvg.setAttribute('width', String(iconPx));
+        iconSvg.setAttribute('height', String(iconPx));
       }
     } else {
       btn.style.width = `${size}px`;
@@ -90,10 +95,10 @@ export function mountFab({ onTogglePanel }) {
       const right = clamp(Number(pos.right ?? 14), 8, maxRight);
       btn.style.left = 'auto';
       btn.style.right = `${right}px`;
-      if (svg) {
+      if (iconSvg) {
         const iconPx = Math.max(16, Math.round(size * 0.46));
-        svg.setAttribute('width', String(iconPx));
-        svg.setAttribute('height', String(iconPx));
+        iconSvg.setAttribute('width', String(iconPx));
+        iconSvg.setAttribute('height', String(iconPx));
       }
     }
   };
@@ -135,11 +140,11 @@ export function mountFab({ onTogglePanel }) {
     btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
     btn.style.width = `${size}px`;
     btn.style.height = `${size}px`;
-    const svg = btn.querySelector('svg');
-    if (svg) {
+    const iconSvg = btn.querySelector('.hm-fab-icon');
+    if (iconSvg) {
       const iconPx = Math.max(16, Math.round(size * 0.46));
-      svg.setAttribute('width', String(iconPx));
-      svg.setAttribute('height', String(iconPx));
+      iconSvg.setAttribute('width', String(iconPx));
+      iconSvg.setAttribute('height', String(iconPx));
     }
 
     const nextLeft = clamp(startLeft + dx, 4, Math.max(4, window.innerWidth - size - 4));

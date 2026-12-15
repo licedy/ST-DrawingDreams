@@ -39,7 +39,7 @@
   --hm-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* ==================== 极简调色盘悬浮球（圆形悬浮 / 极窄柔和圆角贴边签，点击直开） ==================== */
+/* ==================== 极简调色盘悬浮球（圆形悬浮 / 史莱姆液滴流线贴边吸附） ==================== */
 .hm-fab {
   position: fixed;
   z-index: 99980;
@@ -56,47 +56,132 @@
   cursor: pointer;
   touch-action: none;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34);
-  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    background 0.16s ease,
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.hm-fab-slime-bg {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.hm-fab-slime-fill {
+  fill: var(--hm-surface);
+  transition: fill 0.18s ease;
+}
+
+.hm-fab-slime-shine {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.14);
+  stroke-width: 1.1;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.hm-fab-slime-stroke {
+  fill: none;
+  stroke: var(--hm-border-strong);
+  stroke-width: 1.15;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 0.18s ease;
+}
+
+.hm-fab-icon {
+  position: relative;
+  z-index: 1;
+  flex-shrink: 0;
+  pointer-events: none;
 }
 
 .hm-fab.is-dragging {
   cursor: grabbing;
   border-radius: 999px;
   border: 1px solid var(--hm-accent-border);
+  background: var(--hm-surface);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
+  transform: scale(1.04);
 }
 
-.hm-fab.is-dragging svg {
+.hm-fab.is-dragging .hm-fab-icon {
   opacity: 1;
+  margin: 0;
 }
 
-/* 贴右边极窄贴边签：贴边侧平齐无边框，内侧使用柔和 11px 圆角，轻薄阴影不挡正文 */
+/* 史莱姆贴边吸附通用态：隐藏方盒背景与边框，改由连续三次贝塞尔 SVG 弯液面承接 */
+.hm-fab.is-docked {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.hm-fab.is-docked .hm-fab-slime-bg {
+  display: block;
+}
+
+/* 贴右边史莱姆吸附 */
 .hm-fab.is-docked.is-side-right {
-  border-radius: 11px 0 0 11px;
-  border-right: none;
-  padding-left: 2px;
-  box-shadow: -1px 1px 6px rgba(0, 0, 0, 0.22);
+  transform-origin: right center;
+  filter: drop-shadow(-2px 1px 5px rgba(0, 0, 0, 0.26));
 }
 
-/* 贴左边极窄贴边签 */
+.hm-fab.is-docked.is-side-right .hm-fab-icon {
+  margin-left: 6px;
+}
+
+/* 贴左边史莱姆吸附（水平镜像同一条流线曲面） */
 .hm-fab.is-docked.is-side-left {
-  border-radius: 0 11px 11px 0;
-  border-left: none;
-  padding-right: 2px;
-  box-shadow: 1px 1px 6px rgba(0, 0, 0, 0.22);
+  transform-origin: left center;
+  filter: drop-shadow(2px 1px 5px rgba(0, 0, 0, 0.26));
 }
 
-.hm-fab.is-docked svg {
-  opacity: 0.82;
-  transition: opacity 0.16s ease;
+.hm-fab.is-docked.is-side-left .hm-fab-slime-bg {
+  transform: scaleX(-1);
 }
 
-.hm-fab.is-docked:hover svg,
-.hm-fab.is-docked:active svg {
+.hm-fab.is-docked.is-side-left .hm-fab-icon {
+  margin-right: 6px;
+}
+
+.hm-fab.is-docked .hm-fab-icon {
+  opacity: 0.84;
+  transition: opacity 0.16s ease, transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* 悬停与按压时的软弹史莱姆形变 */
+.hm-fab.is-docked:hover:not(.is-dragging) {
+  transform: scaleX(1.1) scaleY(0.96);
+}
+
+.hm-fab.is-docked:active:not(.is-dragging) {
+  transform: scaleX(0.92) scaleY(1.05);
+}
+
+.hm-fab.is-docked:hover .hm-fab-slime-fill {
+  fill: var(--hm-surface-alt);
+}
+
+.hm-fab.is-docked:hover .hm-fab-slime-stroke {
+  stroke: var(--hm-accent-border);
+}
+
+.hm-fab.is-docked:hover .hm-fab-icon,
+.hm-fab.is-docked:active .hm-fab-icon {
   opacity: 1;
 }
 
-.hm-fab:hover:not(.is-dragging) {
+.hm-fab:not(.is-docked):hover:not(.is-dragging) {
   background: var(--hm-surface-alt);
   border-color: var(--hm-accent-border);
 }
@@ -318,7 +403,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 18px 20px 30px;
+  padding: 18px 20px 56px;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -1861,7 +1946,9 @@
 
 .hm-viewer-top {
   position: relative;
-  min-height: 38px;
+  min-height: 40px;
+  padding: 0 44px;
+  margin-bottom: 4px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2134,7 +2221,8 @@
 
 .hm-toast-stack {
   position: fixed;
-  top: 10px;
+  top: 48px;
+  bottom: auto;
   left: 50%;
   transform: translateX(-50%);
   z-index: 100000;
@@ -2146,6 +2234,29 @@
   max-width: calc(100vw - 16px);
   pointer-events: none;
   font-family: var(--hm-font);
+}
+
+/* 单图看图控制台内：挂载于主图舞台顶部（严格位于 5/5 页码顶栏正下方），零重叠且随横屏全屏同步旋转 */
+.hm-toast-stack.is-in-viewer-stage {
+  position: absolute;
+  top: 6px;
+  bottom: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 18;
+  max-width: calc(100% - 20px);
+}
+
+/* 兜底：若看图控制台打开但节点仍在 body 上，自动下移避开 5/5 页码顶栏 */
+body.hm-viewer-open > .hm-toast-stack {
+  top: 56px;
+  bottom: auto;
+}
+
+/* 主面板打开（且未打开全屏单图看图或子弹窗）时：轻靠面板底部居中悬浮，彻底避开顶部标题、关闭按钮与手机 6 页标签栏 */
+body.hm-panel-open:not(.hm-viewer-open) > .hm-toast-stack {
+  top: auto;
+  bottom: 14px;
 }
 
 .hm-toast {
@@ -3198,7 +3309,7 @@
   }
 
   .hm-content {
-    padding: 12px 10px 26px;
+    padding: 12px 10px 56px;
   }
 
   .hm-section {
@@ -3252,7 +3363,7 @@
 }
 
 .hm-force-mobile .hm-content {
-  padding: 12px 10px 26px;
+  padding: 12px 10px 56px;
 }
 
 .hm-force-mobile .hm-section {

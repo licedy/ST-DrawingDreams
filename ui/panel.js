@@ -15,6 +15,7 @@ import {
   ensureStyleGroups,
   getStylePresetNamesByGroup,
   exportConfigJson,
+  exportFullConfigBundleJson,
   importConfigJson,
   getLegacyChatu8Settings,
   importFromLegacyChatu8,
@@ -78,7 +79,13 @@ function ensureToastStack() {
   if (!toastStack || !toastStack.isConnected) {
     toastStack = document.createElement('div');
     toastStack.className = 'hm-toast-stack';
-    document.body.appendChild(toastStack);
+    const viewerStage = document.querySelector('#huimeng-image-viewer #hm-v-stage');
+    if (viewerStage) {
+      toastStack.classList.add('is-in-viewer-stage');
+      viewerStage.appendChild(toastStack);
+    } else {
+      document.body.appendChild(toastStack);
+    }
   }
   return toastStack;
 }
@@ -2983,18 +2990,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
-    contentEl.querySelector('#hm-l-export').addEventListener('click', () => {
-      const json = exportConfigJson();
-      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `huimeng-config-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      showToast('已导出绘梦配置 JSON', 'success');
+    contentEl.querySelector('#hm-l-export').addEventListener('click', async () => {
+      try {
+        const json = await exportFullConfigBundleJson();
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `huimeng-config-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('已导出绘梦完整配置（含滤镜与预览图）', 'success');
+      } catch (err) {
+        showToast(err?.message || '导出失败', 'error');
+      }
     });
 
     const fileInput = contentEl.querySelector('#hm-l-import-file');
@@ -3004,8 +3015,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       if (!file) return;
       try {
         const text = await file.text();
-        importConfigJson(text);
-        showToast('配置已导入并生效', 'success');
+        await importConfigJson(text);
+        showToast('配置已导入并同步完成', 'success');
         renderLogsPage();
       } catch (err) {
         showToast(err?.message || '导入失败', 'error');
@@ -3092,6 +3103,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       openGuardTimer = null;
     }, 240);
     backdrop.classList.add('is-open');
+    if (!embedded) {
+      document.body.classList.add('hm-panel-open');
+    }
     renderNav();
     renderActivePage();
   }
@@ -3104,6 +3118,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     }
     backdrop.classList.remove('is-opening-guard');
     backdrop.classList.remove('is-open');
+    document.body.classList.remove('hm-panel-open');
   }
 
   function togglePanel() {

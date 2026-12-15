@@ -10,11 +10,23 @@ import { md5 } from './md5.js';
 import { getStContext } from './stBridge.js';
 import { getConfig, saveConfig, getStorageCompressionMode, LEGACY_EXTENSION_ID } from './config.js';
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
+import {
+  normalizeServerUrl,
+  uploadServerFile,
+  deleteServerFile,
+  fetchServerBytes,
+  loadServerManifest,
+  saveServerManifest,
+  peekServerManifest,
+  isServerManifestLoaded,
+} from './serverFiles.js';
 
 export const IDB_NAME = 'chatu8_gallery';
 export const IDB_VERSION = 6;
 export const IDB_STORE = 'tupianhuancun';
 export const IDB_METADATA_KEY = 'tupianshuju';
+export const GALLERY_INDEX_MANIFEST = 'gallery_index';
+export const HUIMENG_GALLERY_FALLBACK_FOLDER = 'huimeng_gallery';
 
 let dbInstance = null;
 let dbOpenPromise = null;
@@ -259,6 +271,22 @@ async function idbDelete(id) {
   });
 }
 
+async function hasExistingGalleryIdb() {
+  if (dbInstance) return true;
+  if (typeof indexedDB === 'undefined') return false;
+  if (typeof indexedDB.databases === 'function') {
+    try {
+      const list = await indexedDB.databases();
+      if (Array.isArray(list)) {
+        return list.some((d) => d && d.name === IDB_NAME);
+      }
+    } catch {
+      // 不支持枚举时回退常规打开
+    }
+  }
+  return true;
+}
+
 export async function getIdbMetadata(forceReload = false) {
   if (idbMetadataCache && !forceReload) {
     return idbMetadataCache;
@@ -269,6 +297,10 @@ export async function getIdbMetadata(forceReload = false) {
 
   idbMetadataLoadPromise = (async () => {
     try {
+      if (!(await hasExistingGalleryIdb())) {
+        idbMetadataCache = {};
+        return idbMetadataCache;
+      }
       const rec = await idbGet(IDB_METADATA_KEY);
       if (rec && typeof rec.shuju === 'string') {
         const parsed = JSON.parse(rec.shuju);
@@ -427,12 +459,61 @@ function getLegacyServerStorage() {
   return merged;
 }
 
-function getHuimengServerStorage() {
-  const cfg = getConfig();
-  if (!cfg.storage.serverStorage || typeof cfg.storage.serverStorage !== 'object') {
-    cfg.storage.serverStorage = {};
+let galleryInitPromise = null;
+
+/**
+ * 初始化外置图库索引（user/images/huimeng_data/gallery_index.png）
+ * - 自动将早期版本写在 settings.json (cfg.storage.serverStorage) 里的索引无损迁出并清空，彻底消除 settings.json 体积膨胀
+ */
+export async function initServerGalleryStorage() {
+  if (galleryInitPromise) return galleryInitPromise;
+  galleryInitPromise = (async () => {
+    const serverIndex = await loadServerManifest(GALLERY_INDEX_MANIFEST, {});
+    const cfg = getConfig();
+    const legacyInline = cfg?.storage?.serverStorage;
+    if (legacyInline && typeof legacyInline === 'object' && Object.keys(legacyInline).length > 0) {
+      let mergedAny = false;
+      for (const [md5Key, group] of Object.entries(legacyInline)) {
+        if (!group || !Array.isArray(group.images) || group.images.length === 0) continue;
+        if (!serverIndex[md5Key]) {
+          serverIndex[md5Key] = group;
+          mergedAny = true;
+        } else {
+          const existing = Array.isArray(serverIndex[md5Key].images) ? serverIndex[md5Key].images : [];
+          const seen = new Set(existing.map((x) => x?.uuid || x?.path));
+          for (const img of group.images) {
+            const k = img?.uuid || img?.path;
+            if (img && k && !seen.has(k)) {
+              existing.push(img);
+              seen.add(k);
+              mergedAny = true;
+            }
+          }
+          serverIndex[md5Key].images = existing;
+          if (!serverIndex[md5Key].rawTag && group.rawTag) {
+            serverIndex[md5Key].rawTag = group.rawTag;
+          }
+        }
+      }
+      cfg.storage.serverStorage = {};
+      saveConfig('slim-server-storage', true);
+      if (mergedAny) {
+        await saveServerManifest(GALLERY_INDEX_MANIFEST, serverIndex, { immediate: true });
+      }
+    }
+    invalidateTagFingerprintIndex();
+    return serverIndex;
+  })().finally(() => {
+    galleryInitPromise = null;
+  });
+  return galleryInitPromise;
+}
+
+async function ensureHuimengServerStorage() {
+  if (!isServerManifestLoaded(GALLERY_INDEX_MANIFEST)) {
+    return initServerGalleryStorage();
   }
-  return cfg.storage.serverStorage;
+  return peekServerManifest(GALLERY_INDEX_MANIFEST, {});
 }
 
 /**
@@ -904,8 +985,9 @@ export async function getMergedImagesByMd5(md5Key) {
     }
   }
 
-  // 2) 绘梦酒馆服务端索引
-  const hmServer = getHuimengServerStorage()[md5Key];
+  // 2) 绘梦酒馆正常存储空间外置索引
+  const hmServerMap = await ensureHuimengServerStorage();
+  const hmServer = hmServerMap[md5Key];
   if (hmServer && Array.isArray(hmServer.images)) {
     preferredIndex = hmServer.index ?? preferredIndex;
     for (const img of hmServer.images) {
@@ -914,11 +996,11 @@ export async function getMergedImagesByMd5(md5Key) {
     }
   }
 
-  // 3) 浏览器 IndexedDB (chatu8_gallery -> tupianhuancun)
+  // 3) 只读兼容历史遗留浏览器 IndexedDB (chatu8_gallery -> tupianhuancun)
   const metadata = await getIdbMetadata();
   const dbEntry = metadata[md5Key];
   if (dbEntry && Array.isArray(dbEntry.images)) {
-    if (images.length === 0 || getConfig().storage.target === 'browser') {
+    if (images.length === 0) {
       preferredIndex = dbEntry.index ?? preferredIndex;
     }
     for (const img of dbEntry.images) {
@@ -946,7 +1028,7 @@ export async function resolveImageDataUrl(imageEntry, preferThumbnail = false) {
   if (imageEntry.source === 'server' || imageEntry.source === 'legacy-server') {
     const targetPath = preferThumbnail && imageEntry.thumbnail_path ? imageEntry.thumbnail_path : imageEntry.path;
     if (!targetPath) return null;
-    return targetPath;
+    return normalizeServerUrl(targetPath);
   }
 
   // IndexedDB 读取：优先命中零拷贝 Blob ObjectURL 内存缓存（0ms）
@@ -1024,22 +1106,16 @@ export function persistActiveImageIndex(rawTagOrMd5, clampedIndex) {
   if (idbMetadataCache && idbMetadataCache[md5Key]) {
     idbMetadataCache[md5Key].index = clampedIndex;
     scheduleIdbMetadataSave(idbMetadataCache);
-  } else {
-    getIdbMetadata()
-      .then((metadata) => {
-        if (metadata[md5Key]) {
-          metadata[md5Key].index = clampedIndex;
-          scheduleIdbMetadataSave(metadata);
-        }
-      })
-      .catch(() => {});
   }
 
-  const hmServer = getHuimengServerStorage();
-  if (hmServer[md5Key]) {
-    hmServer[md5Key].index = clampedIndex;
-    saveConfig('storage-index');
-  }
+  ensureHuimengServerStorage()
+    .then((hmServer) => {
+      if (hmServer[md5Key]) {
+        hmServer[md5Key].index = clampedIndex;
+        saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer);
+      }
+    })
+    .catch(() => {});
 }
 
 function buildCompactTagFingerprint(text) {
@@ -1076,9 +1152,9 @@ async function getTagFingerprintMap() {
       }
     }
   };
-  const metadata = await getIdbMetadata();
+  const [metadata, hmServer] = await Promise.all([getIdbMetadata(), ensureHuimengServerStorage()]);
+  indexBucket(hmServer);
   indexBucket(metadata);
-  indexBucket(getHuimengServerStorage());
   indexBucket(getLegacyServerStorage());
   tagFingerprintMap = map;
   return map;
@@ -1101,13 +1177,12 @@ export async function findCachedImageForTag(rawContent, normalizedTag = '') {
   }
 
   // 2) 全内存检查常见旧版 MD5 变体（零额外 I/O）
-  const metadata = await getIdbMetadata();
-  const hmServer = getHuimengServerStorage();
+  const [metadata, hmServer] = await Promise.all([getIdbMetadata(), ensureHuimengServerStorage()]);
   const legacyServer = getLegacyServerStorage();
   const hasMd5Bucket = (k) =>
     Boolean(
-      (metadata[k]?.images && metadata[k].images.length > 0) ||
       (hmServer[k]?.images && hmServer[k].images.length > 0) ||
+      (metadata[k]?.images && metadata[k].images.length > 0) ||
       (legacyServer[k]?.images && legacyServer[k].images.length > 0)
     );
 
@@ -1202,10 +1277,10 @@ export async function setActiveImageIndex(rawTagOrMd5, nextIndex, { deferPersist
       metadata[md5Key].index = clamped;
       await setIdbMetadata(metadata);
     }
-    const hmServer = getHuimengServerStorage();
+    const hmServer = await ensureHuimengServerStorage();
     if (hmServer[md5Key]) {
       hmServer[md5Key].index = clamped;
-      saveConfig('storage-index');
+      await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
     }
   }
 
@@ -1276,86 +1351,78 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
     characterName: genParams?.characterName || curCharName || '',
   };
 
-  // 模式 A：存到酒馆服务端
+  // 若用户选择「存到酒馆服务端」：写入 user/images/<角色名或huimeng_gallery>/ + 外置 gallery_index（零 settings.json 膨胀）
   if (cfg.storage.target === 'server') {
-    const ctx = getStContext();
-    const uploadBody = {
-      image: base64Body,
-      format,
-      filename: `huimeng_${md5Key.slice(0, 8)}_${now}`,
-    };
-    const charName = ctx.currentCharacterName();
-    if (charName) uploadBody.ch_name = charName;
+    try {
+      const folder = curCharName || HUIMENG_GALLERY_FALLBACK_FOLDER;
+      const mainUp = await uploadServerFile({
+        base64: base64Body,
+        format,
+        folder,
+        filename: `huimeng_${md5Key.slice(0, 8)}_${now}`,
+      });
+      const imagePath = mainUp.path;
 
-    const resp = await fetch('/api/images/upload', {
-      method: 'POST',
-      headers: ctx.getRequestHeaders(),
-      body: JSON.stringify(uploadBody),
-    });
-    if (!resp.ok) {
-      throw new Error(`上传图片到酒馆失败（HTTP ${resp.status}），可切回「存到浏览器」`);
-    }
-    const resJson = await resp.json();
-    const imagePath = resJson.path;
-
-    let thumbnailPath = null;
-    if (thumbBytes) {
-      try {
-        const thumbResp = await fetch('/api/images/upload', {
-          method: 'POST',
-          headers: ctx.getRequestHeaders(),
-          body: JSON.stringify({
-            image: uint8ToBase64(thumbBytes),
+      let thumbnailPath = null;
+      if (thumbBytes) {
+        try {
+          const thumbUp = await uploadServerFile({
+            base64: uint8ToBase64(thumbBytes),
             format: 'jpeg',
-            ...(charName ? { ch_name: charName } : {}),
+            folder,
             filename: `thumb_huimeng_${md5Key.slice(0, 8)}_${now}`,
-          }),
-        });
-        if (thumbResp.ok) {
-          thumbnailPath = (await thumbResp.json()).path;
+          });
+          thumbnailPath = thumbUp.path;
+        } catch {
+          // 缩略图上传失败不影响原图保存
         }
-      } catch {
-        // 缩略图上传失败不影响原图保存
+      }
+
+      const hmServer = await ensureHuimengServerStorage();
+      const entryObj = {
+        uuid,
+        path: imagePath,
+        thumbnail_uuid: thumbnailUUID,
+        thumbnail_path: thumbnailPath,
+        date: now,
+        isVideo: false,
+        format,
+        size: imageBytes.byteLength,
+        thumbnail_size: thumbBytes ? thumbBytes.byteLength : 0,
+        genParams: enrichedGenParams,
+      };
+
+      if (!hmServer[md5Key]) {
+        hmServer[md5Key] = { images: [entryObj], index: 0, change: '', rawTag };
+      } else {
+        if (!Array.isArray(hmServer[md5Key].images)) hmServer[md5Key].images = [];
+        hmServer[md5Key].images.push(entryObj);
+        hmServer[md5Key].rawTag = hmServer[md5Key].rawTag || rawTag;
+      }
+
+      const merged = await getMergedImagesByMd5(md5Key);
+      const newIndex = Math.max(0, merged.images.length - 1);
+      hmServer[md5Key].index = newIndex;
+      invalidateTagFingerprintIndex();
+      await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+
+      return {
+        md5: md5Key,
+        src: normalizeServerUrl(imagePath),
+        entry: { ...entryObj, source: 'server' },
+        index: newIndex,
+        total: merged.images.length,
+        images: merged.images,
+      };
+    } catch (serverUploadErr) {
+      const ctxCheck = getStContext();
+      if (ctxCheck.isST) {
+        throw serverUploadErr;
       }
     }
-
-    const hmServer = getHuimengServerStorage();
-    const entryObj = {
-      uuid,
-      path: imagePath,
-      thumbnail_uuid: thumbnailUUID,
-      thumbnail_path: thumbnailPath,
-      date: now,
-      isVideo: false,
-      format,
-      size: imageBytes.byteLength,
-      thumbnail_size: thumbBytes ? thumbBytes.byteLength : 0,
-      genParams: enrichedGenParams,
-    };
-
-    if (!hmServer[md5Key]) {
-      hmServer[md5Key] = { images: [entryObj], index: 0, change: '', rawTag };
-    } else {
-      hmServer[md5Key].images.push(entryObj);
-      hmServer[md5Key].rawTag = hmServer[md5Key].rawTag || rawTag;
-    }
-
-    const merged = await getMergedImagesByMd5(md5Key);
-    const newIndex = Math.max(0, merged.images.length - 1);
-    hmServer[md5Key].index = newIndex;
-    invalidateTagFingerprintIndex();
-    saveConfig('storage-save', true);
-
-    return {
-      md5: md5Key,
-      src: imagePath,
-      entry: { ...entryObj, source: 'server' },
-      index: newIndex,
-      total: merged.images.length,
-    };
   }
 
-  // 模式 B：存到浏览器 IndexedDB (chatu8_gallery -> tupianhuancun)
+  // 用户选择「存到浏览器」（或纯离线无后端预览环境回退）：存到浏览器 IndexedDB chatu8_gallery
   await idbPut({ id: uuid, data: imageBytes.buffer });
   if (thumbBytes) {
     await idbPut({ id: thumbnailUUID, data: thumbBytes.buffer });
@@ -1447,9 +1514,9 @@ export async function listAllCachedImages() {
     }
   };
 
-  const metadata = await getIdbMetadata();
+  const [metadata, hmServer] = await Promise.all([getIdbMetadata(), ensureHuimengServerStorage()]);
+  collect(hmServer, 'server');
   collect(metadata, 'db');
-  collect(getHuimengServerStorage(), 'server');
   collect(getLegacyServerStorage(), 'legacy-server');
 
   items.sort((a, b) => (b.date || 0) - (a.date || 0));
@@ -1460,20 +1527,32 @@ export async function getStorageStats() {
   const items = await listAllCachedImages();
   let totalBytes = 0;
   let dbCount = 0;
+  let dbBytes = 0;
   let serverCount = 0;
+  let serverBytes = 0;
   let legacyServerCount = 0;
 
   for (const item of items) {
-    totalBytes += (item.size || 0) + (item.thumbnail_size || 0);
-    if (item.source === 'db') dbCount++;
-    else if (item.source === 'server') serverCount++;
-    else legacyServerCount++;
+    const b = (item.size || 0) + (item.thumbnail_size || 0);
+    totalBytes += b;
+    if (item.source === 'db') {
+      dbCount++;
+      dbBytes += b;
+    } else if (item.source === 'server') {
+      serverCount++;
+      serverBytes += b;
+    } else {
+      legacyServerCount++;
+      serverBytes += b;
+    }
   }
 
   return {
     totalCount: items.length,
     dbCount,
+    dbBytes,
     serverCount,
+    serverBytes,
     legacyServerCount,
     totalBytes,
   };
@@ -1481,13 +1560,7 @@ export async function getStorageStats() {
 
 async function fetchUrlBytesSafe(url) {
   if (!url) return null;
-  try {
-    const resp = await fetch(url);
-    if (!resp.ok) return null;
-    return new Uint8Array(await resp.arrayBuffer());
-  } catch {
-    return null;
-  }
+  return fetchServerBytes(url);
 }
 
 /**
@@ -1550,7 +1623,7 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
 
   if (item.source === 'server') {
     const ctx = getStContext();
-    const hmServer = getHuimengServerStorage();
+    const hmServer = await ensureHuimengServerStorage();
     const group = hmServer[item.md5];
     if (group && Array.isArray(group.images)) {
       const idx = group.images.findIndex((x) => x.uuid === item.uuid);
@@ -1578,15 +1651,7 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
 
         group.images.splice(idx, 1);
         for (const p of [removed.path, removed.thumbnail_path].filter(Boolean)) {
-          try {
-            await fetch('/api/images/delete', {
-              method: 'POST',
-              headers: ctx.getRequestHeaders(),
-              body: JSON.stringify({ path: p }),
-            });
-          } catch {
-            // 忽略服务端文件已不存在的情况
-          }
+          await deleteServerFile(p);
         }
         if (group.images.length === 0) {
           delete hmServer[item.md5];
@@ -1594,7 +1659,7 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
           group.index = group.images.length - 1;
         }
         invalidateTagFingerprintIndex();
-        saveConfig('storage-delete', true);
+        await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
         return { deleted: true, undoRecord };
       }
     }
@@ -1628,107 +1693,59 @@ export async function restoreDeletedImages(undoRecords) {
   let restoredCount = 0;
   const md5Set = new Set();
 
-  if (dbRecords.length > 0) {
-    const metadata = await getIdbMetadata();
-    for (const rec of dbRecords) {
-      const entry = JSON.parse(JSON.stringify(rec.entry));
-      const fullCopy = new Uint8Array(rec.fullBytes);
-      await idbPut({ id: entry.uuid, data: fullCopy.buffer });
-      if (canUseBlobUrl()) {
-        const mime = formatToMime(entry.format || 'png');
-        putCachedBlobUrl(entry.uuid, URL.createObjectURL(new Blob([fullCopy], { type: mime })));
-      }
-      if (rec.thumbBytes && entry.thumbnail_uuid) {
-        const thumbCopy = new Uint8Array(rec.thumbBytes);
-        await idbPut({ id: entry.thumbnail_uuid, data: thumbCopy.buffer });
-        if (canUseBlobUrl()) {
-          putCachedBlobUrl(entry.thumbnail_uuid, URL.createObjectURL(new Blob([thumbCopy], { type: 'image/jpeg' })));
-        }
-      }
-
-      if (!metadata[rec.md5]) {
-        metadata[rec.md5] = {
-          images: [],
-          index: 0,
-          change: '',
-          video: '',
-          activeMode: '',
-          rawTag: rec.rawTag || '',
-        };
-      }
-      const group = metadata[rec.md5];
-      if (!Array.isArray(group.images)) group.images = [];
-      if (!group.images.some((x) => x.uuid === entry.uuid)) {
-        const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, group.images.length));
-        group.images.splice(insertAt, 0, entry);
-      }
-      group.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, group.images.length - 1));
-      if (!group.rawTag && rec.rawTag) group.rawTag = rec.rawTag;
-      restoredCount++;
-      md5Set.add(rec.md5);
-    }
-    await setIdbMetadata(metadata);
-  }
-
-  if (serverRecords.length > 0) {
-    const ctx = getStContext();
-    const hmServer = getHuimengServerStorage();
-    for (const rec of serverRecords) {
+  // 无论原记录是浏览器 db 还是 server，撤销恢复一律优先回写到酒馆正常存储空间
+  const allToRestore = [...dbRecords, ...serverRecords];
+  if (allToRestore.length > 0) {
+    const hmServer = await ensureHuimengServerStorage();
+    for (const rec of allToRestore) {
       const entry = JSON.parse(JSON.stringify(rec.entry));
       const format = entry.format || 'png';
       const ts = entry.date || Date.now();
-      const uploadBody = {
-        image: uint8ToBase64(rec.fullBytes),
-        format,
-        filename: `huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
-      };
-      if (rec.charName) uploadBody.ch_name = rec.charName;
-      const resp = await fetch('/api/images/upload', {
-        method: 'POST',
-        headers: ctx.getRequestHeaders(),
-        body: JSON.stringify(uploadBody),
-      });
-      if (!resp.ok) continue;
-      const resJson = await resp.json();
-      entry.path = resJson.path;
+      const folder = rec.charName || entry.genParams?.characterName || HUIMENG_GALLERY_FALLBACK_FOLDER;
+      try {
+        const up = await uploadServerFile({
+          base64: uint8ToBase64(rec.fullBytes),
+          format,
+          folder,
+          filename: `huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
+        });
+        entry.path = up.path;
+        delete entry.originalUrl;
 
-      if (rec.thumbBytes) {
-        try {
-          const thumbResp = await fetch('/api/images/upload', {
-            method: 'POST',
-            headers: ctx.getRequestHeaders(),
-            body: JSON.stringify({
-              image: uint8ToBase64(rec.thumbBytes),
+        if (rec.thumbBytes) {
+          try {
+            const thumbUp = await uploadServerFile({
+              base64: uint8ToBase64(rec.thumbBytes),
               format: 'jpeg',
-              ...(rec.charName ? { ch_name: rec.charName } : {}),
+              folder,
               filename: `thumb_huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
-            }),
-          });
-          if (thumbResp.ok) {
-            entry.thumbnail_path = (await thumbResp.json()).path;
+            });
+            entry.thumbnail_path = thumbUp.path;
+          } catch {
+            entry.thumbnail_path = null;
           }
-        } catch {
-          entry.thumbnail_path = null;
         }
-      }
 
-      if (!hmServer[rec.md5]) {
-        hmServer[rec.md5] = { images: [], index: 0, change: '', rawTag: rec.rawTag || '' };
+        if (!hmServer[rec.md5]) {
+          hmServer[rec.md5] = { images: [], index: 0, change: '', rawTag: rec.rawTag || '' };
+        }
+        const group = hmServer[rec.md5];
+        if (!Array.isArray(group.images)) group.images = [];
+        if (!group.images.some((x) => x.uuid === entry.uuid)) {
+          const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, group.images.length));
+          group.images.splice(insertAt, 0, entry);
+        }
+        group.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, group.images.length - 1));
+        if (!group.rawTag && rec.rawTag) group.rawTag = rec.rawTag;
+        restoredCount++;
+        md5Set.add(rec.md5);
+      } catch {
+        // 单张恢复失败继续下一张
       }
-      const group = hmServer[rec.md5];
-      if (!Array.isArray(group.images)) group.images = [];
-      if (!group.images.some((x) => x.uuid === entry.uuid)) {
-        const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, group.images.length));
-        group.images.splice(insertAt, 0, entry);
-      }
-      group.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, group.images.length - 1));
-      if (!group.rawTag && rec.rawTag) group.rawTag = rec.rawTag;
-      restoredCount++;
-      md5Set.add(rec.md5);
     }
     if (restoredCount > 0) {
       invalidateTagFingerprintIndex();
-      saveConfig('storage-restore', true);
+      await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
     }
   }
 
@@ -1742,7 +1759,7 @@ export async function pruneCacheOlderThanDays(days) {
   const cutoff = days <= 0 ? Infinity : Date.now() - days * 24 * 60 * 60 * 1000;
   let removedCount = 0;
 
-  // 1) 清理 IndexedDB
+  // 1) 清理遗留 IndexedDB
   const metadata = await getIdbMetadata();
   let dbDirty = false;
   for (const md5Key of Object.keys(metadata)) {
@@ -1776,9 +1793,8 @@ export async function pruneCacheOlderThanDays(days) {
     await setIdbMetadata(metadata);
   }
 
-  // 2) 清理绘梦自身酒馆索引
-  const hmServer = getHuimengServerStorage();
-  const ctx = getStContext();
+  // 2) 清理绘梦自身酒馆外置索引及图片文件
+  const hmServer = await ensureHuimengServerStorage();
   let serverDirty = false;
   for (const md5Key of Object.keys(hmServer)) {
     const group = hmServer[md5Key];
@@ -1787,15 +1803,7 @@ export async function pruneCacheOlderThanDays(days) {
     for (const img of group.images) {
       if (!img.isVideo && (img.date || 0) < cutoff) {
         for (const p of [img.path, img.thumbnail_path].filter(Boolean)) {
-          try {
-            await fetch('/api/images/delete', {
-              method: 'POST',
-              headers: ctx.getRequestHeaders(),
-              body: JSON.stringify({ path: p }),
-            });
-          } catch {
-            // 忽略网络错误
-          }
+          await deleteServerFile(p);
         }
         removedCount++;
         serverDirty = true;
@@ -1812,10 +1820,176 @@ export async function pruneCacheOlderThanDays(days) {
   }
   if (serverDirty) {
     invalidateTagFingerprintIndex();
-    saveConfig('storage-prune', true);
+    await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
   }
 
   return removedCount;
+}
+
+/**
+ * 一键将历史遗留在浏览器缓存（IndexedDB chatu8_gallery）中的插图完整迁移至酒馆正常存储空间（user/images/）
+ * - 严格保留完全相同的 MD5 键、日期、提示词与版本顺序，旧聊天 100% 无缝继续显示
+ * - 上传校验成功后清理浏览器 IndexedDB 对应二进制块，彻底释放浏览器缓存占用（不动词库 vocabularies/tags 等其他表）
+ */
+export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBrowserCache = true } = {}) {
+  const metadata = await getIdbMetadata(true);
+  const hmServer = await ensureHuimengServerStorage();
+  const ctx = getStContext();
+  const fallbackChar = (ctx.currentCharacterName ? ctx.currentCharacterName() : '') || HUIMENG_GALLERY_FALLBACK_FOLDER;
+
+  const jobs = [];
+  for (const [md5Key, group] of Object.entries(metadata)) {
+    if (!group || !Array.isArray(group.images) || group.images.length === 0) continue;
+    for (const img of group.images) {
+      if (!img || img.isVideo || !img.uuid) continue;
+      jobs.push({ md5Key, group, img });
+    }
+  }
+
+  if (jobs.length === 0) {
+    return { migratedCount: 0, skippedCount: 0, freedBytes: 0 };
+  }
+
+  let migratedCount = 0;
+  let skippedCount = 0;
+  let freedBytes = 0;
+  let idbChanged = false;
+  let serverChanged = false;
+  const migratedUuidsByMd5 = new Map();
+
+  for (let i = 0; i < jobs.length; i++) {
+    const { md5Key, group, img } = jobs[i];
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress({ current: i + 1, total: jobs.length });
+      } catch {
+        // 忽略进度回调错误
+      }
+    }
+
+    const alreadyInServer = hmServer[md5Key]?.images?.some((x) => x && x.uuid === img.uuid && x.path);
+    if (alreadyInServer) {
+      if (!migratedUuidsByMd5.has(md5Key)) migratedUuidsByMd5.set(md5Key, new Set());
+      migratedUuidsByMd5.get(md5Key).add(img.uuid);
+      continue;
+    }
+
+    const fullRec = await idbGet(img.uuid).catch(() => null);
+    if (!fullRec || !fullRec.data) {
+      skippedCount++;
+      continue;
+    }
+    const fullBytes = fullRec.data instanceof Uint8Array ? fullRec.data : new Uint8Array(fullRec.data);
+    const detectedMime = detectMimeFromBuffer(fullBytes);
+    const format =
+      img.format ||
+      (detectedMime.includes('jpeg') ? 'jpeg' : detectedMime.includes('webp') ? 'webp' : 'png');
+    const folder = img.genParams?.characterName || fallbackChar;
+    const ts = img.date || Date.now();
+
+    try {
+      const mainUp = await uploadServerFile({
+        base64: uint8ToBase64(fullBytes),
+        format,
+        folder,
+        filename: `huimeng_${md5Key.slice(0, 8)}_${ts}_mig_${i}`,
+      });
+
+      let thumbnailPath = null;
+      let thumbByteLen = 0;
+      if (img.thumbnail_uuid) {
+        const thumbRec = await idbGet(img.thumbnail_uuid).catch(() => null);
+        if (thumbRec?.data) {
+          const thumbBytes = thumbRec.data instanceof Uint8Array ? thumbRec.data : new Uint8Array(thumbRec.data);
+          thumbByteLen = thumbBytes.byteLength;
+          try {
+            const thumbUp = await uploadServerFile({
+              base64: uint8ToBase64(thumbBytes),
+              format: 'jpeg',
+              folder,
+              filename: `thumb_huimeng_${md5Key.slice(0, 8)}_${ts}_mig_${i}`,
+            });
+            thumbnailPath = thumbUp.path;
+          } catch {
+            thumbnailPath = null;
+          }
+        }
+      }
+
+      const rawTag = group.rawTag || group.change || img.genParams?.rawTag || '';
+      const serverEntry = {
+        uuid: img.uuid,
+        path: mainUp.path,
+        thumbnail_uuid: img.thumbnail_uuid,
+        thumbnail_path: thumbnailPath,
+        date: img.date || ts,
+        isVideo: false,
+        format,
+        size: fullBytes.byteLength,
+        thumbnail_size: thumbByteLen,
+        genParams: img.genParams || (rawTag ? { rawTag } : null),
+      };
+
+      if (!hmServer[md5Key]) {
+        hmServer[md5Key] = {
+          images: [serverEntry],
+          index: Number.isInteger(group.index) ? group.index : 0,
+          change: group.change || '',
+          rawTag,
+        };
+      } else {
+        if (!Array.isArray(hmServer[md5Key].images)) hmServer[md5Key].images = [];
+        hmServer[md5Key].images.push(serverEntry);
+        hmServer[md5Key].images.sort((a, b) => (a.date || 0) - (b.date || 0));
+        if (!hmServer[md5Key].rawTag && rawTag) hmServer[md5Key].rawTag = rawTag;
+      }
+
+      if (!migratedUuidsByMd5.has(md5Key)) migratedUuidsByMd5.set(md5Key, new Set());
+      migratedUuidsByMd5.get(md5Key).add(img.uuid);
+      migratedCount++;
+      freedBytes += fullBytes.byteLength + thumbByteLen;
+      serverChanged = true;
+    } catch {
+      skippedCount++;
+    }
+  }
+
+  if (serverChanged) {
+    invalidateTagFingerprintIndex();
+    await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+  }
+
+  if (cleanBrowserCache && migratedUuidsByMd5.size > 0) {
+    for (const [md5Key, uuidSet] of migratedUuidsByMd5.entries()) {
+      const group = metadata[md5Key];
+      if (!group || !Array.isArray(group.images)) continue;
+      const kept = [];
+      for (const img of group.images) {
+        if (img && img.uuid && uuidSet.has(img.uuid)) {
+          revokeCachedBlobUrl(img.uuid);
+          await idbDelete(img.uuid).catch(() => {});
+          if (img.thumbnail_uuid) {
+            revokeCachedBlobUrl(img.thumbnail_uuid);
+            await idbDelete(img.thumbnail_uuid).catch(() => {});
+          }
+          idbChanged = true;
+        } else {
+          kept.push(img);
+        }
+      }
+      if (kept.length === 0) {
+        delete metadata[md5Key];
+      } else {
+        group.images = kept;
+        if (group.index >= kept.length) group.index = Math.max(0, kept.length - 1);
+      }
+    }
+    if (idbChanged) {
+      await setIdbMetadata(metadata);
+    }
+  }
+
+  return { migratedCount, skippedCount, freedBytes };
 }
 
 /**

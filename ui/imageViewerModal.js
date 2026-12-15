@@ -120,6 +120,16 @@ export async function downloadOriginalImageWithMetadata(src, filenameBase = 'hui
 }
 
 export function closeImageViewerModal() {
+  if (activeViewerEl) {
+    const dockedToast = activeViewerEl.querySelector('.hm-toast-stack');
+    if (dockedToast && typeof document !== 'undefined' && document.body) {
+      dockedToast.classList.remove('is-in-viewer-stage');
+      document.body.appendChild(dockedToast);
+    }
+  }
+  if (typeof document !== 'undefined' && document.body) {
+    document.body.classList.remove('hm-viewer-open');
+  }
   if (activeCleanup) {
     try {
       activeCleanup();
@@ -230,12 +240,18 @@ export async function openImageViewerModal({
   `;
 
   document.body.appendChild(backdrop);
+  document.body.classList.add('hm-viewer-open');
   syncHuimengTheme(backdrop);
   activeViewerEl = backdrop;
 
   const shellEl = backdrop.querySelector('#hm-v-shell');
   const counterEl = backdrop.querySelector('#hm-v-counter');
   const stageEl = backdrop.querySelector('#hm-v-stage');
+  const existingToastStack = document.querySelector('body > .hm-toast-stack');
+  if (existingToastStack && stageEl) {
+    existingToastStack.classList.add('is-in-viewer-stage');
+    stageEl.appendChild(existingToastStack);
+  }
   const imgEl = backdrop.querySelector('#hm-v-img');
   const prevBtn = backdrop.querySelector('#hm-v-prev');
   const nextBtn = backdrop.querySelector('#hm-v-next');

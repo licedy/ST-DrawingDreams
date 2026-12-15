@@ -11,6 +11,11 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **同楼多图吞正文修复 + 看图器撤销胶囊避让 + TauriTavern 跨端配置同步 + 史莱姆吸附悬浮窗**：
+  - **修复同一楼层多张插图吞没中间正文**：针对 SillyTavern Showdown 将独立成行的闭合 `###` 转译为 `<h2>#</h2>`（`textContent` 仅剩单个 `#`）导致正则跨段吞噬整段剧情并命中下一张 `image###` 的问题，在 `buildDomTextMap` 中识别纯 `#` 标题节点并精准还原逻辑 `\n###\n` 映射、排除 `<think>`/`<imgthink>`/`<status>` 受保护 DOM 区块，并以 `findSafeTagMatches` 替代裸跨行正则，严禁跨 `startTag` 或吞噬多段中文叙事正文，同时从原始消息无损回溯下划线 `_`。
+  - **消除看图器「已删撤销」与顶部「几 / 几」页码重叠**：大图查看器打开期间将 `.hm-toast-stack` 动态停靠至 `#hm-v-stage` 画布区顶部（严守 `#hm-v-top` 工具栏与页码胶囊下方，兼容原生全屏与 90° 横屏旋转），关闭看图器无缝归位至 `body`；主面板开启时自动沉底避让面板顶栏与 6 页签导航。
+  - **TauriTavern 手机/电脑跨端配置与 Vibe 预览图无缝同步（保留聊天图库浏览器/服务端自由选择）**：聊天出图缓存继续完整保留「存到浏览器 (`IndexedDB`) / 存到酒馆服务端」双端可选；插件配置资源（画风串封面、Vibe 预览图、`.naiv4vibe` 编码、角色参考立绘）统一通过 `/api/images/upload` 落盘至 `user/images/huimeng_config/`，并在 `settings.json` 的 `references.assetPaths` 中仅记录约 70B 真实相对路径（零 Base64 膨胀），跟随 TauriTavern 自带同步在电脑与手机间直接继承。
+  - **史莱姆液滴弯月面贴边悬浮球**：重绘贴边态为连续 S 型三次贝塞尔曲线 SVG 史莱姆吸附轮廓，无缝紧贴屏幕边缘并带晶莹高光弧与 Q 弹按压形变，拖离边缘平滑还原正圆悬浮球。
 - **画风专属自定义 Vibe 覆盖修复 + 轻透缩略图合并式撤销删除胶囊**：
   - 修复 `applyPromptTriggers`（含未启用触发器及 `switch_style` 自动换画风分支）构造 `effectiveStyle.preset` 时丢失 `vibeOverride` 字段导致出图始终回退全局 Vibe 的问题；补齐画风复用分组缺省回退与 Vibe 分组改名/删除时的画风引用同步，并在出图记录中明确标注 `Vibe(画风专属)`。
   - 重做顶部 Toast 与撤销删除交互：连续删除多张图片不再堆叠多排实心大横幅，自动合并为单条高通透（~44% 轻烟玻璃底）微缩胶囊，内置被删图片微缩预览图与 `#序号` 角标，支持点击任意缩略图单张精准恢复、「撤上张」或「全撤(N)」一键顺序恢复。
@@ -26,25 +31,27 @@
 
 ### 核心引擎 (`/core/`)
 - `/core/stBridge.js`：SillyTavern 桥接层；导出 `initStBridge`、`isSillyTavernEnv`、`getStContext`。
+- `/core/serverFiles.js`：酒馆服务端文件上传/读取/外置 JSON 清单工具（适配 TauriTavern 跨端同步路径回写）；导出 `uploadServerFile`、`deleteServerFile`、`fetchServerBytes`、`fetchServerText`、`loadServerManifest`、`saveServerManifest`、`registerManifestPathHooks`。
 - `/core/md5.js`：纯 JS UTF-8 小写 32 位 MD5；导出 `md5`。
 - `/core/zip.js`：无依赖 NovelAI 响应/ZIP 单图提取；导出 `extractImageBase64FromResponse`、`uint8ToBase64`、`base64ToUint8`。
-- `/core/config.js`：统一配置 Schema 与旧版迁移；导出 `getConfig`、`saveConfig`、`onConfigChange`、`createDefaultNaiProfile`、`getActiveNaiProfile`、`getActiveStylePreset`、`pickEffectiveStylePreset`、`appendGenLog`、`clearGenLogs`、`exportConfigJson`、`importConfigJson`、`getLegacyChatu8Settings`、`importFromLegacyChatu8`。
-- `/core/storage.js`：双端图库缓存（兼容 `chatu8_gallery` v6 `tupianhuancun` 与酒馆 `jiuguanStorage`）；导出 `openGalleryDB`、`normalizeTagForKey`、`computeTagMd5`、`getMergedImagesByMd5`、`getCachedImageByTag`、`setActiveImageIndex`、`saveImageToCache`、`listAllCachedImages`、`getStorageStats`、`deleteCachedImage`、`pruneCacheOlderThanDays`、`convertDataUrlToJpeg`、`formatBytes`。
+- `/core/config.js`：统一配置 Schema 与旧版迁移；导出 `getConfig`、`saveConfig`、`onConfigChange`、`createDefaultNaiProfile`、`getActiveNaiProfile`、`getActiveStylePreset`、`pickEffectiveStylePreset`、`appendGenLog`、`clearGenLogs`、`initServerLogsStorage`、`exportConfigJson`、`exportFullConfigBundleJson`、`importConfigJson`、`getLegacyChatu8Settings`、`importFromLegacyChatu8`。
+- `/core/storage.js`：双端图库缓存（支持浏览器 `chatu8_gallery` v6 与酒馆服务端双模式自由选择，兼容旧版 `jiuguanStorage`）；导出 `openGalleryDB`、`initServerGalleryStorage`、`normalizeTagForKey`、`computeTagMd5`、`getMergedImagesByMd5`、`getCachedImageByTag`、`setActiveImageIndex`、`saveImageToCache`、`listAllCachedImages`、`getStorageStats`、`deleteCachedImage`、`pruneCacheOlderThanDays`、`convertDataUrlToJpeg`、`formatBytes`。
 - `/core/sanitizer.js`：单图纯净下载防扒引擎（Canvas 白底重绘 + Alpha=255 销毁 PNG 元数据与 NovelAI LSB 隐写）；导出 `sanitizeImageToCleanPngBlob`、`downloadCleanImage`。
 - `/core/cleaner.js`：双模式正文清洗与同层受保护区块防误抓引擎；导出 `DEFAULT_STRIP_TAGS`、`getConfiguredStripTags`、`stripProtectedTagBlocks`、`findProtectedTagRanges`、`cleanTextForAssistant`、`cleanAssistantOutput`。
 - `/core/characters.js`：角色与衣柜、三重触发、分角色防串色（含 `A1~E5` 坐标）与旧版角色导入；导出 `createCharacterItem`、`getCharacterAliasList`、`getActiveOutfit`、`expandCharacterPrompts`、`buildInlinePromptRulesCopy`、`parseCoordinateCenter`、`parseMultiCharacterPrompt`、`importLegacyCharacters`。
 - `/core/triggers.js`：场景自动换画风触发器引擎；导出 `createTriggerRule`、`applyPromptTriggers`。
-- `/core/references.js`：参考图工坊引擎（直连 `chatu8_config_images` v2 `config_images`，支持 Vibe 编码缓存与 NAI v4.5/v5 人物参考）；导出 `openConfigImagesDB`、`saveConfigImage`、`getConfigImage`、`saveConfigText`、`getConfigText`、`deleteConfigImage`、`processReferenceImageForNai`、`getVibeEncodingKeyForModel`、`encodeVibeWithNovelAI`、`resolveVibePayloadForModel`、`resolveDirectorRefPayloadForModel`。
+- `/core/references.js`：参考图工坊引擎（配置资源统一落盘 `user/images/huimeng_config/` + `references.assetPaths` 跨端同步，兼容 `chatu8_config_images` v2）；导出 `openConfigImagesDB`、`saveConfigImage`、`getConfigImage`、`saveConfigText`、`getConfigText`、`deleteConfigImage`、`syncConfigAssetsToServer`、`processReferenceImageForNai`、`getVibeEncodingKeyForModel`、`encodeVibeWithNovelAI`、`resolveVibePayloadForModel`、`resolveDirectorRefPayloadForModel`。
 - `/core/assistant.js`：独立副 AI 写词/改词 + 酒馆世界书联动引擎；导出 `DEFAULT_ASSISTANT_PROMPT`、`fetchAssistantModels`、`testAssistantConnection`、`getAvailableWorldBooks`、`loadWorldBookEntries`、`collectTriggeredWorldBookText`、`getRecentChatMessages`、`generateTagWithAssistant`、`rewritePromptWithAssistant`。
 - `/core/novelai.js`：NovelAI 完整生图与局部重绘引擎（串联角色、触发器、Vibe、人物参考、`infill`）；导出 `buildNovelAIRequest`、`buildNovelAIInpaintRequest`、`resolveInpaintModel`、`cleanAndValidateNaiParameters`、`calculateSkipCfgAboveSigma`、`extractAndStripPromptSize`、`applyWordReplacements`、`testNovelAIConnection`、`generateImageWithNovelAI`、`inpaintImageWithNovelAI`、`isTagGenerating`。
-- `/core/chatRunner.js`：聊天消息与同源 `iframe` 扫描渲染引擎（极简图片 + 右上角 `⋮` 悬浮菜单 + 折叠小条 + 受保护区块防误抓 + 副 AI 非同层出图）；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`refreshAllRenderedSlotsDisplay`、`refreshSlotByElement`、`closeActiveImageMenu`、`setChatRunnerCallbacks`。
+- `/core/chatRunner.js`：聊天消息与同源 `iframe` 扫描渲染引擎（极简图片 + 右上角 `⋮` 悬浮菜单 + 折叠小条 + Markdown `<h2>#</h2>` 还原与 `findSafeTagMatches` 防吞文 + 受保护区块防误抓 + 副 AI 非同层出图）；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`findSafeTagMatches`、`refreshAllRenderedSlotsDisplay`、`refreshSlotByElement`、`closeActiveImageMenu`、`setChatRunnerCallbacks`。
 
 ### 界面与交互 (`/ui/` 与根目录)
 - `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，v0.2.0）。
 - `/ui/themeSync.js`：自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 对比度校验；导出 `parseCssColor`、`getRelativeLuminance`、`getContrastRatio`、`syncHuimengTheme`、`applyPreviewThemePreset`、`getCurrentThemeInfo`。
 - `/style.css`：全作用域隔离的现代主题适配样式（360px 手机零溢出 + ≥768px 电脑宽屏）。
-- `/ui/panel.js`：6 页紧凑自适应主面板、全屏纯净下载灯箱与 Toast；导出 `createHuimengPanel`、`showToast`。
-- `/ui/fab.js`：极简纯图标可拖拽悬浮球；导出 `mountFab`。
+- `/ui/panel.js`：6 页紧凑自适应主面板、全屏纯净下载灯箱与自适应避让 Toast；导出 `createHuimengPanel`、`showToast`。
+- `/ui/imageViewerModal.js`：单图全屏高清查看器（双指/滚轮缩放、拖拽、90° 横屏旋转、左右切图、非重叠撤销删除停靠）；导出 `openImageViewerModal`、`closeImageViewerModal`。
+- `/ui/fab.js`：史莱姆弯月面贴边吸附悬浮球（拖离还原正圆）；导出 `mountFab`。
 - `/ui/editModal.js`：编辑 Tag 弹窗（手改 + 副 AI 一句话改词 + 立即重画）；导出 `openEditTagModal`、`closeEditTagModal`。
 - `/ui/inpaintModal.js`：手机防滚动触屏涂抹局部重绘弹窗（8px 网格对齐）；导出 `openInpaintModal`、`closeInpaintModal`、`applyMaskGridAlignment`。
 - `/ui/tabs/characters.js`：Page 5「角色与换装」面板；导出 `renderCharactersTab`。
