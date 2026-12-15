@@ -9,6 +9,8 @@ import {
   createDefaultNaiProfile,
   getActiveNaiProfile,
   getActiveStylePreset,
+  getStorageCompressionMode,
+  normalizeStyleVibeOverride,
   STYLE_ALL_GROUP,
   ensureStyleGroups,
   getStylePresetNamesByGroup,
@@ -36,12 +38,13 @@ import {
   formatBytes,
   loadLegacyStegoStorage,
   filterItemsByCurrentCharacter,
-  deleteCachedImage,
+  deleteCachedImageWithUndo,
   deleteCachedImagesBatch,
+  restoreDeletedImages,
 } from '../core/storage.js';
 import { createZipBlob, base64ToUint8 } from '../core/zip.js';
 import { sanitizeImageToCleanPngBlob } from '../core/sanitizer.js';
-import { saveConfigImage, getConfigImage, deleteConfigImage } from '../core/references.js';
+import { saveConfigImage, getConfigImage, deleteConfigImage, ensureVibeStore } from '../core/references.js';
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { openImageViewerModal } from './imageViewerModal.js';
@@ -63,19 +66,52 @@ const TABS = [
 
 let toastStack = null;
 
-export function showToast(message, type = 'info') {
+export function showToast(message, type = 'info', options = {}) {
   if (!toastStack) {
     toastStack = document.createElement('div');
     toastStack.className = 'hm-toast-stack';
     document.body.appendChild(toastStack);
   }
+  const { actionLabel = '', onAction = null, durationMs = 0 } = options && typeof options === 'object' ? options : {};
   const el = document.createElement('div');
-  el.className = `hm-toast ${type === 'success' ? 'is-success' : type === 'error' ? 'is-error' : ''}`;
-  el.textContent = message;
-  toastStack.appendChild(el);
-  setTimeout(() => {
+  el.className = `hm-toast ${type === 'success' ? 'is-success' : type === 'error' ? 'is-error' : ''}${actionLabel ? ' has-action' : ''}`;
+
+  const msgSpan = document.createElement('span');
+  msgSpan.className = 'hm-toast-msg';
+  msgSpan.textContent = message;
+  el.appendChild(msgSpan);
+
+  let timerId = null;
+  const dismiss = () => {
+    if (timerId) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
     el.remove();
-  }, 3200);
+  };
+
+  if (actionLabel && typeof onAction === 'function') {
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'hm-toast-action';
+    actionBtn.textContent = actionLabel;
+    actionBtn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      actionBtn.disabled = true;
+      actionBtn.textContent = '恢复中...';
+      try {
+        await onAction();
+      } finally {
+        dismiss();
+      }
+    });
+    el.appendChild(actionBtn);
+  }
+
+  toastStack.appendChild(el);
+  const ttl = durationMs > 0 ? durationMs : actionLabel ? 9000 : 3200;
+  timerId = setTimeout(dismiss, ttl);
 }
 
 function escapeHtml(s) {
@@ -206,6 +242,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   function openLightbox(payload = {}) {
     openImageViewerModal({
       ...payload,
+      quickDelete: payload.quickDelete ?? Boolean(getConfig().storage?.quickDelete),
       showToast,
       onDeleted: (deletedEntry) => {
         if (typeof payload.onDeleted === 'function') payload.onDeleted(deletedEntry);
@@ -222,6 +259,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           } else {
             loadGalleryAndRender();
           }
+        }
+      },
+      onRestored: (restoredEntries) => {
+        if (typeof payload.onRestored === 'function') payload.onRestored(restoredEntries);
+        if (activeTab === 'gallery') {
+          loadGalleryAndRender();
         }
       },
     });
@@ -1179,6 +1222,133 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <label class="hm-label" for="hm-s-fixedNeg">固定负面词</label>
           <textarea class="hm-textarea" id="hm-s-fixedNeg" placeholder="不想出现的画面元素，会与内置防崩词合并">${escapeHtml(stylePreset.negativePrompt)}</textarea>
         </div>
+
+        ${(() => {
+          const svOv = normalizeStyleVibeOverride(stylePreset.vibeOverride);
+          const { library: vibeLib, groups: vibeGrps, libMap: vibeLibMap } = ensureVibeStore(cfg);
+          const vibeGroupNames = Object.keys(vibeGrps);
+          const selectedGroupId = vibeGrps[svOv.groupId] ? svOv.groupId : vibeGroupNames[0] || '';
+          const addedIds = new Set(svOv.items.map((it) => it.vibeId));
+          const addableVibes = vibeLib.filter((f) => !addedIds.has(f.id));
+          const selGrpItems = selectedGroupId && vibeGrps[selectedGroupId]?.items ? vibeGrps[selectedGroupId].items : [];
+          const selGrpNames = selGrpItems
+            .filter((it) => it.enabled !== false)
+            .map((it) => vibeLibMap.get(it.vibeId)?.name)
+            .filter(Boolean);
+
+          return `
+            <div class="hm-style-vibe-wrap">
+              <label class="hm-style-vibe-check" for="hm-s-style-vibe-en">
+                <input type="checkbox" id="hm-s-style-vibe-en" ${svOv.enabled ? 'checked' : ''} />
+                <span>单独设置本画风 Vibe</span>
+                ${renderHelpBtn(
+                  '默认不勾选：出图时跟随下方「画风参考（Vibe）」的全局设置。\n勾选后：仅在使用当前画风预设出图时，改用这里指定的 Vibe 搭配（可直接复用已有分组、为本画风自定义专属组合与强度，或本画风关闭 Vibe）。\n只保存轻量的滤镜引用与强度数值，不复制文件、不影响性能。',
+                  '画风专属 Vibe 说明'
+                )}
+              </label>
+              ${
+                svOv.enabled
+                  ? `
+                <div class="hm-style-vibe-box">
+                  <div class="hm-seg" id="hm-s-svibe-mode">
+                    <button type="button" class="hm-seg-btn${svOv.mode === 'group' ? ' is-active' : ''}" data-val="group">复用已有分组</button>
+                    <button type="button" class="hm-seg-btn${svOv.mode === 'custom' ? ' is-active' : ''}" data-val="custom">专属自定义</button>
+                    <button type="button" class="hm-seg-btn${svOv.mode === 'off' ? ' is-active' : ''}" data-val="off">本画风不用</button>
+                  </div>
+
+                  ${
+                    svOv.mode === 'group'
+                      ? `
+                    <div class="hm-field" style="margin-top:8px;">
+                      <label class="hm-label" for="hm-s-svibe-group">选择 Vibe 方案分组</label>
+                      <select class="hm-select" id="hm-s-svibe-group">
+                        ${
+                          vibeGroupNames.length === 0
+                            ? `<option value="">暂无可用分组</option>`
+                            : vibeGroupNames
+                                .map((gn) => {
+                                  const cnt = (vibeGrps[gn]?.items || []).filter((x) => x.enabled !== false).length;
+                                  return `<option value="${escapeHtml(gn)}"${gn === selectedGroupId ? ' selected' : ''}>${escapeHtml(gn)}（${cnt} 条启用）</option>`;
+                                })
+                                .join('')
+                        }
+                      </select>
+                      <div class="hm-hint" style="margin-top:4px;">${
+                        selGrpNames.length > 0
+                          ? `包含：${escapeHtml(selGrpNames.join('、'))}`
+                          : '该分组里暂无启用的 Vibe，请先到下方「画风参考」里加入滤镜。'
+                      }</div>
+                    </div>
+                    <label class="hm-style-vibe-subcheck">
+                      <input type="checkbox" id="hm-s-svibe-norm" ${svOv.normalizeStrength ? 'checked' : ''} />
+                      <span>多张 Vibe 强度自动归一化（NAI 4.5+ 推荐）</span>
+                    </label>
+                  `
+                      : svOv.mode === 'custom'
+                        ? `
+                    <div class="hm-field" style="margin-top:8px;">
+                      <span class="hm-label">从 Vibe 滤镜库选入本画风专属搭配</span>
+                      ${
+                        vibeLib.length === 0
+                          ? `<div class="hm-hint">Vibe 滤镜库还是空的，请先到下方「画风参考（Vibe）」导入 .naiv4vibe 或参考图。</div>`
+                          : addableVibes.length === 0
+                            ? `<div class="hm-hint">滤镜库中的 Vibe 已全部加入本画风。</div>`
+                            : `
+                          <div class="hm-input-row">
+                            <select class="hm-select" id="hm-s-svibe-add-sel">
+                              ${addableVibes
+                                .map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name || '未命名 Vibe')}</option>`)
+                                .join('')}
+                            </select>
+                            <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-svibe-add-btn">+ 加入</button>
+                          </div>
+                        `
+                      }
+                    </div>
+                    ${
+                      svOv.items.length === 0
+                        ? `<div class="hm-hint" style="margin-top:4px;">尚未加入任何 Vibe，请从上方下拉框选入并调节强度。</div>`
+                        : `
+                      <div class="hm-svibe-list" id="hm-s-svibe-list">
+                        ${svOv.items
+                          .map((it, idx) => {
+                            const f = vibeLibMap.get(it.vibeId);
+                            if (!f) return '';
+                            const sVal = Number(it.strength || 0.6);
+                            return `
+                              <div class="hm-svibe-row" data-svidx="${idx}">
+                                <div class="hm-svibe-row-top">
+                                  <label class="hm-svibe-name-wrap">
+                                    <input type="checkbox" class="hm-svibe-en" ${it.enabled !== false ? 'checked' : ''} />
+                                    <span class="hm-svibe-name" title="${escapeHtml(f.name || 'Vibe')}">${escapeHtml(f.name || '未命名 Vibe')}</span>
+                                  </label>
+                                  <span class="hm-svibe-val">${sVal.toFixed(2)}</span>
+                                  <button type="button" class="hm-rep-del hm-svibe-del" title="从本画风移除" aria-label="移除">×</button>
+                                </div>
+                                <input type="range" class="hm-range hm-svibe-range" min="0.05" max="1" step="0.05" value="${sVal}" />
+                              </div>
+                            `;
+                          })
+                          .join('')}
+                      </div>
+                      <label class="hm-style-vibe-subcheck" style="margin-top:6px;">
+                        <input type="checkbox" id="hm-s-svibe-norm" ${svOv.normalizeStrength ? 'checked' : ''} />
+                        <span>多张 Vibe 强度自动归一化（NAI 4.5+ 推荐）</span>
+                      </label>
+                    `
+                    }
+                  `
+                        : `
+                    <div class="hm-hint" style="margin-top:6px;">使用本画风预设出图时，将不附加任何 Vibe 参考（即使全局 Vibe 开关处于开启状态）。</div>
+                  `
+                  }
+                </div>
+              `
+                  : ''
+              }
+            </div>
+          `;
+        })()}
       </section>
 
       <section class="hm-section" data-sec-id="studio_replacements" data-sec-summary="${cfg.styles.replacements.length} 条">
@@ -1624,6 +1794,95 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       saveConfig('styles');
     });
 
+    // 画风预设专属 Vibe 覆写事件（默认不勾选，仅在勾选后展开配置）
+    const ensureStyleVibeObj = () => {
+      const normalized = normalizeStyleVibeOverride(stylePreset.vibeOverride);
+      const { groups: vibeGrps } = ensureVibeStore(cfg);
+      const groupNames = Object.keys(vibeGrps);
+      if (!normalized.groupId || !vibeGrps[normalized.groupId]) {
+        normalized.groupId = groupNames[0] || '';
+      }
+      stylePreset.vibeOverride = normalized;
+      return stylePreset.vibeOverride;
+    };
+
+    contentEl.querySelector('#hm-s-style-vibe-en')?.addEventListener('change', (e) => {
+      const ov = ensureStyleVibeObj();
+      ov.enabled = e.target.checked;
+      saveConfig('styles', true);
+      renderStudioPage();
+    });
+
+    contentEl.querySelectorAll('#hm-s-svibe-mode .hm-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ov = ensureStyleVibeObj();
+        ov.mode = btn.dataset.val;
+        saveConfig('styles', true);
+        renderStudioPage();
+      });
+    });
+
+    contentEl.querySelector('#hm-s-svibe-group')?.addEventListener('change', (e) => {
+      const ov = ensureStyleVibeObj();
+      ov.groupId = e.target.value;
+      saveConfig('styles', true);
+      renderStudioPage();
+    });
+
+    contentEl.querySelector('#hm-s-svibe-norm')?.addEventListener('change', (e) => {
+      const ov = ensureStyleVibeObj();
+      ov.normalizeStrength = e.target.checked;
+      saveConfig('styles', true);
+    });
+
+    contentEl.querySelector('#hm-s-svibe-add-btn')?.addEventListener('click', () => {
+      const selId = contentEl.querySelector('#hm-s-svibe-add-sel')?.value;
+      if (!selId) return;
+      const { libMap } = ensureVibeStore(cfg);
+      const filter = libMap.get(selId);
+      if (!filter) return;
+      const ov = ensureStyleVibeObj();
+      if (ov.items.some((it) => it.vibeId === selId)) return;
+      ov.items.push({
+        vibeId: selId,
+        enabled: true,
+        strength: Math.min(1, Math.max(0.05, Number(filter.defaultStrength) || 0.6)),
+      });
+      saveConfig('styles', true);
+      renderStudioPage();
+    });
+
+    contentEl.querySelectorAll('#hm-s-svibe-list .hm-svibe-row').forEach((row) => {
+      const idx = Number(row.dataset.svidx);
+      const ov = ensureStyleVibeObj();
+      row.querySelector('.hm-svibe-en')?.addEventListener('change', (e) => {
+        if (ov.items[idx]) {
+          ov.items[idx].enabled = e.target.checked;
+          saveConfig('styles');
+        }
+      });
+      const valEl = row.querySelector('.hm-svibe-val');
+      row.querySelector('.hm-svibe-range')?.addEventListener('input', (e) => {
+        const v = Number(e.target.value) || 0.6;
+        if (valEl) valEl.textContent = v.toFixed(2);
+        if (ov.items[idx]) {
+          ov.items[idx].strength = v;
+        }
+      });
+      row.querySelector('.hm-svibe-range')?.addEventListener('change', (e) => {
+        const v = Number(e.target.value) || 0.6;
+        if (ov.items[idx]) {
+          ov.items[idx].strength = v;
+          saveConfig('styles');
+        }
+      });
+      row.querySelector('.hm-svibe-del')?.addEventListener('click', () => {
+        ov.items.splice(idx, 1);
+        saveConfig('styles', true);
+        renderStudioPage();
+      });
+    });
+
     // 词替换表
     contentEl.querySelector('#hm-s-add-rep').addEventListener('click', () => {
       cfg.styles.replacements.push({ from: '', to: '', enabled: true });
@@ -1869,12 +2128,26 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           </div>
         </div>
 
-        ${renderToggleHtml({
-          id: 'hm-gal-jpeg',
-          title: '高画质轻度压缩保存',
-          help: '以画质为优先（高码率 WebP 0.98），在肉眼几乎看不出画质差异的前提下适度瘦身约 40%～60%，告别传统 JPEG 暴力压缩发糊；关闭则原样保存无损 PNG。',
-          checked: cfg.storage.convertToJpeg,
-        })}
+        <div class="hm-field" style="margin-top:8px;">
+          <label class="hm-label" for="hm-gal-compress">
+            新图保存画质与压缩
+            ${renderHelpBtn(
+              '1）不压缩（原始无损 PNG）：原封不动保存 NovelAI 返回的 PNG。\n2）100% 无损 PNG 精简压缩：纯二进制重编码最优行滤镜并剥离冗余隐写透明通道，每个像素 RGB 100% 一致，完整保留元数据，体积减小约 20%~35%。\n3）极高画质 WebP：高码率 0.98 轻度压缩，肉眼几乎看不出差别，体积减小约 40%~60%。\n说明：该设置在新图生成并入库保存时生效，不影响已保存老图。',
+              '三档画质压缩说明'
+            )}
+          </label>
+          <select class="hm-select" id="hm-gal-compress">
+            ${(() => {
+              const cm = getStorageCompressionMode(cfg);
+              return `
+                <option value="none"${cm === 'none' ? ' selected' : ''}>不压缩 · 原始无损 PNG（原汁原味）</option>
+                <option value="lossless_png"${cm === 'lossless_png' ? ' selected' : ''}>100% 无损 PNG 精简压缩（零损，省约 20%~35%）</option>
+                <option value="webp_hq"${cm === 'webp_hq' ? ' selected' : ''}>极高画质 WebP（肉眼几乎无损，省约 40%~60%）</option>
+              `;
+            })()}
+          </select>
+          <div class="hm-hint" style="margin-top:4px;">在新图生成并存入缓存时生效，不会改动已保存的老图。</div>
+        </div>
 
         <div class="hm-btn-group" style="margin-top:8px;">
           <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-refresh">刷新图库</button>
@@ -2002,9 +2275,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
 
-    contentEl.querySelector('#hm-gal-jpeg').addEventListener('change', (e) => {
-      cfg.storage.convertToJpeg = e.target.checked;
+    contentEl.querySelector('#hm-gal-compress')?.addEventListener('change', (e) => {
+      const mode = e.target.value;
+      cfg.storage.compressionMode = mode;
+      cfg.storage.convertToJpeg = mode === 'webp_hq';
       saveConfig('storage');
+      const labelMap = {
+        none: '已切为：不压缩（原始无损 PNG）',
+        lossless_png: '已切为：100% 无损 PNG 精简压缩',
+        webp_hq: '已切为：极高画质 WebP 压缩',
+      };
+      showToast(labelMap[mode] || '已更新保存压缩模式', 'success');
     });
 
     contentEl.querySelector('#hm-gal-quick-del')?.addEventListener('change', (e) => {
@@ -2135,16 +2416,35 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       if (toDelete.length === 0) return;
       inlineMode = null;
       try {
-        const res = await deleteCachedImagesBatch(toDelete);
+        const res = await deleteCachedImagesBatch(toDelete, { captureUndo: Boolean(quickDelete) });
         const deletedKeys = new Set(toDelete.map(getGalleryItemKey));
         toDelete.forEach((it) => selectedGalleryKeys.delete(getGalleryItemKey(it)));
         galleryItems = galleryItems.filter((it) => !deletedKeys.has(getGalleryItemKey(it)));
-        showToast(
-          res.skipped > 0
-            ? `已批量删除 ${res.deleted} 张（跳过 ${res.skipped} 张只读老图）`
-            : `已批量删除 ${res.deleted} 张图片`,
-          'success'
-        );
+        const msg =
+          res.skippedLegacyCount > 0
+            ? `已批量删除 ${res.deletedCount} 张（跳过 ${res.skippedLegacyCount} 张只读老图）`
+            : `已批量删除 ${res.deletedCount} 张图片`;
+        if (quickDelete && Array.isArray(res.undoRecords) && res.undoRecords.length > 0) {
+          const snaps = res.undoRecords;
+          showToast(msg, 'success', {
+            actionLabel: '撤销',
+            durationMs: 10000,
+            onAction: async () => {
+              try {
+                const restored = await restoreDeletedImages(snaps);
+                if (restored.restoredCount > 0) {
+                  await loadGalleryAndRender();
+                  scanAllMessages({ forceRehydrate: true }).catch(() => {});
+                  showToast(`已撤销并恢复 ${restored.restoredCount} 张图片`, 'success');
+                }
+              } catch (restoreErr) {
+                showToast(restoreErr?.message || '撤销恢复失败', 'error');
+              }
+            },
+          });
+        } else {
+          showToast(msg, 'success');
+        }
       } catch (err) {
         showToast(err?.message || '批量删除失败', 'error');
       }
@@ -2238,7 +2538,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           e.preventDefault();
           e.stopPropagation();
           try {
-            await deleteCachedImage(item);
+            const delRes = await deleteCachedImageWithUndo(item, { captureUndo: true });
             galleryItems = galleryItems.filter((it) => getGalleryItemKey(it) !== key);
             selectedGalleryKeys.delete(key);
             galleryStats.totalCount = Math.max(0, galleryStats.totalCount - 1);
@@ -2246,7 +2546,27 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             else if (item.source === 'server') galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
             galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(item.size) || 0));
             renderGalleryPageShell();
-            showToast('已直接删除', 'success');
+            if (delRes?.undoRecord) {
+              const undoSnap = delRes.undoRecord;
+              showToast('已直接删除 1 张图片', 'success', {
+                actionLabel: '撤销',
+                durationMs: 9000,
+                onAction: async () => {
+                  try {
+                    const restored = await restoreDeletedImages([undoSnap]);
+                    if (restored.restoredCount > 0) {
+                      await loadGalleryAndRender();
+                      scanAllMessages({ forceRehydrate: true }).catch(() => {});
+                      showToast('已撤销删除并恢复图片', 'success');
+                    }
+                  } catch (restoreErr) {
+                    showToast(restoreErr?.message || '撤销恢复失败', 'error');
+                  }
+                },
+              });
+            } else {
+              showToast('已直接删除', 'success');
+            }
           } catch (err) {
             showToast(err?.message || '删除失败', 'error');
           }

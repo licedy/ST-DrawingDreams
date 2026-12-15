@@ -11,7 +11,7 @@
  * - 角色参考图（NAI v4.5 / v5）：直接服务「角色与换装」页绑定的立绘参考图
  */
 
-import { getConfig } from './config.js';
+import { getConfig, normalizeStyleVibeOverride } from './config.js';
 import { getStContext } from './stBridge.js';
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
 
@@ -876,12 +876,49 @@ export function resolveGroupVibeEntries(groupId, cfg = getConfig()) {
 }
 
 /**
- * 获取当前生效的 Vibe 条目列表：
- * - 未开启「启用画风组」时：仅返回单选的那 1 条 Vibe
- * - 开启「启用画风组」时：返回当前所选方案分组（或全部滤镜）的完整列表
+ * 判断当前画风下是否启用 Vibe（勾选画风专属 Vibe 时以该画风设置为准，否则跟随全局开关）
  */
-export function getActiveVibeList(cfg = getConfig()) {
+export function isVibeActiveForStyle(cfg = getConfig(), stylePreset = null) {
+  if (stylePreset?.vibeOverride?.enabled) {
+    const ov = normalizeStyleVibeOverride(stylePreset.vibeOverride);
+    return ov.mode !== 'off';
+  }
+  return Boolean(cfg.references?.vibeEnabled);
+}
+
+/**
+ * 获取当前生效的 Vibe 条目列表：
+ * - 若传入的画风预设勾选了「单独设置本画风 Vibe」，优先走该画风的专属设置（复用分组 / 专属自定义 / 关闭）
+ * - 否则跟随全局设置：未开启「启用画风组」时仅返回单选的 1 条 Vibe；开启时返回当前激活分组
+ */
+export function getActiveVibeList(cfg = getConfig(), stylePreset = null) {
   const { activeGroupId, libMap } = ensureVibeStore(cfg);
+
+  if (stylePreset?.vibeOverride?.enabled) {
+    const ov = normalizeStyleVibeOverride(stylePreset.vibeOverride);
+    if (ov.mode === 'off') return [];
+    if (ov.mode === 'group') {
+      if (!ov.groupId) return [];
+      return resolveGroupVibeEntries(ov.groupId, cfg);
+    }
+    if (ov.mode === 'custom') {
+      const out = [];
+      for (const item of ov.items) {
+        const filter = libMap.get(item.vibeId);
+        if (!filter) continue;
+        out.push({
+          ...filter,
+          vibeId: filter.id,
+          enabled: item.enabled !== false,
+          strength: clampStrength(item.strength, filter.defaultStrength),
+          _filterRef: filter,
+          _styleCustomItem: item,
+        });
+      }
+      return out;
+    }
+  }
+
   const ref = cfg.references;
   if (!ref.vibeGroupEnabled) {
     const single = ref.activeSingleVibeId ? libMap.get(ref.activeSingleVibeId) : null;
@@ -956,6 +993,13 @@ export async function deleteVibeFromLibrary(vibeId, cfg = getConfig()) {
   library.splice(idx, 1);
   for (const grp of Object.values(groups)) {
     grp.items = grp.items.filter((it) => it.vibeId !== vibeId);
+  }
+  if (cfg.styles?.presets && typeof cfg.styles.presets === 'object') {
+    for (const preset of Object.values(cfg.styles.presets)) {
+      if (Array.isArray(preset?.vibeOverride?.items)) {
+        preset.vibeOverride.items = preset.vibeOverride.items.filter((it) => it && it.vibeId !== vibeId);
+      }
+    }
   }
   if (cfg.references?.activeSingleVibeId === vibeId) {
     cfg.references.activeSingleVibeId = library[0]?.id || '';
@@ -1727,21 +1771,34 @@ export async function encodeVibeWithNovelAI({
   return { vibeDataId, encodingKey: encKey, encodedBase64, availableModels };
 }
 
+function formatVibeStrengthTag(name, strength) {
+  const safeName = String(name || 'Vibe').trim() || 'Vibe';
+  const s = Number(strength);
+  if (!Number.isFinite(s)) return safeName;
+  const sText = Number(s.toFixed(2)).toString();
+  return `${safeName}(${sText})`;
+}
+
 /**
- * 为当前模型组装 Vibe Transfer 请求参数（读取当前激活分组中已启用的滤镜）
+ * 为当前模型组装 Vibe Transfer 请求参数（支持画风预设专属 Vibe 覆盖，否则跟随全局配置）
  */
-export async function resolveVibePayloadForModel(actualModel, cfg = getConfig()) {
+export async function resolveVibePayloadForModel(actualModel, cfg = getConfig(), stylePreset = null) {
   const refCfg = cfg.references || {};
-  if (!refCfg.vibeEnabled) return null;
-  const activeVibes = getActiveVibeList(cfg).filter(
+  if (!isVibeActiveForStyle(cfg, stylePreset)) return null;
+  const activeVibes = getActiveVibeList(cfg, stylePreset).filter(
     (v) => v && v.enabled !== false && (v.vibeDataId || v.imageId || (v.encodings && Object.keys(v.encodings).length > 0))
   );
   if (activeVibes.length === 0) return null;
+
+  const useStyleNormalize = stylePreset?.vibeOverride?.enabled
+    ? normalizeStyleVibeOverride(stylePreset.vibeOverride).normalizeStrength
+    : Boolean(refCfg.normalizeStrength);
 
   const isV3 = actualModel === 'nai-diffusion-3';
   const encKey = getVibeEncodingKeyForModel(actualModel);
   const currentModelLabel = formatVibeEncodingKeyLabel(encKey);
   const appliedNames = [];
+  const appliedLabels = [];
   const skippedReasons = [];
 
   if (isV3) {
@@ -1760,13 +1817,15 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
         continue;
       }
       const b64 = await processReferenceImageForNai(dataUrl, actualModel);
+      const st = Math.min(1, Math.max(0.01, Number(v.strength) || 0.6));
       images.push(b64);
       infos.push(Math.min(1, Math.max(0.01, Number(v.infoExtracted) || 1)));
-      strengths.push(Math.min(1, Math.max(0.01, Number(v.strength) || 0.6)));
+      strengths.push(st);
       appliedNames.push(v.name || 'Vibe');
+      appliedLabels.push(formatVibeStrengthTag(v.name, st));
     }
     if (images.length === 0) {
-      return { count: 0, appliedNames, skippedReasons };
+      return { count: 0, appliedNames, appliedLabels, skippedReasons };
     }
     return {
       reference_image_multiple: images,
@@ -1774,6 +1833,7 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
       reference_strength_multiple: strengths,
       count: images.length,
       appliedNames,
+      appliedLabels,
       skippedReasons,
     };
   }
@@ -1842,12 +1902,14 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
     }
 
     if (encodedStr) {
+      const st = Math.min(1, Math.max(0.01, Number(v.strength) || 0.6));
       cachedList.push({
         cache_secret_key: genUUID(),
         data: encodedStr,
       });
-      rawStrengths.push(Math.min(1, Math.max(0.01, Number(v.strength) || 0.6)));
+      rawStrengths.push(st);
       appliedNames.push(v.name || 'Vibe');
+      appliedLabels.push(formatVibeStrengthTag(v.name, st));
     } else if (!foundAnyData) {
       const reason = `「${v.name || 'Vibe'}」未读取到底层编码文件（请重新导入 .naiv4vibe 或分组 .json）`;
       skippedReasons.push(reason);
@@ -1863,12 +1925,12 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
   }
 
   if (cachedList.length === 0) {
-    return { count: 0, appliedNames, skippedReasons };
+    return { count: 0, appliedNames, appliedLabels, skippedReasons };
   }
 
   const total = rawStrengths.reduce((s, n) => s + n, 0);
   const isNAI45 = String(actualModel || '').includes('nai-diffusion-4-5');
-  const shouldAutoNormalize = Boolean(refCfg.normalizeStrength) && isNAI45;
+  const shouldAutoNormalize = Boolean(useStyleNormalize) && isNAI45;
   const finalStrengths =
     !shouldAutoNormalize && total > 1
       ? rawStrengths.map((s) => Number((s / total).toFixed(4)))
@@ -1877,9 +1939,10 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig())
   return {
     reference_image_multiple_cached: cachedList,
     reference_strength_multiple: finalStrengths,
-    normalize_reference_strength_multiple: Boolean(refCfg.normalizeStrength),
+    normalize_reference_strength_multiple: Boolean(useStyleNormalize),
     count: cachedList.length,
     appliedNames,
+    appliedLabels,
     skippedReasons,
   };
 }

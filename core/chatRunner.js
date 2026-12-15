@@ -13,6 +13,7 @@ import {
   normalizeTagForKey,
   computeTagMd5,
   getCachedImageByTag,
+  findCachedImageForTag,
   resolveImageDataUrl,
   persistActiveImageIndex,
   prewarmImageEntry,
@@ -835,16 +836,16 @@ function ensureDocEventDelegation(doc) {
       const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
       if (!target || typeof target.closest !== 'function') return;
 
-      // 1) 酒馆小铅笔编辑取消 / 完成 / 左右切换回复：立即解除流式标记并在酒馆重绘完 DOM 后补扫恢复图片
-      if (target.closest('.mes_edit_cancel, .mes_edit_done, .swipe_left, .swipe_right')) {
+      // 1) 酒馆小铅笔编辑取消 / 完成 / 左右切换回复 / 加载更多旧消息：立即解除流式标记并补扫恢复图片
+      if (target.closest('.mes_edit_cancel, .mes_edit_done, .swipe_left, .swipe_right, #show_more_messages')) {
         streamingUntil = 0;
         closeActiveImageMenu();
-        scheduleScanGlobal(80, { forceRehydrate: true });
+        scheduleScanGlobal(100, { forceRehydrate: true });
         setTimeout(() => {
           if (!isStreamingNow()) {
             scanAllMessages({ forceRehydrate: true }).catch(() => {});
           }
-        }, 380);
+        }, 480);
         return;
       }
 
@@ -1434,10 +1435,33 @@ function insertSlotAtLogicalRange(doc, rootElement, nodeInfos, startIndex, endIn
   return true;
 }
 
+function getTagScanSpecs(cfg) {
+  const start = cfg.general.startTag;
+  const end = cfg.general.endTag;
+  const specs = [];
+  const seen = new Set();
+  const pushSpec = (s, e, cacheOnly) => {
+    if (!s || !e) return;
+    const key = `${s}\0${e}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    specs.push({ startTag: s, endTag: e, cacheOnly });
+  };
+  // 若用户把开标签改成了 ###，优先尝试匹配经典 image###...### 避免旧聊天残留孤立的 "image" 字样
+  if (start === '###' && end === '###') {
+    pushSpec('image###', '###', false);
+  }
+  pushSpec(start, end, false);
+  // 历史旧聊天兼容（仅当命中已有缓存图时才替换，绝不误触发新出图）
+  pushSpec('image###', '###', true);
+  pushSpec('<image>', '</image>', true);
+  return specs;
+}
+
 /**
  * 原文辅助兜底渲染：
  * 当酒馆 Markdown（Showdown）把独立行 ### 转成 <h2>#</h2> 或把下划线吃成 <em> 时（常见于小铅笔编辑取消后或空行 ### 场景），
- * 直接读取 ctx.chat[mesId].mes 中的原始无损 Tag，反查 DOM 中对应的文本区间并连同残留的 <h2>#</h2> 一并替换为图片槽位。
+ * 直接读取 ctx.chat[mesId].mes（含当前 swipe）中的原始无损 Tag，反查 DOM 中对应的文本区间并连同残留的 <h2>#</h2> 一并替换为图片槽位。
  */
 async function recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg) {
   const mesRoot = rootElement.closest?.('.mes');
@@ -1447,137 +1471,146 @@ async function recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg) {
   if (!Number.isFinite(mesId)) return 0;
 
   const ctx = getStContext();
-  const rawMes = Array.isArray(ctx.chat) ? ctx.chat[mesId]?.mes : '';
-  const startTag = cfg.general.startTag;
-  const endTag = cfg.general.endTag;
-  if (!rawMes || typeof rawMes !== 'string' || !startTag || !endTag) return 0;
-  if (!rawMes.includes(startTag)) return 0;
-
-  const safeRaw = stripProtectedTagBlocks(rawMes, cfg);
-  const pattern = buildTagPattern(cfg);
-  if (!pattern) return 0;
-
-  const rawMatches = [];
-  let m;
-  while ((m = pattern.exec(safeRaw)) !== null) {
-    const rawContent = m[1] || '';
-    const normalizedTag = normalizeTagForKey(rawContent);
-    if (!normalizedTag) continue;
-    const md5Key = computeTagMd5(normalizedTag);
-    if (rootElement.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`)) continue;
-    rawMatches.push({ rawContent, normalizedTag, md5Key });
+  const msgObj = Array.isArray(ctx.chat) ? ctx.chat[mesId] : null;
+  if (!msgObj) return 0;
+  let rawMes = typeof msgObj.mes === 'string' ? msgObj.mes : '';
+  if (!rawMes && Array.isArray(msgObj.swipes) && Number.isInteger(msgObj.swipe_id)) {
+    rawMes = String(msgObj.swipes[msgObj.swipe_id] || '');
   }
-  if (rawMatches.length === 0) return 0;
+  if (!rawMes) return 0;
 
+  const specs = getTagScanSpecs(cfg);
+  const safeRaw = stripProtectedTagBlocks(rawMes, cfg);
   let replaced = 0;
 
-  for (const item of rawMatches) {
-    const cached = await getCachedImageByTag(item.md5Key);
-    if (!cached || !cached.src) {
-      if (cfg.general.autoGenerate) {
-        triggerBackgroundAutoGenerate(item.normalizedTag, item.md5Key, rootElement);
-      }
-      continue;
+  for (const spec of specs) {
+    const { startTag, endTag, cacheOnly } = spec;
+    if (!safeRaw.includes(startTag)) continue;
+    const pattern = new RegExp(`${escapeRegExp(startTag)}([\\s\\S]*?)${escapeRegExp(endTag)}`, 'g');
+
+    const rawMatches = [];
+    let m;
+    while ((m = pattern.exec(safeRaw)) !== null) {
+      const rawContent = m[1] || '';
+      const normalizedTag = normalizeTagForKey(rawContent);
+      if (!normalizedTag) continue;
+      const md5Key = computeTagMd5(normalizedTag);
+      if (rootElement.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`)) continue;
+      rawMatches.push({ rawContent, normalizedTag, md5Key });
     }
+    if (rawMatches.length === 0) continue;
 
-    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
-    if (!logicalText.trim()) continue;
+    for (const item of rawMatches) {
+      const cached = await findCachedImageForTag(item.rawContent, item.normalizedTag);
+      const effectiveMd5 = cached?.md5 || item.md5Key;
+      if (rootElement.querySelector(`.hm-slot-wrap[data-hm-md5="${effectiveMd5}"]`)) continue;
 
-    const domMap = buildNormalizedIndexMap(logicalText);
-    const substitutedRaw = ctx.substituteParams(item.rawContent);
-    const tagMap = buildNormalizedIndexMap(substitutedRaw);
-    if (!tagMap.norm || tagMap.norm.length < 6) continue;
+      if (!cached || !cached.src) {
+        if (!cacheOnly && cfg.general.autoGenerate) {
+          triggerBackgroundAutoGenerate(item.normalizedTag, item.md5Key, rootElement);
+        }
+        continue;
+      }
 
-    let normStart = domMap.norm.indexOf(tagMap.norm);
-    let normEnd = normStart !== -1 ? normStart + tagMap.norm.length : -1;
+      const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
+      if (!logicalText.trim()) continue;
 
-    // 兜底：若中间有字符被 Markdown 替换，用首尾锚点精准定界
-    if (normStart === -1 && tagMap.norm.length >= 24) {
-      const headLen = Math.min(32, Math.floor(tagMap.norm.length / 2));
-      const tailLen = Math.min(28, Math.floor(tagMap.norm.length / 2));
-      const headAnchor = tagMap.norm.slice(0, headLen);
-      const tailAnchor = tagMap.norm.slice(-tailLen);
-      const hIdx = domMap.norm.indexOf(headAnchor);
-      if (hIdx !== -1) {
-        const tIdx = domMap.norm.indexOf(tailAnchor, hIdx + headLen);
-        const maxSpan = Math.max(tagMap.norm.length * 1.6 + 80, 400);
-        if (tIdx !== -1 && tIdx - hIdx <= maxSpan) {
-          normStart = hIdx;
-          normEnd = tIdx + tailLen;
+      const domMap = buildNormalizedIndexMap(logicalText);
+      const substitutedRaw = ctx.substituteParams(item.rawContent);
+      const tagMap = buildNormalizedIndexMap(substitutedRaw);
+      if (!tagMap.norm || tagMap.norm.length < 6) continue;
+
+      let normStart = domMap.norm.indexOf(tagMap.norm);
+      let normEnd = normStart !== -1 ? normStart + tagMap.norm.length : -1;
+
+      // 兜底：若中间有字符被 Markdown 替换，用首尾锚点精准定界
+      if (normStart === -1 && tagMap.norm.length >= 24) {
+        const headLen = Math.min(32, Math.floor(tagMap.norm.length / 2));
+        const tailLen = Math.min(28, Math.floor(tagMap.norm.length / 2));
+        const headAnchor = tagMap.norm.slice(0, headLen);
+        const tailAnchor = tagMap.norm.slice(-tailLen);
+        const hIdx = domMap.norm.indexOf(headAnchor);
+        if (hIdx !== -1) {
+          const tIdx = domMap.norm.indexOf(tailAnchor, hIdx + headLen);
+          const maxSpan = Math.max(tagMap.norm.length * 1.6 + 80, 400);
+          if (tIdx !== -1 && tIdx - hIdx <= maxSpan) {
+            normStart = hIdx;
+            normEnd = tIdx + tailLen;
+          }
         }
       }
-    }
 
-    if (normStart === -1 || normEnd <= normStart) continue;
+      if (normStart === -1 || normEnd <= normStart) continue;
 
-    let origStart = domMap.origIndices[normStart];
-    let origEnd = domMap.origIndices[normEnd - 1] + 1;
+      let origStart = domMap.origIndices[normStart];
+      let origEnd = domMap.origIndices[normEnd - 1] + 1;
 
-    // 向前吞并紧邻的 startTag 文本或被 Showdown 转成 <h2>#</h2> 的开标签
-    const beforeSlice = logicalText.slice(Math.max(0, origStart - startTag.length - 16), origStart);
-    const trimmedBefore = beforeSlice.replace(/\s+$/, '');
-    if (trimmedBefore.endsWith(startTag)) {
-      const dropLen = beforeSlice.length - (trimmedBefore.length - startTag.length);
-      origStart -= dropLen;
-    } else if (startTag.includes('#')) {
-      const firstTouchedIdx = nodeInfos.findIndex((n) => origStart < n.end && origEnd > n.start);
-      for (let k = firstTouchedIdx - 1; k >= 0; k--) {
-        const prev = nodeInfos[k];
-        if (prev.node.nodeType === Node.TEXT_NODE && !(prev.node.textContent || '').trim()) {
-          continue;
+      // 向前吞并紧邻的 startTag 文本或被 Showdown 转成 <h2>#</h2> 的开标签
+      const beforeSlice = logicalText.slice(Math.max(0, origStart - startTag.length - 16), origStart);
+      const trimmedBefore = beforeSlice.replace(/\s+$/, '');
+      if (trimmedBefore.endsWith(startTag)) {
+        const dropLen = beforeSlice.length - (trimmedBefore.length - startTag.length);
+        origStart -= dropLen;
+      } else if (startTag.includes('#')) {
+        const firstTouchedIdx = nodeInfos.findIndex((n) => origStart < n.end && origEnd > n.start);
+        for (let k = firstTouchedIdx - 1; k >= 0; k--) {
+          const prev = nodeInfos[k];
+          if (prev.node.nodeType === Node.TEXT_NODE && !(prev.node.textContent || '').trim()) {
+            continue;
+          }
+          if (prev.node.nodeType === Node.ELEMENT_NODE && prev.node.tagName === 'BR') {
+            continue;
+          }
+          if (isMarkdownHashHeadingNode(prev.node)) {
+            origStart = prev.start;
+          }
+          break;
         }
-        if (prev.node.nodeType === Node.ELEMENT_NODE && prev.node.tagName === 'BR') {
-          continue;
-        }
-        if (isMarkdownHashHeadingNode(prev.node)) {
-          origStart = prev.start;
-        }
-        break;
       }
-    }
 
-    // 向后吞并紧邻的 endTag 文本或被 Showdown 转成 <h2>#</h2> / 孤立 # 的闭标签
-    const afterSlice = logicalText.slice(origEnd, Math.min(logicalText.length, origEnd + endTag.length + 16));
-    const leadWsLen = (afterSlice.match(/^\s*/) || [''])[0].length;
-    if (afterSlice.slice(leadWsLen).startsWith(endTag)) {
-      origEnd += leadWsLen + endTag.length;
-    } else if (endTag.includes('#')) {
-      const lastTouchedIdx = (() => {
-        let idx = -1;
-        for (let k = 0; k < nodeInfos.length; k++) {
-          if (origStart < nodeInfos[k].end && origEnd > nodeInfos[k].start) idx = k;
+      // 向后吞并紧邻的 endTag 文本或被 Showdown 转成 <h2>#</h2> / 孤立 # 的闭标签
+      const afterSlice = logicalText.slice(origEnd, Math.min(logicalText.length, origEnd + endTag.length + 16));
+      const leadWsLen = (afterSlice.match(/^\s*/) || [''])[0].length;
+      if (afterSlice.slice(leadWsLen).startsWith(endTag)) {
+        origEnd += leadWsLen + endTag.length;
+      } else if (endTag.includes('#')) {
+        const lastTouchedIdx = (() => {
+          let idx = -1;
+          for (let k = 0; k < nodeInfos.length; k++) {
+            if (origStart < nodeInfos[k].end && origEnd > nodeInfos[k].start) idx = k;
+          }
+          return idx;
+        })();
+        for (let k = lastTouchedIdx + 1; k < nodeInfos.length; k++) {
+          const next = nodeInfos[k];
+          if (next.node.nodeType === Node.TEXT_NODE && !(next.node.textContent || '').trim()) {
+            continue;
+          }
+          if (next.node.nodeType === Node.ELEMENT_NODE && next.node.tagName === 'BR') {
+            continue;
+          }
+          if (isMarkdownHashHeadingNode(next.node)) {
+            origEnd = next.end;
+          }
+          break;
         }
-        return idx;
-      })();
-      for (let k = lastTouchedIdx + 1; k < nodeInfos.length; k++) {
-        const next = nodeInfos[k];
-        if (next.node.nodeType === Node.TEXT_NODE && !(next.node.textContent || '').trim()) {
-          continue;
-        }
-        if (next.node.nodeType === Node.ELEMENT_NODE && next.node.tagName === 'BR') {
-          continue;
-        }
-        if (isMarkdownHashHeadingNode(next.node)) {
-          origEnd = next.end;
-        }
-        break;
       }
-    }
 
-    if (
-      insertSlotAtLogicalRange(
-        doc,
-        rootElement,
-        nodeInfos,
-        origStart,
-        origEnd,
-        item.normalizedTag,
-        item.md5Key,
-        cached,
-        cfg
-      )
-    ) {
-      replaced++;
+      if (
+        insertSlotAtLogicalRange(
+          doc,
+          rootElement,
+          nodeInfos,
+          origStart,
+          origEnd,
+          item.normalizedTag,
+          effectiveMd5,
+          cached,
+          cfg
+        )
+      ) {
+        replaced++;
+      }
     }
   }
 
@@ -1586,16 +1619,15 @@ async function recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg) {
 
 /**
  * 扫描单个容器元素内的 startTag ... endTag：
- * - 已有缓存图：直接替换为干净图片槽位
- * - 尚无缓存图：保留原始文本不动（绝不插入「生成插图」条），若开启自动画图则在后台静默生成，出图后再一步到位替换
+ * - 已有缓存图：直接替换为干净图片槽位（兼容多哈希变体、历史指纹与经典 image### / <image> 标记）
+ * - 尚无缓存图：保留原始文本不动（绝不插入「生成插图」条），若开启自动画图则在后台静默生图，出图后再一步到位替换
  * - 自动对被酒馆 Markdown 吃掉 ###（如变成 <h2>#</h2>）或编辑取消后的楼层做原文兜底恢复
  */
 export async function scanElementForImageTags(rootElement, { forceRehydrate = false } = {}) {
   const cfg = getConfig();
   if (!cfg.general.enabled || !rootElement) return 0;
-  const startTag = cfg.general.startTag;
-  const pattern = buildTagPattern(cfg);
-  if (!pattern || !startTag) return 0;
+  const specs = getTagScanSpecs(cfg);
+  if (specs.length === 0) return 0;
 
   const doc = rootElement.ownerDocument || document;
   injectSlotStyleToDoc(doc);
@@ -1628,67 +1660,71 @@ export async function scanElementForImageTags(rootElement, { forceRehydrate = fa
 
   let replacedCount = 0;
 
-  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（O(1) 快速短路）
-  const rawTextFast = rootElement.textContent || '';
-  if (rawTextFast.includes(startTag)) {
-    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
-    if (logicalText.includes(startTag)) {
-      // 同层防误抓：跳过思考链与状态栏等受保护区块区间
-      const protectedRanges = findProtectedTagRanges(logicalText, cfg);
-      const isInsideProtected = (startIdx, endIdx) =>
-        protectedRanges.some((r) => startIdx >= r.start && endIdx <= r.end);
+  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（含历史旧聊天经典标签只读兼容）
+  for (const spec of specs) {
+    const { startTag, endTag, cacheOnly } = spec;
+    const rawTextFast = rootElement.textContent || '';
+    if (!rawTextFast.includes(startTag)) continue;
 
-      const matches = [];
-      let m;
-      while ((m = pattern.exec(logicalText)) !== null) {
-        const startIndex = m.index;
-        const endIndex = m.index + m[0].length;
-        if (isInsideProtected(startIndex, endIndex)) continue;
-        matches.push({
-          content: m[1],
-          startIndex,
-          endIndex,
-        });
+    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc);
+    if (!logicalText.includes(startTag)) continue;
+
+    // 同层防误抓：跳过思考链与状态栏等受保护区块区间
+    const protectedRanges = findProtectedTagRanges(logicalText, cfg);
+    const isInsideProtected = (startIdx, endIdx) =>
+      protectedRanges.some((r) => startIdx >= r.start && endIdx <= r.end);
+
+    const pattern = new RegExp(`${escapeRegExp(startTag)}([\\s\\S]*?)${escapeRegExp(endTag)}`, 'g');
+    const matches = [];
+    let m;
+    while ((m = pattern.exec(logicalText)) !== null) {
+      const startIndex = m.index;
+      const endIndex = m.index + m[0].length;
+      if (isInsideProtected(startIndex, endIndex)) continue;
+      matches.push({
+        content: m[1],
+        startIndex,
+        endIndex,
+      });
+    }
+
+    if (matches.length === 0) continue;
+
+    // 先查询每个匹配项的缓存状态（支持旧版 MD5 变体与缓存指纹反查），仅对已有缓存图的项执行 DOM 替换
+    const resolvedMatches = [];
+    for (const info of matches) {
+      const normalizedTag = normalizeTagForKey(info.content);
+      if (!normalizedTag) continue;
+      const md5Key = computeTagMd5(normalizedTag);
+      const cached = await findCachedImageForTag(info.content, normalizedTag);
+      resolvedMatches.push({ info, normalizedTag, md5Key: cached?.md5 || md5Key, cached });
+    }
+
+    for (let i = resolvedMatches.length - 1; i >= 0; i--) {
+      const { info, normalizedTag, md5Key, cached } = resolvedMatches[i];
+
+      // 尚无缓存图：保留原始代码不动，绝不插入「生成插图」条；开启自动画图则在后台静默生图
+      if (!cached || !cached.src) {
+        if (!cacheOnly && cfg.general.autoGenerate) {
+          triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement);
+        }
+        continue;
       }
 
-      if (matches.length > 0) {
-        // 先查询每个匹配项的缓存状态（全部走内存索引 0ms），仅对已有缓存图的项执行 DOM 替换
-        const resolvedMatches = [];
-        for (const info of matches) {
-          const normalizedTag = normalizeTagForKey(info.content);
-          if (!normalizedTag) continue;
-          const md5Key = computeTagMd5(normalizedTag);
-          const cached = await getCachedImageByTag(md5Key);
-          resolvedMatches.push({ info, normalizedTag, md5Key, cached });
-        }
-
-        for (let i = resolvedMatches.length - 1; i >= 0; i--) {
-          const { info, normalizedTag, md5Key, cached } = resolvedMatches[i];
-
-          // 尚无缓存图：保留原始代码不动，绝不插入「生成插图」条；开启自动画图则在后台静默生图
-          if (!cached || !cached.src) {
-            if (cfg.general.autoGenerate) {
-              triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement);
-            }
-            continue;
-          }
-
-          if (
-            insertSlotAtLogicalRange(
-              doc,
-              rootElement,
-              nodeInfos,
-              info.startIndex,
-              info.endIndex,
-              normalizedTag,
-              md5Key,
-              cached,
-              cfg
-            )
-          ) {
-            replacedCount++;
-          }
-        }
+      if (
+        insertSlotAtLogicalRange(
+          doc,
+          rootElement,
+          nodeInfos,
+          info.startIndex,
+          info.endIndex,
+          normalizedTag,
+          md5Key,
+          cached,
+          cfg
+        )
+      ) {
+        replacedCount++;
       }
     }
   }
@@ -1942,12 +1978,17 @@ export async function scanAllMessages({ forceRehydrate = false } = {}) {
     const skipLastStreaming = isStreamingNow() && mesList.length > 0;
     const limit = skipLastStreaming ? mesList.length - 1 : mesList.length;
 
-    for (let i = 0; i < limit; i++) {
+    // 从最新（屏幕底部可见）楼层倒序向上扫描，且单楼层异常隔离，绝不因某条老消息异常中断整页渲染
+    for (let i = limit - 1; i >= 0; i--) {
       const el = mesList[i];
-      await scanElementForImageTags(el, { forceRehydrate });
-      await mountLegacyExtraImagesForMessage(el);
-      mountExternalBarIfNeeded(el);
-      enhanceStandaloneChatImages(el);
+      try {
+        await scanElementForImageTags(el, { forceRehydrate });
+        await mountLegacyExtraImagesForMessage(el);
+        mountExternalBarIfNeeded(el);
+        enhanceStandaloneChatImages(el);
+      } catch (err) {
+        console.warn('[绘梦] 扫描单条消息异常（已跳过继续）:', err);
+      }
     }
 
     const iframes = document.querySelectorAll('iframe');
@@ -2134,16 +2175,34 @@ export function startChatRunner() {
       streamingUntil = 0;
       scheduleScanGlobal(140, { forceRehydrate: true });
     });
-    eventSource.on(eventTypes.CHAT_CHANGED, () => {
+    const onChatHistoryReload = () => {
       streamingUntil = 0;
       pregenTriggeredMd5.clear();
       autoGenTriggeredMd5.clear();
       closeActiveImageMenu();
       ensureChatObserver();
       loadLegacyStegoStorage()
-        .then(() => scheduleScanGlobal(180, { forceRehydrate: true }))
+        .then(() => {
+          scheduleScanGlobal(180, { forceRehydrate: true });
+          // 长聊天记录在移动端 DOM 挂载较慢时，追加一次二次补扫确保所有旧楼层渲染到位
+          setTimeout(() => {
+            if (!isStreamingNow()) {
+              scanAllMessages({ forceRehydrate: true }).catch(() => {});
+            }
+          }, 950);
+        })
         .catch(() => scheduleScanGlobal(180, { forceRehydrate: true }));
-    });
+    };
+    eventSource.on(eventTypes.CHAT_CHANGED, onChatHistoryReload);
+    if (eventTypes.CHAT_LOADED) {
+      eventSource.on(eventTypes.CHAT_LOADED, onChatHistoryReload);
+    }
+    if (eventTypes.MORE_MESSAGES_LOADED) {
+      eventSource.on(eventTypes.MORE_MESSAGES_LOADED, () => {
+        streamingUntil = 0;
+        scheduleScanGlobal(160, { forceRehydrate: true });
+      });
+    }
     if (eventTypes.STREAM_TOKEN_RECEIVED) {
       eventSource.on(eventTypes.STREAM_TOKEN_RECEIVED, (text) => {
         // 标记正在流式输出：期间绝不改动消息 DOM，彻底杜绝屏幕闪动/抖动

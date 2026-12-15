@@ -8,7 +8,7 @@
 
 import { md5 } from './md5.js';
 import { getStContext } from './stBridge.js';
-import { getConfig, saveConfig, LEGACY_EXTENSION_ID } from './config.js';
+import { getConfig, saveConfig, getStorageCompressionMode, LEGACY_EXTENSION_ID } from './config.js';
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
 
 export const IDB_NAME = 'chatu8_gallery';
@@ -96,9 +96,16 @@ function ensureFlushListeners() {
   }
 }
 
+let tagFingerprintMap = null;
+
+function invalidateTagFingerprintIndex() {
+  tagFingerprintMap = null;
+}
+
 export function invalidateIdbMetadataCache() {
   idbMetadataCache = null;
   idbMetadataLoadPromise = null;
+  tagFingerprintMap = null;
 }
 
 function generateUUID() {
@@ -284,6 +291,7 @@ export async function getIdbMetadata(forceReload = false) {
 export async function setIdbMetadata(metadata) {
   idbMetadataCache = metadata && typeof metadata === 'object' ? metadata : {};
   idbMetadataDirty = false;
+  invalidateTagFingerprintIndex();
   if (idbMetadataSaveTimer) {
     clearTimeout(idbMetadataSaveTimer);
     idbMetadataSaveTimer = null;
@@ -347,28 +355,43 @@ export async function loadLegacyStegoStorage(forceReload = false) {
   if (legacyStegoPromise && !forceReload) return legacyStegoPromise;
 
   legacyStegoPromise = (async () => {
+    let settledDefinitively = false;
     try {
       if (typeof fetch !== 'function') {
-        legacyStegoLoaded = true;
+        settledDefinitively = true;
         return legacyStegoCache || {};
       }
       const ctx = getStContext();
-      const url = `/user/images/${encodeURIComponent(LEGACY_STEGO_FOLDER)}/${encodeURIComponent(LEGACY_STEGO_FILENAME)}.png`;
-      const resp = await fetch(url, {
-        method: 'GET',
-        headers: ctx.getRequestHeaders(),
-      });
-      if (resp.ok) {
-        const text = await resp.text();
-        const decoded = decodeLegacyStegoPayload(text);
-        if (decoded) {
-          legacyStegoCache = decoded;
+      const urls = [
+        `/user/images/${encodeURIComponent(LEGACY_STEGO_FOLDER)}/${encodeURIComponent(LEGACY_STEGO_FILENAME)}.png`,
+        `/user/images/${LEGACY_STEGO_FOLDER}/${LEGACY_STEGO_FILENAME}.png`,
+      ];
+      for (const url of urls) {
+        const resp = await fetch(url, {
+          method: 'GET',
+          headers: ctx.getRequestHeaders(),
+          cache: 'no-store',
+        });
+        if (resp.ok) {
+          const text = await resp.text();
+          const decoded = decodeLegacyStegoPayload(text);
+          if (decoded) {
+            legacyStegoCache = decoded;
+            invalidateTagFingerprintIndex();
+          }
+          settledDefinitively = true;
+          break;
+        }
+        if (resp.status === 404) {
+          settledDefinitively = true;
         }
       }
     } catch {
-      // 非酒馆环境或未启用旧版酒馆存图时静默跳过
+      // 网络暂不可用或酒馆尚未就绪时不永久锁死，后续切聊/扫描可自动重试
     } finally {
-      legacyStegoLoaded = true;
+      if (settledDefinitively) {
+        legacyStegoLoaded = true;
+      }
       legacyStegoPromise = null;
     }
     return legacyStegoCache || {};
@@ -479,6 +502,346 @@ export async function compressImageHighQuality(dataUrl) {
     img.onerror = () => reject(new Error('高画质压缩加载图片失败'));
     img.src = dataUrl;
   });
+}
+
+// =====================================================================
+// 100% RGB 无损 PNG 精简压缩（纯二进制解析 + 最优行滤镜 + 原生 DEFLATE）
+// - 不经过 Canvas 预乘 alpha，保证每一个像素的 RGB 数值 100% 比特级一致
+// - 完整保留 NovelAI 原始元数据块（tEXt / iTXt / sRGB / gAMA / pHYs）
+// - 若全图不透明（含 NovelAI 隐形水印仅改动 alpha 最低位 254/255），自动剥离冗余透明通道转为 24-bit RGB
+// - 若存在真实半透明像素（alpha < 254），完整保留 32-bit RGBA 透明通道
+// =====================================================================
+
+const PNG_SIG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+let crc32TableCache = null;
+
+function getCrc32Table() {
+  if (crc32TableCache) return crc32TableCache;
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  crc32TableCache = table;
+  return table;
+}
+
+function crc32PngChunk(typeBytes, dataBytes) {
+  const table = getCrc32Table();
+  let c = 0xffffffff;
+  for (let i = 0; i < typeBytes.length; i++) {
+    c = table[(c ^ typeBytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  for (let i = 0; i < dataBytes.length; i++) {
+    c = table[(c ^ dataBytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function readUint32BE(buf, off) {
+  return ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
+}
+
+function writeUint32BE(buf, off, val) {
+  buf[off] = (val >>> 24) & 0xff;
+  buf[off + 1] = (val >>> 16) & 0xff;
+  buf[off + 2] = (val >>> 8) & 0xff;
+  buf[off + 3] = val & 0xff;
+}
+
+function makePngChunk(typeStr, dataBytes) {
+  const typeBytes = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) typeBytes[i] = typeStr.charCodeAt(i);
+  const out = new Uint8Array(12 + dataBytes.length);
+  writeUint32BE(out, 0, dataBytes.length);
+  out.set(typeBytes, 4);
+  out.set(dataBytes, 8);
+  writeUint32BE(out, 8 + dataBytes.length, crc32PngChunk(typeBytes, dataBytes));
+  return out;
+}
+
+async function runZlibStream(inputBytes, mode) {
+  const StreamCtor = mode === 'compress' ? globalThis.CompressionStream : globalThis.DecompressionStream;
+  if (typeof StreamCtor !== 'function') {
+    throw new Error('当前环境不支持原生 CompressionStream/DecompressionStream');
+  }
+  const stream = new StreamCtor('deflate');
+  const writer = stream.writable.getWriter();
+  const writePromise = writer.write(inputBytes).then(() => writer.close());
+  const reader = stream.readable.getReader();
+  const chunks = [];
+  let totalLen = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value && value.byteLength) {
+      chunks.push(value);
+      totalLen += value.byteLength;
+    }
+  }
+  await writePromise;
+  const out = new Uint8Array(totalLen);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function paethPredictor(a, b, c) {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function unfilterPngScanlines(raw, width, height, bpp) {
+  const stride = width * bpp;
+  if (raw.length < height * (stride + 1)) {
+    throw new Error('PNG 解压像素长度不匹配');
+  }
+  const pixels = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const inOff = y * (stride + 1);
+    const outOff = y * stride;
+    const fType = raw[inOff];
+    for (let x = 0; x < stride; x++) {
+      const val = raw[inOff + 1 + x];
+      const a = x >= bpp ? pixels[outOff + x - bpp] : 0;
+      const b = y > 0 ? pixels[outOff - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? pixels[outOff - stride + x - bpp] : 0;
+      let recon;
+      if (fType === 0) recon = val;
+      else if (fType === 1) recon = (val + a) & 0xff;
+      else if (fType === 2) recon = (val + b) & 0xff;
+      else if (fType === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (fType === 4) recon = (val + paethPredictor(a, b, c)) & 0xff;
+      else throw new Error(`未知 PNG 行滤镜类型: ${fType}`);
+      pixels[outOff + x] = recon;
+    }
+  }
+  return pixels;
+}
+
+function refilterPngScanlinesOptimal(pixels, width, height, bpp) {
+  const stride = width * bpp;
+  const out = new Uint8Array(height * (stride + 1));
+  const candidates = [
+    new Uint8Array(stride),
+    new Uint8Array(stride),
+    new Uint8Array(stride),
+    new Uint8Array(stride),
+    new Uint8Array(stride),
+  ];
+
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * stride;
+    const prevOff = rowOff - stride;
+    let s0 = 0;
+    let s1 = 0;
+    let s2 = 0;
+    let s3 = 0;
+    let s4 = 0;
+
+    for (let x = 0; x < stride; x++) {
+      const px = pixels[rowOff + x];
+      const a = x >= bpp ? pixels[rowOff + x - bpp] : 0;
+      const b = y > 0 ? pixels[prevOff + x] : 0;
+      const c = x >= bpp && y > 0 ? pixels[prevOff + x - bpp] : 0;
+
+      const v0 = px;
+      const v1 = (px - a) & 0xff;
+      const v2 = (px - b) & 0xff;
+      const v3 = (px - ((a + b) >> 1)) & 0xff;
+      const v4 = (px - paethPredictor(a, b, c)) & 0xff;
+
+      candidates[0][x] = v0;
+      candidates[1][x] = v1;
+      candidates[2][x] = v2;
+      candidates[3][x] = v3;
+      candidates[4][x] = v4;
+
+      s0 += v0 < 128 ? v0 : 256 - v0;
+      s1 += v1 < 128 ? v1 : 256 - v1;
+      s2 += v2 < 128 ? v2 : 256 - v2;
+      s3 += v3 < 128 ? v3 : 256 - v3;
+      s4 += v4 < 128 ? v4 : 256 - v4;
+    }
+
+    let bestType = 0;
+    let bestScore = s0;
+    if (s1 < bestScore) { bestScore = s1; bestType = 1; }
+    if (s2 < bestScore) { bestScore = s2; bestType = 2; }
+    if (s3 < bestScore) { bestScore = s3; bestType = 3; }
+    if (s4 < bestScore) { bestScore = s4; bestType = 4; }
+
+    const outOff = y * (stride + 1);
+    out[outOff] = bestType;
+    out.set(candidates[bestType], outOff + 1);
+  }
+
+  return out;
+}
+
+/**
+ * 纯二进制 100% RGB 无损 PNG 精简压缩
+ * @returns {Promise<{ bytes: Uint8Array, compressed: boolean, colorType: number }>}
+ */
+export async function compressPngBytesLossless(pngBytes) {
+  if (!(pngBytes instanceof Uint8Array) || pngBytes.length < 33) {
+    return { bytes: pngBytes, compressed: false, colorType: -1 };
+  }
+  for (let i = 0; i < 8; i++) {
+    if (pngBytes[i] !== PNG_SIG[i]) {
+      return { bytes: pngBytes, compressed: false, colorType: -1 };
+    }
+  }
+  if (typeof globalThis.CompressionStream !== 'function' || typeof globalThis.DecompressionStream !== 'function') {
+    return { bytes: pngBytes, compressed: false, colorType: -1 };
+  }
+
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  let interlace = 0;
+  const idatParts = [];
+  let idatTotal = 0;
+  const preservedChunks = [];
+  const PRESERVE_TYPES = new Set(['sRGB', 'gAMA', 'cHRM', 'pHYs', 'tEXt', 'iTXt', 'zTXt']);
+
+  let pos = 8;
+  while (pos + 12 <= pngBytes.length) {
+    const len = readUint32BE(pngBytes, pos);
+    const type = String.fromCharCode(
+      pngBytes[pos + 4],
+      pngBytes[pos + 5],
+      pngBytes[pos + 6],
+      pngBytes[pos + 7]
+    );
+    const dataStart = pos + 8;
+    const dataEnd = dataStart + len;
+    if (dataEnd + 4 > pngBytes.length) break;
+
+    if (type === 'IHDR' && len === 13) {
+      width = readUint32BE(pngBytes, dataStart);
+      height = readUint32BE(pngBytes, dataStart + 4);
+      bitDepth = pngBytes[dataStart + 8];
+      colorType = pngBytes[dataStart + 9];
+      interlace = pngBytes[dataStart + 12];
+    } else if (type === 'IDAT') {
+      idatParts.push(pngBytes.subarray(dataStart, dataEnd));
+      idatTotal += len;
+    } else if (PRESERVE_TYPES.has(type)) {
+      preservedChunks.push(pngBytes.slice(pos, dataEnd + 4));
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos = dataEnd + 4;
+  }
+
+  // 仅处理标准 8-bit 非隔行 RGB(2) / RGBA(6) PNG，其他格式原样保留
+  if (!width || !height || bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6) || idatTotal === 0) {
+    return { bytes: pngBytes, compressed: false, colorType };
+  }
+
+  const idatJoined = new Uint8Array(idatTotal);
+  let off = 0;
+  for (const part of idatParts) {
+    idatJoined.set(part, off);
+    off += part.byteLength;
+  }
+
+  const rawScanlines = await runZlibStream(idatJoined, 'decompress');
+  const srcBpp = colorType === 6 ? 4 : 3;
+  const srcPixels = unfilterPngScanlines(rawScanlines, width, height, srcBpp);
+
+  let dstColorType = colorType;
+  let dstBpp = srcBpp;
+  let dstPixels = srcPixels;
+
+  if (colorType === 6) {
+    // 检查是否存在真实半透明像素；若全图 alpha >= 254（不透明或仅含 NAI 隐形水印 alpha LSB），剥离冗余透明通道转为 24-bit RGB
+    let isOpaque = true;
+    const totalPixels = width * height;
+    for (let i = 0; i < totalPixels; i++) {
+      if (srcPixels[i * 4 + 3] < 254) {
+        isOpaque = false;
+        break;
+      }
+    }
+    if (isOpaque) {
+      dstColorType = 2;
+      dstBpp = 3;
+      dstPixels = new Uint8Array(totalPixels * 3);
+      for (let i = 0; i < totalPixels; i++) {
+        dstPixels[i * 3] = srcPixels[i * 4];
+        dstPixels[i * 3 + 1] = srcPixels[i * 4 + 1];
+        dstPixels[i * 3 + 2] = srcPixels[i * 4 + 2];
+      }
+    }
+  }
+
+  const filtered = refilterPngScanlinesOptimal(dstPixels, width, height, dstBpp);
+  const compressedIdat = await runZlibStream(filtered, 'compress');
+
+  const ihdrData = new Uint8Array(13);
+  writeUint32BE(ihdrData, 0, width);
+  writeUint32BE(ihdrData, 4, height);
+  ihdrData[8] = 8;
+  ihdrData[9] = dstColorType;
+  ihdrData[10] = 0;
+  ihdrData[11] = 0;
+  ihdrData[12] = 0;
+
+  const ihdrChunk = makePngChunk('IHDR', ihdrData);
+  const idatChunk = makePngChunk('IDAT', compressedIdat);
+  const iendChunk = makePngChunk('IEND', new Uint8Array(0));
+
+  let totalOutLen = PNG_SIG.length + ihdrChunk.length + idatChunk.length + iendChunk.length;
+  for (const ch of preservedChunks) totalOutLen += ch.length;
+
+  // 只有在确实比原图更小时才采用压缩结果
+  if (totalOutLen >= pngBytes.length) {
+    return { bytes: pngBytes, compressed: false, colorType };
+  }
+
+  const out = new Uint8Array(totalOutLen);
+  let cursor = 0;
+  out.set(PNG_SIG, cursor); cursor += PNG_SIG.length;
+  out.set(ihdrChunk, cursor); cursor += ihdrChunk.length;
+  for (const ch of preservedChunks) {
+    out.set(ch, cursor);
+    cursor += ch.length;
+  }
+  out.set(idatChunk, cursor); cursor += idatChunk.length;
+  out.set(iendChunk, cursor);
+
+  return { bytes: out, compressed: true, colorType: dstColorType };
+}
+
+export async function compressPngLossless(dataUrl) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/png')) {
+    return { dataUrl, format: 'png', compressed: false };
+  }
+  const base64Body = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+  const srcBytes = base64ToUint8(base64Body);
+  const res = await compressPngBytesLossless(srcBytes);
+  if (!res.compressed) {
+    return { dataUrl, format: 'png', compressed: false };
+  }
+  return {
+    dataUrl: `data:image/png;base64,${uint8ToBase64(res.bytes)}`,
+    format: 'png',
+    compressed: true,
+  };
 }
 
 async function createThumbnailBytes(dataUrl, maxDim = 280) {
@@ -679,6 +1042,125 @@ export function persistActiveImageIndex(rawTagOrMd5, clampedIndex) {
   }
 }
 
+function buildCompactTagFingerprint(text) {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .toLowerCase()
+    .replace(/[\s\r\n*_~`]+/g, '')
+    .replace(/，/g, ',')
+    .replace(/；/g, ';')
+    .replace(/：/g, ':')
+    .replace(/《/g, '<')
+    .replace(/》/g, '>')
+    .replace(/^,+|,+$/g, '');
+}
+
+async function getTagFingerprintMap() {
+  if (tagFingerprintMap) return tagFingerprintMap;
+  const map = new Map();
+  const indexBucket = (bucket) => {
+    if (!bucket || typeof bucket !== 'object') return;
+    for (const [md5Key, group] of Object.entries(bucket)) {
+      if (!group || !Array.isArray(group.images) || group.images.length === 0) continue;
+      const candidates = [group.rawTag, group.change];
+      for (const img of group.images) {
+        if (img?.genParams?.rawTag) candidates.push(img.genParams.rawTag);
+        if (img?.genParams?.editedTag) candidates.push(img.genParams.editedTag);
+      }
+      for (const cand of candidates) {
+        if (!cand || typeof cand !== 'string') continue;
+        const fp = buildCompactTagFingerprint(cand);
+        if (fp.length >= 8 && !map.has(fp)) {
+          map.set(fp, md5Key);
+        }
+      }
+    }
+  };
+  const metadata = await getIdbMetadata();
+  indexBucket(metadata);
+  indexBucket(getHuimengServerStorage());
+  indexBucket(getLegacyServerStorage());
+  tagFingerprintMap = map;
+  return map;
+}
+
+/**
+ * 兼容历史旧聊天的多候选缓存查找：
+ * 1) 优先 O(1) 命中标准 normalizeTagForKey 的 MD5
+ * 2) 若未命中，依次探测旧版保留换行/未去空格/未宏替换等历史 MD5 变体（全内存 O(1)）
+ * 3) 最后通过忽略空白与 Markdown 符号的缓存指纹反查（解决历史聊天排版/空格/人设小幅变动导致老图不显示）
+ */
+export async function findCachedImageForTag(rawContent, normalizedTag = '') {
+  const norm = normalizedTag || normalizeTagForKey(rawContent);
+  if (!norm && !rawContent) return null;
+
+  const primaryMd5 = norm ? computeTagMd5(norm) : '';
+  if (primaryMd5) {
+    const direct = await getCachedImageByTag(primaryMd5);
+    if (direct) return direct;
+  }
+
+  // 2) 全内存检查常见旧版 MD5 变体（零额外 I/O）
+  const metadata = await getIdbMetadata();
+  const hmServer = getHuimengServerStorage();
+  const legacyServer = getLegacyServerStorage();
+  const hasMd5Bucket = (k) =>
+    Boolean(
+      (metadata[k]?.images && metadata[k].images.length > 0) ||
+      (hmServer[k]?.images && hmServer[k].images.length > 0) ||
+      (legacyServer[k]?.images && legacyServer[k].images.length > 0)
+    );
+
+  const rawStr = typeof rawContent === 'string' ? rawContent : '';
+  const variants = new Set();
+  if (rawStr) {
+    const trimmed = rawStr.trim();
+    const rawNoNewline = trimmed
+      .replaceAll('\r', '')
+      .replaceAll('\n', '')
+      .replaceAll('《', '<')
+      .replaceAll('》', '>')
+      .replace(/，/g, ',')
+      .replace(/；/g, ';')
+      .replace(/：/g, ':');
+    variants.add(rawStr);
+    variants.add(trimmed);
+    variants.add(trimmed.replace(/\r\n/g, '\n'));
+    variants.add(trimmed.replace(/[\r\n]+/g, ' '));
+    variants.add(rawNoNewline);
+    variants.add(rawNoNewline.replace(/\s+/g, ' '));
+  }
+  if (norm) {
+    variants.add(norm.replace(/\s+/g, ' '));
+    variants.add(norm.replace(/,\s+/g, ','));
+    variants.add(norm.replace(/,+$/, ''));
+  }
+
+  for (const v of variants) {
+    if (!v) continue;
+    const k = computeTagMd5(v);
+    if (k === primaryMd5) continue;
+    if (hasMd5Bucket(k)) {
+      const hit = await getCachedImageByTag(k);
+      if (hit) return hit;
+    }
+  }
+
+  // 3) 缓存元数据指纹反查（忽略空白/换行/尾逗号/Markdown 修饰符）
+  const fpMap = await getTagFingerprintMap();
+  if (fpMap.size > 0) {
+    const fpCandidates = [buildCompactTagFingerprint(norm), buildCompactTagFingerprint(rawStr)];
+    for (const fp of fpCandidates) {
+      if (fp.length >= 8 && fpMap.has(fp)) {
+        const hit = await getCachedImageByTag(fpMap.get(fp));
+        if (hit) return hit;
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * 按原始 tag（或其 md5）查询当前显示的图片与历史版本信息
  */
@@ -749,7 +1231,18 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
 
   let finalDataUrl = dataUrl;
   let format = 'png';
-  if (cfg.storage.convertToJpeg) {
+  const compressionMode = getStorageCompressionMode(cfg);
+  if (compressionMode === 'lossless_png') {
+    try {
+      const compressed = await compressPngLossless(dataUrl);
+      if (compressed?.dataUrl) {
+        finalDataUrl = compressed.dataUrl;
+        format = 'png';
+      }
+    } catch (e) {
+      console.warn('[绘梦] 无损 PNG 精简压缩失败，回退保存原始 PNG:', e);
+    }
+  } else if (compressionMode === 'webp_hq') {
     try {
       const compressed = await compressImageHighQuality(dataUrl);
       if (compressed?.dataUrl) {
@@ -757,7 +1250,7 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
         format = compressed.format || 'webp';
       }
     } catch (e) {
-      console.warn('[绘梦] 高画质轻度压缩失败，回退保存原 PNG:', e);
+      console.warn('[绘梦] 极高画质 WebP 压缩失败，回退保存原始 PNG:', e);
     }
   } else if (finalDataUrl.startsWith('data:image/jpeg')) {
     format = 'jpeg';
@@ -850,6 +1343,7 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
     const merged = await getMergedImagesByMd5(md5Key);
     const newIndex = Math.max(0, merged.images.length - 1);
     hmServer[md5Key].index = newIndex;
+    invalidateTagFingerprintIndex();
     saveConfig('storage-save', true);
 
     return {
@@ -985,11 +1479,22 @@ export async function getStorageStats() {
   };
 }
 
+async function fetchUrlBytesSafe(url) {
+  if (!url) return null;
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    return new Uint8Array(await resp.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 删除单张缓存图片
+ * 删除单张缓存图片（可选捕获内存快照用于一键撤销恢复）
  */
-export async function deleteCachedImage(item) {
-  if (!item || !item.md5) return false;
+export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {}) {
+  if (!item || !item.md5) return { deleted: false, undoRecord: null };
 
   if (item.source === 'db') {
     const metadata = await getIdbMetadata();
@@ -997,7 +1502,32 @@ export async function deleteCachedImage(item) {
     if (group && Array.isArray(group.images)) {
       const idx = group.images.findIndex((x) => x.uuid === item.uuid);
       if (idx !== -1) {
-        const [removed] = group.images.splice(idx, 1);
+        const removed = group.images[idx];
+        let undoRecord = null;
+        if (captureUndo) {
+          const fullRec = removed.uuid ? await idbGet(removed.uuid).catch(() => null) : null;
+          const thumbRec = removed.thumbnail_uuid ? await idbGet(removed.thumbnail_uuid).catch(() => null) : null;
+          const fullBytes = fullRec?.data
+            ? new Uint8Array(fullRec.data instanceof Uint8Array ? fullRec.data : new Uint8Array(fullRec.data))
+            : null;
+          const thumbBytes = thumbRec?.data
+            ? new Uint8Array(thumbRec.data instanceof Uint8Array ? thumbRec.data : new Uint8Array(thumbRec.data))
+            : null;
+          if (fullBytes) {
+            undoRecord = {
+              source: 'db',
+              md5: item.md5,
+              rawTag: group.rawTag || group.change || removed.genParams?.rawTag || '',
+              originalIndex: idx,
+              prevGroupIndex: Number.isInteger(group.index) ? group.index : 0,
+              entry: JSON.parse(JSON.stringify(removed)),
+              fullBytes,
+              thumbBytes,
+            };
+          }
+        }
+
+        group.images.splice(idx, 1);
         if (removed.uuid) {
           revokeCachedBlobUrl(removed.uuid);
           await idbDelete(removed.uuid);
@@ -1012,10 +1542,10 @@ export async function deleteCachedImage(item) {
           group.index = group.images.length - 1;
         }
         await setIdbMetadata(metadata);
-        return true;
+        return { deleted: true, undoRecord };
       }
     }
-    return false;
+    return { deleted: false, undoRecord: null };
   }
 
   if (item.source === 'server') {
@@ -1025,7 +1555,28 @@ export async function deleteCachedImage(item) {
     if (group && Array.isArray(group.images)) {
       const idx = group.images.findIndex((x) => x.uuid === item.uuid);
       if (idx !== -1) {
-        const [removed] = group.images.splice(idx, 1);
+        const removed = group.images[idx];
+        let undoRecord = null;
+        if (captureUndo) {
+          const fullBytes = await fetchUrlBytesSafe(removed.path);
+          const thumbBytes = await fetchUrlBytesSafe(removed.thumbnail_path);
+          if (fullBytes) {
+            const charName = removed.genParams?.characterName || (ctx.currentCharacterName ? ctx.currentCharacterName() : '');
+            undoRecord = {
+              source: 'server',
+              md5: item.md5,
+              rawTag: group.rawTag || group.change || removed.genParams?.rawTag || '',
+              originalIndex: idx,
+              prevGroupIndex: Number.isInteger(group.index) ? group.index : 0,
+              entry: JSON.parse(JSON.stringify(removed)),
+              fullBytes,
+              thumbBytes,
+              charName,
+            };
+          }
+        }
+
+        group.images.splice(idx, 1);
         for (const p of [removed.path, removed.thumbnail_path].filter(Boolean)) {
           try {
             await fetch('/api/images/delete', {
@@ -1042,15 +1593,146 @@ export async function deleteCachedImage(item) {
         } else if (group.index >= group.images.length) {
           group.index = group.images.length - 1;
         }
+        invalidateTagFingerprintIndex();
         saveConfig('storage-delete', true);
-        return true;
+        return { deleted: true, undoRecord };
       }
     }
-    return false;
+    return { deleted: false, undoRecord: null };
   }
 
   // legacy-server 来自旧版只读命名空间，不允许破坏旧版数据
   throw new Error('这张图来自旧版 st-chatu8 酒馆索引，为保护旧版数据仅支持预览，请回旧版插件清理');
+}
+
+/**
+ * 删除单张缓存图片
+ */
+export async function deleteCachedImage(item) {
+  const res = await deleteCachedImageWithUndo(item, { captureUndo: false });
+  return res.deleted;
+}
+
+/**
+ * 撤销恢复刚删除的缓存图片（支持浏览器 IndexedDB 与酒馆服务端）
+ */
+export async function restoreDeletedImages(undoRecords) {
+  if (!Array.isArray(undoRecords) || undoRecords.length === 0) {
+    return { restoredCount: 0, md5s: [] };
+  }
+
+  const ordered = [...undoRecords].reverse();
+  const dbRecords = ordered.filter((r) => r && r.source === 'db' && r.fullBytes && r.entry);
+  const serverRecords = ordered.filter((r) => r && r.source === 'server' && r.fullBytes && r.entry);
+
+  let restoredCount = 0;
+  const md5Set = new Set();
+
+  if (dbRecords.length > 0) {
+    const metadata = await getIdbMetadata();
+    for (const rec of dbRecords) {
+      const entry = JSON.parse(JSON.stringify(rec.entry));
+      const fullCopy = new Uint8Array(rec.fullBytes);
+      await idbPut({ id: entry.uuid, data: fullCopy.buffer });
+      if (canUseBlobUrl()) {
+        const mime = formatToMime(entry.format || 'png');
+        putCachedBlobUrl(entry.uuid, URL.createObjectURL(new Blob([fullCopy], { type: mime })));
+      }
+      if (rec.thumbBytes && entry.thumbnail_uuid) {
+        const thumbCopy = new Uint8Array(rec.thumbBytes);
+        await idbPut({ id: entry.thumbnail_uuid, data: thumbCopy.buffer });
+        if (canUseBlobUrl()) {
+          putCachedBlobUrl(entry.thumbnail_uuid, URL.createObjectURL(new Blob([thumbCopy], { type: 'image/jpeg' })));
+        }
+      }
+
+      if (!metadata[rec.md5]) {
+        metadata[rec.md5] = {
+          images: [],
+          index: 0,
+          change: '',
+          video: '',
+          activeMode: '',
+          rawTag: rec.rawTag || '',
+        };
+      }
+      const group = metadata[rec.md5];
+      if (!Array.isArray(group.images)) group.images = [];
+      if (!group.images.some((x) => x.uuid === entry.uuid)) {
+        const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, group.images.length));
+        group.images.splice(insertAt, 0, entry);
+      }
+      group.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, group.images.length - 1));
+      if (!group.rawTag && rec.rawTag) group.rawTag = rec.rawTag;
+      restoredCount++;
+      md5Set.add(rec.md5);
+    }
+    await setIdbMetadata(metadata);
+  }
+
+  if (serverRecords.length > 0) {
+    const ctx = getStContext();
+    const hmServer = getHuimengServerStorage();
+    for (const rec of serverRecords) {
+      const entry = JSON.parse(JSON.stringify(rec.entry));
+      const format = entry.format || 'png';
+      const ts = entry.date || Date.now();
+      const uploadBody = {
+        image: uint8ToBase64(rec.fullBytes),
+        format,
+        filename: `huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
+      };
+      if (rec.charName) uploadBody.ch_name = rec.charName;
+      const resp = await fetch('/api/images/upload', {
+        method: 'POST',
+        headers: ctx.getRequestHeaders(),
+        body: JSON.stringify(uploadBody),
+      });
+      if (!resp.ok) continue;
+      const resJson = await resp.json();
+      entry.path = resJson.path;
+
+      if (rec.thumbBytes) {
+        try {
+          const thumbResp = await fetch('/api/images/upload', {
+            method: 'POST',
+            headers: ctx.getRequestHeaders(),
+            body: JSON.stringify({
+              image: uint8ToBase64(rec.thumbBytes),
+              format: 'jpeg',
+              ...(rec.charName ? { ch_name: rec.charName } : {}),
+              filename: `thumb_huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
+            }),
+          });
+          if (thumbResp.ok) {
+            entry.thumbnail_path = (await thumbResp.json()).path;
+          }
+        } catch {
+          entry.thumbnail_path = null;
+        }
+      }
+
+      if (!hmServer[rec.md5]) {
+        hmServer[rec.md5] = { images: [], index: 0, change: '', rawTag: rec.rawTag || '' };
+      }
+      const group = hmServer[rec.md5];
+      if (!Array.isArray(group.images)) group.images = [];
+      if (!group.images.some((x) => x.uuid === entry.uuid)) {
+        const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, group.images.length));
+        group.images.splice(insertAt, 0, entry);
+      }
+      group.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, group.images.length - 1));
+      if (!group.rawTag && rec.rawTag) group.rawTag = rec.rawTag;
+      restoredCount++;
+      md5Set.add(rec.md5);
+    }
+    if (restoredCount > 0) {
+      invalidateTagFingerprintIndex();
+      saveConfig('storage-restore', true);
+    }
+  }
+
+  return { restoredCount, md5s: Array.from(md5Set) };
 }
 
 /**
@@ -1129,6 +1811,7 @@ export async function pruneCacheOlderThanDays(days) {
     }
   }
   if (serverDirty) {
+    invalidateTagFingerprintIndex();
     saveConfig('storage-prune', true);
   }
 
@@ -1254,11 +1937,12 @@ export async function findCachedEntryBySrc(src) {
 }
 
 /**
- * 批量删除选中的缓存图片（自动跳过只读旧版服务端索引条目）
+ * 批量删除选中的缓存图片（自动跳过只读旧版服务端索引条目，可选返回撤销快照）
  */
-export async function deleteCachedImagesBatch(items) {
+export async function deleteCachedImagesBatch(items, { captureUndo = false } = {}) {
   let deletedCount = 0;
   let skippedLegacyCount = 0;
+  const undoRecords = [];
   for (const item of items || []) {
     if (!item) continue;
     if (item.source === 'legacy-server') {
@@ -1266,13 +1950,16 @@ export async function deleteCachedImagesBatch(items) {
       continue;
     }
     try {
-      const ok = await deleteCachedImage(item);
-      if (ok) deletedCount++;
+      const res = await deleteCachedImageWithUndo(item, { captureUndo });
+      if (res.deleted) {
+        deletedCount++;
+        if (res.undoRecord) undoRecords.push(res.undoRecord);
+      }
     } catch {
       skippedLegacyCount++;
     }
   }
-  return { deletedCount, skippedLegacyCount };
+  return { deletedCount, skippedLegacyCount, undoRecords };
 }
 
 export function formatBytes(bytes) {

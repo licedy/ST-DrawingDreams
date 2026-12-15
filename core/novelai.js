@@ -21,6 +21,7 @@ import {
   resolveVibePayloadForModel,
   resolveDirectorRefPayloadForModel,
   getActiveVibeList,
+  isVibeActiveForStyle,
 } from './references.js';
 
 export const NAI_MODELS = [
@@ -598,6 +599,7 @@ export function buildNovelAIRequest(
     ucpPreset: profile.ucpPreset || 'Heavy',
     aqtEnabled: Boolean(profile.aqtEnabled),
     styleName: stylePicked.id,
+    stylePreset: stylePicked.preset,
     styleIsRandom: stylePicked.isRandom,
     matchedCharacters,
     matchedRules: trigRes.matchedRules || [],
@@ -778,14 +780,15 @@ export function generateImageWithNovelAI(
       const runtimeNotes = [...(req.notes || [])];
 
       let vibeCount = 0;
+      let vibeNames = [];
       let charRefCount = 0;
       if (cfg.novelai.client === 'jiuguan') {
         if (cfg.novelai.siteMode === 'custom') {
           throw new Error('酒馆后端模式暂不支持自定义反代站点，请切到「浏览器直连」');
         }
         if (
-          cfg.references?.vibeEnabled &&
-          getActiveVibeList(cfg).some((v) => v && v.enabled !== false)
+          isVibeActiveForStyle(cfg, req.stylePreset) &&
+          getActiveVibeList(cfg, req.stylePreset).some((v) => v && v.enabled !== false)
         ) {
           const msg = '酒馆后端代理不支持 Vibe 画风参考（请切为「浏览器直连」）';
           runtimeNotes.push(msg);
@@ -805,14 +808,21 @@ export function generateImageWithNovelAI(
         const rawText = await resp.text();
         base64Image = await extractImageBase64FromResponse(rawText);
       } else {
-        // 浏览器直连模式：装配画风参考（Vibe）与人物长相参考（Director Ref）
-        const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg);
+        // 浏览器直连模式：装配画风参考（Vibe，支持当前画风专属设置）与人物长相参考（Director Ref）
+        const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg, req.stylePreset);
         if (vibePayload) {
-          const { count, appliedNames: _appliedNames, skippedReasons = [], ...vibeFields } = vibePayload;
+          const {
+            count,
+            appliedNames = [],
+            appliedLabels = [],
+            skippedReasons = [],
+            ...vibeFields
+          } = vibePayload;
           if (count > 0) {
             vibeCount = count;
+            vibeNames = appliedLabels.length > 0 ? appliedLabels : appliedNames;
             Object.assign(req.directBody.parameters, vibeFields);
-            runtimeNotes.push(`画风参考 ${count} 张`);
+            runtimeNotes.push(`Vibe：${vibeNames.join('、')}`);
             saveConfig('vibe-cache');
           }
           if (skippedReasons.length > 0) {
@@ -884,6 +894,7 @@ export function generateImageWithNovelAI(
           ucpPreset: req.ucpPreset,
           aqtEnabled: req.aqtEnabled,
           vibeCount,
+          vibeNames,
           charRefCount,
           resolvedPrompt: req.finalPrompt,
           negativePrompt: req.negativePrompt,

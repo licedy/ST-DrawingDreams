@@ -9,13 +9,14 @@ import {
   getMergedImagesByMd5,
   resolveImageDataUrl,
   setActiveImageIndex,
-  deleteCachedImage,
+  deleteCachedImageWithUndo,
+  restoreDeletedImages,
   formatBytes,
 } from '../core/storage.js';
 import { getConfig, saveConfig } from '../core/config.js';
 import { saveConfigImage } from '../core/references.js';
 import { extractPngGenParams } from '../core/pngMeta.js';
-import { refreshSlotByElement } from '../core/chatRunner.js';
+import { refreshSlotByElement, scanAllMessages } from '../core/chatRunner.js';
 import { base64ToUint8 } from '../core/zip.js';
 import { syncHuimengTheme } from './themeSync.js';
 
@@ -144,6 +145,7 @@ export async function openImageViewerModal({
   galleryIndex = 0,
   quickDelete = false,
   onDeleted = null,
+  onRestored = null,
   showToast = () => {},
 } = {}) {
   closeImageViewerModal();
@@ -378,8 +380,9 @@ export async function openImageViewerModal({
     const samplerVal = gp.sampler || pm.sampler || '';
     const noiseVal = gp.noiseSchedule || pm.noiseSchedule || '';
     const styleVal = gp.styleName || '';
+    const vibeNames = Array.isArray(gp.vibeNames) ? gp.vibeNames.filter(Boolean) : [];
     const refParts = [];
-    if (gp.vibeCount > 0) refParts.push(`Vibe ×${gp.vibeCount}`);
+    if (vibeNames.length === 0 && gp.vibeCount > 0) refParts.push(`Vibe ×${gp.vibeCount}`);
     if (gp.charRefCount > 0) refParts.push(`人物参考 ×${gp.charRefCount}`);
     if (gp.inpaint) refParts.push(`局部重绘（幅度 ${gp.strength ?? ''}）`);
 
@@ -408,6 +411,7 @@ export async function openImageViewerModal({
         <div><span class="hm-vp-k">采样器</span><span class="hm-vp-v">${escapeHtml(samplerVal || '未记录')}</span></div>
         <div><span class="hm-vp-k">噪点表</span><span class="hm-vp-v">${escapeHtml(noiseVal || '未记录')}</span></div>
         ${styleVal ? `<div><span class="hm-vp-k">画风预设</span><span class="hm-vp-v">${escapeHtml(styleVal)}</span></div>` : ''}
+        ${vibeNames.length > 0 ? `<div style="grid-column:1 / -1;"><span class="hm-vp-k">Vibe 参考</span><span class="hm-vp-v">${escapeHtml(vibeNames.join('、'))}</span></div>` : ''}
         ${refParts.length > 0 ? `<div><span class="hm-vp-k">附加参考</span><span class="hm-vp-v">${escapeHtml(refParts.join(' · '))}</span></div>` : ''}
         <div><span class="hm-vp-k">来源</span><span class="hm-vp-v">${escapeHtml(formatSourceLabel(ent.source))}${ent.size ? ` · ${escapeHtml(formatBytes(ent.size))}` : ''}</span></div>
         <div><span class="hm-vp-k">时间</span><span class="hm-vp-v">${escapeHtml(formatDateTime(ent.date))}</span></div>
@@ -693,10 +697,46 @@ export async function openImageViewerModal({
       return;
     }
     const deletedEntry = cur.entry;
+    const deletedIdx = currentIndex;
     try {
-      await deleteCachedImage(deletedEntry);
-      items.splice(currentIndex, 1);
-      showToast('已删除当前图片', 'success');
+      const delRes = await deleteCachedImageWithUndo(deletedEntry, { captureUndo: Boolean(quickDelete) });
+      items.splice(deletedIdx, 1);
+      if (quickDelete && delRes?.undoRecord) {
+        const undoSnap = delRes.undoRecord;
+        showToast('已直接删除当前图片', 'success', {
+          actionLabel: '撤销',
+          durationMs: 9000,
+          onAction: async () => {
+            try {
+              const restored = await restoreDeletedImages([undoSnap]);
+              if (restored.restoredCount > 0) {
+                if (activeViewerEl === backdrop) {
+                  const restoredSrc = (await resolveImageDataUrl(deletedEntry, false).catch(() => '')) || cur.src || '';
+                  const insertPos = Math.max(0, Math.min(deletedIdx, items.length));
+                  items.splice(insertPos, 0, {
+                    ...cur,
+                    src: restoredSrc,
+                    thumbSrc: restoredSrc,
+                  });
+                  currentIndex = insertPos;
+                  await renderCurrentImage({ syncChat: !isGalleryBrowse });
+                }
+                if (slotEl && slotEl.isConnected) {
+                  await refreshSlotByElement(slotEl);
+                } else {
+                  scanAllMessages({ forceRehydrate: true }).catch(() => {});
+                }
+                if (typeof onRestored === 'function') onRestored([deletedEntry]);
+                showToast('已撤销删除并恢复图片', 'success');
+              }
+            } catch (restoreErr) {
+              showToast(restoreErr?.message || '撤销恢复失败', 'error');
+            }
+          },
+        });
+      } else {
+        showToast('已删除当前图片', 'success');
+      }
       if (typeof onDeleted === 'function') onDeleted(deletedEntry);
       if (items.length === 0) {
         if (slotEl) await refreshSlotByElement(slotEl);

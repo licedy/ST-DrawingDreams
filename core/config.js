@@ -97,7 +97,8 @@ export function createDefaultConfig() {
     },
     storage: {
       target: 'browser', // browser | server
-      convertToJpeg: false,
+      compressionMode: 'none', // 'none'（原始无损PNG）| 'lossless_png'（100%无损PNG精简压缩）| 'webp_hq'（极高画质WebP 0.98）
+      convertToJpeg: false, // 兼容旧版开关：旧配置开启时自动迁移为 'webp_hq'
       quickDelete: false,
       packClean: false,
       serverStorage: {}, // { [md5]: { images: [...], index: 0, rawTag: '' } }
@@ -219,7 +220,23 @@ export function getConfig() {
   if (!ctx.extensionSettings[EXTENSION_ID] || !isPlainObject(ctx.extensionSettings[EXTENSION_ID])) {
     ctx.extensionSettings[EXTENSION_ID] = createDefaultConfig();
   } else if (!ctx.extensionSettings[EXTENSION_ID].__huimengHydrated) {
-    const merged = deepMergeDefaults(createDefaultConfig(), ctx.extensionSettings[EXTENSION_ID]);
+    const rawSaved = ctx.extensionSettings[EXTENSION_ID];
+    const merged = deepMergeDefaults(createDefaultConfig(), rawSaved);
+    // 兼容迁移旧版 convertToJpeg 开关 -> 三档压缩模式
+    const rawCompressionMode = rawSaved?.storage?.compressionMode;
+    if (
+      rawCompressionMode === 'none' ||
+      rawCompressionMode === 'lossless_png' ||
+      rawCompressionMode === 'webp_hq'
+    ) {
+      merged.storage.compressionMode = rawCompressionMode;
+    } else if (merged.storage.convertToJpeg) {
+      merged.storage.compressionMode = 'webp_hq';
+    } else {
+      merged.storage.compressionMode = 'none';
+    }
+    merged.storage.convertToJpeg = merged.storage.compressionMode === 'webp_hq';
+
     // 补全每个 NAI 参数档案的默认字段
     if (!isPlainObject(merged.novelai.profiles) || Object.keys(merged.novelai.profiles).length === 0) {
       merged.novelai.profiles = { '默认': createDefaultNaiProfile() };
@@ -265,6 +282,33 @@ export function getConfig() {
     ctx.extensionSettings[EXTENSION_ID] = merged;
   }
   return ctx.extensionSettings[EXTENSION_ID];
+}
+
+export function getStorageCompressionMode(cfg = getConfig()) {
+  const mode = cfg?.storage?.compressionMode;
+  if (mode === 'none' || mode === 'lossless_png' || mode === 'webp_hq') return mode;
+  return cfg?.storage?.convertToJpeg ? 'webp_hq' : 'none';
+}
+
+export function normalizeStyleVibeOverride(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = src.mode === 'custom' || src.mode === 'off' ? src.mode : 'group';
+  const items = Array.isArray(src.items)
+    ? src.items
+        .filter((it) => it && typeof it === 'object' && it.vibeId)
+        .map((it) => ({
+          vibeId: String(it.vibeId),
+          enabled: it.enabled !== false,
+          strength: Math.min(1, Math.max(0.01, Number(it.strength) || 0.6)),
+        }))
+    : [];
+  return {
+    enabled: Boolean(src.enabled),
+    mode,
+    groupId: typeof src.groupId === 'string' ? src.groupId : '',
+    normalizeStrength: src.normalizeStrength !== false,
+    items,
+  };
 }
 
 export function saveConfig(reason = 'update', immediate = false) {

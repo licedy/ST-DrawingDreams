@@ -2063,6 +2063,40 @@
   line-height: 1.4;
   box-shadow: var(--hm-shadow-pop);
   pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hm-toast-msg {
+  flex: 1;
+  min-width: 0;
+}
+
+.hm-toast-action {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  min-height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--hm-accent);
+  background: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.14s ease, transform 0.12s ease;
+}
+
+.hm-toast-action:hover {
+  opacity: 0.92;
+}
+
+.hm-toast-action:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .hm-toast.is-success {
@@ -2071,6 +2105,120 @@
 
 .hm-toast.is-error {
   border-color: var(--hm-err);
+}
+
+/* ==================== 画风预设专属 Vibe 覆写区块 ==================== */
+.hm-style-vibe-wrap {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hm-border);
+}
+
+.hm-style-vibe-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--hm-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.hm-style-vibe-check input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--hm-accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.hm-style-vibe-box {
+  margin-top: 9px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--hm-surface-2);
+  border: 1px solid var(--hm-border);
+}
+
+.hm-style-vibe-subcheck {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--hm-text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.hm-style-vibe-subcheck input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--hm-accent);
+  cursor: pointer;
+  margin: 0;
+}
+
+.hm-svibe-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.hm-svibe-row {
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--hm-surface);
+  border: 1px solid var(--hm-border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hm-svibe-row-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hm-svibe-name-wrap {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.hm-svibe-name-wrap input[type='checkbox'] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--hm-accent);
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.hm-svibe-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--hm-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-svibe-val {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--hm-accent);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.hm-svibe-range {
+  width: 100%;
 }
 
 .hm-empty {
