@@ -10,6 +10,7 @@ import { getConfig } from '../core/config.js';
 import { inpaintImageWithNovelAI } from '../core/novelai.js';
 import { rewritePromptWithAssistant } from '../core/assistant.js';
 import { syncHuimengTheme } from './themeSync.js';
+import { shieldOverlayElement } from './overlayShield.js';
 import { renderHelpBtn } from './helpTip.js';
 
 let activeInpaintModal = null;
@@ -163,6 +164,7 @@ export async function openInpaintModal({
   `;
 
   document.body.appendChild(backdrop);
+  shieldOverlayElement(backdrop);
   syncHuimengTheme(backdrop);
   activeInpaintModal = backdrop;
 

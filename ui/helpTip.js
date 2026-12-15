@@ -1,5 +1,7 @@
 // 绘梦 (huimeng) — 轻量级「?」说明弹窗组件（支持 360px 触屏与鼠标）
 
+import { shieldOverlayElement } from './overlayShield.js';
+
 let initialized = false;
 let activeBackdrop = null;
 
@@ -67,6 +69,7 @@ export function showHelpTip(anchorEl, title, text) {
 
   backdrop.appendChild(pop);
   document.body.appendChild(backdrop);
+  shieldOverlayElement(backdrop);
   activeBackdrop = backdrop;
 
   // 智能定位：贴近按钮但严格限制在视口内（360px 窄屏友好）
@@ -108,19 +111,17 @@ export function initGlobalHelpTips() {
   if (initialized || typeof document === 'undefined') return;
   initialized = true;
 
-  document.addEventListener('click', (e) => {
-    const btn = e.target?.closest?.('[data-hm-help]');
-    if (!btn) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const text = btn.getAttribute('data-hm-help') || '';
-    const title = btn.getAttribute('data-hm-help-title') || '功能说明';
-    showHelpTip(btn, title, text);
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && activeBackdrop) {
-      closeActiveHelpTip();
-    }
-  });
+  document.addEventListener(
+    'click',
+    (e) => {
+      const btn = e.target?.closest?.('[data-hm-help]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const text = btn.getAttribute('data-hm-help') || '';
+      const title = btn.getAttribute('data-hm-help-title') || '功能说明';
+      showHelpTip(btn, title, text);
+    },
+    true
+  );
 }

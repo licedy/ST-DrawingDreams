@@ -5,6 +5,7 @@
 import { generateImageWithNovelAI } from '../core/novelai.js';
 import { rewritePromptWithAssistant } from '../core/assistant.js';
 import { syncHuimengTheme } from './themeSync.js';
+import { shieldOverlayElement } from './overlayShield.js';
 
 let activeEditModal = null;
 
@@ -58,6 +59,7 @@ export function openEditTagModal({
   `;
 
   document.body.appendChild(backdrop);
+  shieldOverlayElement(backdrop, { autoFocus: false });
   syncHuimengTheme(backdrop);
   activeEditModal = backdrop;
 

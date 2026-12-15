@@ -49,6 +49,7 @@ import { saveConfigImage, getConfigImage, deleteConfigImage, ensureVibeStore } f
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { openImageViewerModal } from './imageViewerModal.js';
+import { shieldOverlayElement } from './overlayShield.js';
 import { renderHelpBtn } from './helpTip.js';
 import { bindCollapsibleSections } from './collapsible.js';
 import { renderCharactersTab } from './tabs/characters.js';
@@ -492,6 +493,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   `;
 
   (mountTarget || document.body).appendChild(backdrop);
+  if (!embedded) {
+    shieldOverlayElement(backdrop, { autoFocus: false });
+  }
   syncHuimengTheme(backdrop);
 
   const navEl = backdrop.querySelector('.hm-nav');
@@ -740,6 +744,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     renderModalInner();
     document.body.appendChild(modal);
+    shieldOverlayElement(modal);
     syncHuimengTheme(modal);
   }
 
@@ -3105,6 +3110,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     backdrop.classList.add('is-open');
     if (!embedded) {
       document.body.classList.add('hm-panel-open');
+      shieldOverlayElement(backdrop, { autoFocus: true });
     }
     renderNav();
     renderActivePage();

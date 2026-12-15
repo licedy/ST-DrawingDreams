@@ -40,12 +40,14 @@
 }
 
 /* ==================== 极简调色盘悬浮球（圆形悬浮 / 史莱姆液滴流线贴边吸附） ==================== */
-.hm-fab {
+#huimeng-fab-btn.hm-fab {
   position: fixed;
   z-index: 99980;
   width: 46px;
   height: 46px;
   padding: 0;
+  margin: 0;
+  box-sizing: border-box;
   border-radius: 999px;
   border: 1px solid var(--hm-border-strong);
   background: var(--hm-surface);
@@ -54,14 +56,16 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   touch-action: none;
+  outline: none;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34);
   -webkit-tap-highlight-color: transparent;
+  /* 严禁对 background / box-shadow / border-radius 做过渡，杜绝吸附瞬间在 31×88 矩形盒上残留底色方块 */
   transition:
-    background 0.16s ease,
     border-color 0.16s ease,
-    box-shadow 0.16s ease,
-    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+    transform 0.26s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .hm-fab-slime-bg {
@@ -103,85 +107,101 @@
   pointer-events: none;
 }
 
-.hm-fab.is-dragging {
+#huimeng-fab-btn.hm-fab.is-dragging {
   cursor: grabbing;
   border-radius: 999px;
   border: 1px solid var(--hm-accent-border);
   background: var(--hm-surface);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
   transform: scale(1.04);
+  transition: none !important;
 }
 
-.hm-fab.is-dragging .hm-fab-icon {
+#huimeng-fab-btn.hm-fab.is-dragging .hm-fab-icon {
   opacity: 1;
   margin: 0;
 }
 
-/* 史莱姆贴边吸附通用态：隐藏方盒背景与边框，改由连续三次贝塞尔 SVG 弯液面承接 */
-.hm-fab.is-docked {
+/* 史莱姆贴边吸附通用态：0ms 彻底清空外层矩形底色、边框、阴影与滤镜，仅渲染 SVG 史莱姆曲面 */
+#huimeng-fab-btn.hm-fab.is-docked,
+#huimeng-fab-btn.hm-fab.is-docked:hover,
+#huimeng-fab-btn.hm-fab.is-docked:active,
+#huimeng-fab-btn.hm-fab.is-docked:focus,
+#huimeng-fab-btn.hm-fab.is-docked:focus-visible {
   background: transparent !important;
-  border: none !important;
-  border-radius: 0;
-  box-shadow: none;
-  overflow: visible;
+  background-color: transparent !important;
+  background-image: none !important;
+  border: 0 !important;
+  border-color: transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  outline: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  filter: none !important;
+  overflow: visible !important;
+  transition: transform 0.26s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
 }
 
-.hm-fab.is-docked .hm-fab-slime-bg {
+#huimeng-fab-btn.hm-fab.is-docked .hm-fab-slime-bg {
   display: block;
 }
 
-/* 贴右边史莱姆吸附 */
-.hm-fab.is-docked.is-side-right {
+/* 贴右边史莱姆吸附：阴影直接投在 SVG 曲线上，绝不对外部矩形容器做 drop-shadow */
+#huimeng-fab-btn.hm-fab.is-docked.is-side-right {
   transform-origin: right center;
-  filter: drop-shadow(-2px 1px 5px rgba(0, 0, 0, 0.26));
 }
 
-.hm-fab.is-docked.is-side-right .hm-fab-icon {
+#huimeng-fab-btn.hm-fab.is-docked.is-side-right .hm-fab-slime-bg {
+  filter: drop-shadow(-2px 1px 5px rgba(0, 0, 0, 0.25));
+}
+
+#huimeng-fab-btn.hm-fab.is-docked.is-side-right .hm-fab-icon {
   margin-left: 6px;
 }
 
 /* 贴左边史莱姆吸附（水平镜像同一条流线曲面） */
-.hm-fab.is-docked.is-side-left {
+#huimeng-fab-btn.hm-fab.is-docked.is-side-left {
   transform-origin: left center;
-  filter: drop-shadow(2px 1px 5px rgba(0, 0, 0, 0.26));
 }
 
-.hm-fab.is-docked.is-side-left .hm-fab-slime-bg {
+#huimeng-fab-btn.hm-fab.is-docked.is-side-left .hm-fab-slime-bg {
   transform: scaleX(-1);
+  filter: drop-shadow(2px 1px 5px rgba(0, 0, 0, 0.25));
 }
 
-.hm-fab.is-docked.is-side-left .hm-fab-icon {
+#huimeng-fab-btn.hm-fab.is-docked.is-side-left .hm-fab-icon {
   margin-right: 6px;
 }
 
-.hm-fab.is-docked .hm-fab-icon {
+#huimeng-fab-btn.hm-fab.is-docked .hm-fab-icon {
   opacity: 0.84;
   transition: opacity 0.16s ease, transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 /* 悬停与按压时的软弹史莱姆形变 */
-.hm-fab.is-docked:hover:not(.is-dragging) {
+#huimeng-fab-btn.hm-fab.is-docked:hover:not(.is-dragging) {
   transform: scaleX(1.1) scaleY(0.96);
 }
 
-.hm-fab.is-docked:active:not(.is-dragging) {
+#huimeng-fab-btn.hm-fab.is-docked:active:not(.is-dragging) {
   transform: scaleX(0.92) scaleY(1.05);
 }
 
-.hm-fab.is-docked:hover .hm-fab-slime-fill {
+#huimeng-fab-btn.hm-fab.is-docked:hover .hm-fab-slime-fill {
   fill: var(--hm-surface-alt);
 }
 
-.hm-fab.is-docked:hover .hm-fab-slime-stroke {
+#huimeng-fab-btn.hm-fab.is-docked:hover .hm-fab-slime-stroke {
   stroke: var(--hm-accent-border);
 }
 
-.hm-fab.is-docked:hover .hm-fab-icon,
-.hm-fab.is-docked:active .hm-fab-icon {
+#huimeng-fab-btn.hm-fab.is-docked:hover .hm-fab-icon,
+#huimeng-fab-btn.hm-fab.is-docked:active .hm-fab-icon {
   opacity: 1;
 }
 
-.hm-fab:not(.is-docked):hover:not(.is-dragging) {
+#huimeng-fab-btn.hm-fab:not(.is-docked):hover:not(.is-dragging) {
   background: var(--hm-surface-alt);
   border-color: var(--hm-accent-border);
 }

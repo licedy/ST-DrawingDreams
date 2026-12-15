@@ -17,10 +17,11 @@ export function mountFab({ onTogglePanel }) {
   let btn = document.getElementById(FAB_ID);
   if (btn) return { el: btn, refresh: () => {} };
 
-  btn = document.createElement('button');
+  btn = document.createElement('div');
   btn.id = FAB_ID;
-  btn.type = 'button';
   btn.className = 'hm-fab';
+  btn.setAttribute('role', 'button');
+  btn.setAttribute('tabindex', '0');
   btn.setAttribute('aria-label', '打开绘梦');
   btn.title = '打开绘梦';
   btn.innerHTML = `
@@ -179,6 +180,7 @@ export function mountFab({ onTogglePanel }) {
       };
       saveConfig('fab-pos');
       applyPosAndVisibility();
+      btn.blur?.();
     }
   };
 
@@ -197,6 +199,16 @@ export function mountFab({ onTogglePanel }) {
     }
     if (typeof onTogglePanel === 'function') {
       onTogglePanel();
+    }
+  });
+
+  btn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof onTogglePanel === 'function') {
+        onTogglePanel();
+      }
     }
   });
 

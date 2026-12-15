@@ -19,6 +19,7 @@ import { extractPngGenParams } from '../core/pngMeta.js';
 import { refreshSlotByElement, scanAllMessages } from '../core/chatRunner.js';
 import { base64ToUint8 } from '../core/zip.js';
 import { syncHuimengTheme } from './themeSync.js';
+import { shieldOverlayElement, setActiveViewerKeyHandler } from './overlayShield.js';
 
 let activeViewerEl = null;
 let activeCleanup = null;
@@ -130,6 +131,7 @@ export function closeImageViewerModal() {
   if (typeof document !== 'undefined' && document.body) {
     document.body.classList.remove('hm-viewer-open');
   }
+  setActiveViewerKeyHandler(null);
   if (activeCleanup) {
     try {
       activeCleanup();
@@ -241,6 +243,7 @@ export async function openImageViewerModal({
 
   document.body.appendChild(backdrop);
   document.body.classList.add('hm-viewer-open');
+  shieldOverlayElement(backdrop);
   syncHuimengTheme(backdrop);
   activeViewerEl = backdrop;
 
@@ -914,12 +917,12 @@ export async function openImageViewerModal({
       switchToIndex(currentIndex + 1);
     }
   };
-  document.addEventListener('keydown', onKeyDown, true);
+  setActiveViewerKeyHandler(onKeyDown);
 
   activeCleanup = () => {
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mouseup', onMouseUp);
-    document.removeEventListener('keydown', onKeyDown, true);
+    setActiveViewerKeyHandler(null);
     if (document.fullscreenElement === backdrop && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
     }

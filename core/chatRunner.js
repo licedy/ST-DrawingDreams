@@ -1027,6 +1027,24 @@ function ensureDocEventDelegation(doc) {
   doc.addEventListener('mousedown', onPressDown, false);
   doc.addEventListener('touchstart', onPressDown, { passive: true });
 
+  // 阻止在绘梦插图槽位或快捷菜单上横向滑动时触发酒馆整楼消息左右切页（swiped-events）
+  const onSwipedEvent = (e) => {
+    const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+    if (!target || typeof target.closest !== 'function') return;
+    if (
+      target.closest(
+        '.hm-slot-wrap, .hm-pop-menu, .hm-pop-backdrop, #huimeng-root, #huimeng-image-viewer, .hm-modal-backdrop, .hm-help-backdrop'
+      )
+    ) {
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') {
+        e.stopImmediatePropagation();
+      }
+    }
+  };
+  doc.addEventListener('swiped-left', onSwipedEvent, true);
+  doc.addEventListener('swiped-right', onSwipedEvent, true);
+
   doc.addEventListener(
     'click',
     (e) => {

@@ -16,6 +16,7 @@ import { syncHuimengTheme } from './ui/themeSync.js';
 import { openEditTagModal } from './ui/editModal.js';
 import { openInpaintModal } from './ui/inpaintModal.js';
 import { initGlobalHelpTips } from './ui/helpTip.js';
+import { initOverlayInputShield } from './ui/overlayShield.js';
 import { HUIMENG_VERSION } from './core/version.js';
 
 const STYLE_LINK_ID = 'huimeng-main-stylesheet';
@@ -71,6 +72,7 @@ export async function bootstrapHuimeng(options = {}) {
   getConfig();
   ensureStylesheetLoaded();
   syncHuimengTheme();
+  initOverlayInputShield();
   initGlobalHelpTips();
 
   let fabApi = null;

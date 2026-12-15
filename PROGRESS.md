@@ -11,6 +11,9 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **看图与插件全浮层键盘/滑动防穿透护盾 + 悬浮窗吸附零方块修复**：
+  - 新增 `/ui/overlayShield.js` 全局窗口捕获期（`window` capture）+ 浮层根节点冒泡边界双层护盾：当看图器、主面板、编辑/局部重绘子弹窗、`⋮` 菜单或 `?` 说明弹窗开启时，`ArrowLeft`/`ArrowRight`/`Escape` 等键盘事件与触屏左右滑动（含 `swiped-left`/`swiped-right`）严格限制在最顶层绘梦界面内生效（看图器左右切图、图库页左右翻页、输入框内正常打字与移动光标），彻底杜绝穿透到底层酒馆导致对话左右 Swipe 翻页。
+  - 修复悬浮窗松手贴边吸附瞬间出现矩形方块底色：将 `#huimeng-fab-btn` 改为 `<div role="button">` 彻底免疫酒馆主题全局 `button` 样式污染，移除外层容器 `background` / `box-shadow` 过渡动画使吸附态 0ms 透明化，并将 `drop-shadow` 仅投射于内层 SVG 史莱姆曲面上。
 - **同楼多图吞正文修复 + 看图器撤销胶囊避让 + TauriTavern 跨端配置同步 + 史莱姆吸附悬浮窗**：
   - **修复同一楼层多张插图吞没中间正文**：针对 SillyTavern Showdown 将独立成行的闭合 `###` 转译为 `<h2>#</h2>`（`textContent` 仅剩单个 `#`）导致正则跨段吞噬整段剧情并命中下一张 `image###` 的问题，在 `buildDomTextMap` 中识别纯 `#` 标题节点并精准还原逻辑 `\n###\n` 映射、排除 `<think>`/`<imgthink>`/`<status>` 受保护 DOM 区块，并以 `findSafeTagMatches` 替代裸跨行正则，严禁跨 `startTag` 或吞噬多段中文叙事正文，同时从原始消息无损回溯下划线 `_`。
   - **消除看图器「已删撤销」与顶部「几 / 几」页码重叠**：大图查看器打开期间将 `.hm-toast-stack` 动态停靠至 `#hm-v-stage` 画布区顶部（严守 `#hm-v-top` 工具栏与页码胶囊下方，兼容原生全屏与 90° 横屏旋转），关闭看图器无缝归位至 `body`；主面板开启时自动沉底避让面板顶栏与 6 页签导航。
