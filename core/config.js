@@ -1,7 +1,7 @@
 /**
  * 「绘梦」统一配置管理模块
- * - 独立命名空间：extension_settings['huimeng']（绝不修改旧版 st-chatu8 配置）
- * - 预留角色、触发器、参考图、副 AI 等后续积木字段结构，确保后续不改字段名
+ * - 独立命名空间：extension_settings['drawing_dreams']（自动无损迁移旧版 huimeng 配置，绝不修改原版 st-chatu8 配置）
+ * - 预留角色、触发器、参考图、副 AI 等全部功能字段结构
  */
 
 import { getStContext } from './stBridge.js';
@@ -16,8 +16,11 @@ import {
 } from './references.js';
 import { loadServerManifest, saveServerManifest, registerManifestPathHooks } from './serverFiles.js';
 
-export const EXTENSION_ID = 'huimeng';
+export const EXTENSION_ID = 'drawing_dreams';
+export const LEGACY_HUIMENG_EXTENSION_ID = 'huimeng';
 export const LEGACY_EXTENSION_ID = 'st-chatu8';
+export const CONFIG_EXPORT_FORMAT = 'drawing-dreams-config';
+export const LEGACY_CONFIG_EXPORT_FORMAT = 'huimeng-config';
 export const MAX_GEN_LOGS = 50;
 export const GEN_LOGS_MANIFEST = 'gen_logs';
 
@@ -241,15 +244,32 @@ function emitConfigChange(reason = 'update') {
 
 export function getConfig() {
   const ctx = getStContext();
+  let migratedFromLegacyHuimeng = false;
+
   if (!ctx.extensionSettings[EXTENSION_ID] || !isPlainObject(ctx.extensionSettings[EXTENSION_ID])) {
-    const fresh = attachRuntimeLogsProperty(createDefaultConfig(), []);
-    Object.defineProperty(fresh, '__huimengHydrated', {
-      value: true,
-      enumerable: false,
-      configurable: true,
-    });
-    ctx.extensionSettings[EXTENSION_ID] = fresh;
-  } else if (!ctx.extensionSettings[EXTENSION_ID].__huimengHydrated) {
+    const legacyHuimeng = ctx.extensionSettings[LEGACY_HUIMENG_EXTENSION_ID];
+    if (isPlainObject(legacyHuimeng)) {
+      const runtimeLogs = Array.isArray(legacyHuimeng.logs) ? [...legacyHuimeng.logs] : [];
+      const cloned = JSON.parse(JSON.stringify(legacyHuimeng));
+      if (runtimeLogs.length > 0 && !Array.isArray(cloned.logs)) {
+        cloned.logs = runtimeLogs;
+      }
+      ctx.extensionSettings[EXTENSION_ID] = cloned;
+      delete ctx.extensionSettings[LEGACY_HUIMENG_EXTENSION_ID];
+      migratedFromLegacyHuimeng = true;
+    } else {
+      const fresh = attachRuntimeLogsProperty(createDefaultConfig(), []);
+      Object.defineProperty(fresh, '__huimengHydrated', {
+        value: true,
+        enumerable: false,
+        configurable: true,
+      });
+      ctx.extensionSettings[EXTENSION_ID] = fresh;
+      return ctx.extensionSettings[EXTENSION_ID];
+    }
+  }
+
+  if (!ctx.extensionSettings[EXTENSION_ID].__huimengHydrated) {
     const rawSaved = ctx.extensionSettings[EXTENSION_ID];
     const legacyInlineLogs = Array.isArray(rawSaved.logs) ? rawSaved.logs : [];
     const merged = deepMergeDefaults(createDefaultConfig(), rawSaved);
@@ -332,6 +352,9 @@ export function getConfig() {
       configurable: true,
     });
     ctx.extensionSettings[EXTENSION_ID] = merged;
+    if (migratedFromLegacyHuimeng) {
+      ctx.saveSettingsImmediate();
+    }
   }
   return ctx.extensionSettings[EXTENSION_ID];
 }
@@ -561,7 +584,7 @@ export function exportConfigJson({ includeLogs = false } = {}) {
   }
   return JSON.stringify(
     {
-      format: 'huimeng-config',
+      format: CONFIG_EXPORT_FORMAT,
       schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       data: clone,
@@ -642,7 +665,7 @@ export async function exportFullConfigBundleJson({ includeLogs = false } = {}) {
 
   return JSON.stringify(
     {
-      format: 'huimeng-config',
+      format: CONFIG_EXPORT_FORMAT,
       schemaVersion: 2,
       exportedAt: new Date().toISOString(),
       data: clone,
@@ -660,7 +683,10 @@ export async function importConfigJson(jsonText) {
   } catch {
     throw new Error('JSON 格式不正确，请检查文件内容');
   }
-  const payload = parsed?.format === 'huimeng-config' && isPlainObject(parsed.data) ? parsed.data : parsed;
+  const isWrappedBundle =
+    (parsed?.format === CONFIG_EXPORT_FORMAT || parsed?.format === LEGACY_CONFIG_EXPORT_FORMAT) &&
+    isPlainObject(parsed.data);
+  const payload = isWrappedBundle ? parsed.data : parsed;
   if (!isPlainObject(payload) || (!payload.general && !payload.novelai && !payload.styles)) {
     throw new Error('这份文件不是有效的绘梦配置备份');
   }

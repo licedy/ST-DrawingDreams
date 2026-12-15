@@ -1,18 +1,18 @@
-# 「绘梦」(`huimeng`) 插件总规范与架构蓝图
+# 「绘梦」(`ST-DrawingDreams`) 插件总规范与架构蓝图
 
 ## 1. 产品定位与核心原则
 
-- **插件名称**：绘梦（扩展 ID：`huimeng`，UI 标题不附加引擎名）
-- **目录结构与安装方式**：扩展本体直接位于本仓库根目录（`/manifest.json`、`/index.js`、`/style.css`、`/core/`、`/ui/`），零构建依赖纯 ESM，**支持直接在 SillyTavern「扩展 → 安装扩展」粘贴本 GitHub 仓库链接一键安装与后续一键更新**；亦可打包核心文件手动放入 `scripts/extensions/third-party/huimeng/`。
+- **插件名称**：绘梦（仓库：`ST-DrawingDreams`，配置命名空间：`drawing_dreams`，UI 标题保持「绘梦」）
+- **仓库地址与安装方式**：官方 GitHub 仓库 `https://github.com/licedy/ST-DrawingDreams`。扩展本体直接位于仓库根目录（`/manifest.json`、`/index.js`、`/style.css`、`/core/`、`/ui/`），零构建依赖纯 ESM，**支持直接在 SillyTavern「扩展 → 安装扩展」粘贴 `https://github.com/licedy/ST-DrawingDreams` 一键安装与后续一键更新**；亦可打包核心文件手动放入 `SillyTavern/public/scripts/extensions/third-party/ST-DrawingDreams/`。
 - **核心目标**：聚焦 NovelAI 文生图核心体验，360px 窄屏手机优先紧凑自适应（同时优雅展开到 ≥768px 电脑宽屏），所有界面文字坚持大白话中文 + 简短提示。
-- **生态兼容红线**：
-  1. **严禁修改归档于 `/_legacy/` 的原版 `st-chatu8` 参考文件**。
-  2. **配置命名空间隔离**：绘梦自身配置写入 `extension_settings['huimeng']`（非酒馆环境回退到 `localStorage['huimeng_settings']`），绝不覆盖或破坏 `extension_settings['st-chatu8']`。
-  3. **100% 兼容旧版缓存**：
+- **生态兼容与命名空间规范**：
+  1. **配置命名空间统一与无损迁移**：绘梦自身配置统一写入 `extension_settings['drawing_dreams']`（非酒馆预览环境回退到 `localStorage['drawing_dreams_local_settings_v1']`）；若检测到早期 `extension_settings['huimeng']` 则自动无损迁入并清理旧键，且绝不覆盖或破坏 `extension_settings['st-chatu8']`。
+  2. **酒馆服务端目录统一与自动搬家**：配置资源落盘于 `user/images/drawing_dreams_config/`、外置索引清单落盘于 `user/images/drawing_dreams_data/`、默认服务端图库落盘于 `user/images/drawing_dreams_gallery/`（旧 `huimeng_*` 目录文件自动读取并无损迁入新目录后清理，严格保护 `/chatu8List/` 与 `/chatu8_config/`）。
+  3. **100% 兼容历史缓存且全新环境零残留**：
      - 默认标记沿用 `startTag: "image###"`、`endTag: "###"`。
      - 标签规范化与 MD5 缓存键算法与原版 `CryptoJS.MD5(tag).toString()` 100% 一致（UTF-8 小写 32 位十六进制）。
-     - 浏览器缓存直连原版 IndexedDB 数据库 `chatu8_gallery`（版本 `6`，store `tupianhuancun`，`keyPath: "id"`，索引键 `id: "tupianshuju"`），严禁破坏原库中的 `vocabularies`、`groups`、`subgroups`、`tags` 等 store。
-     - 服务端缓存兼容读取 `extension_settings['st-chatu8']?.jiuguanStorage` 与绘梦自身 `serverStorage`，并通过酒馆 `/api/images/upload`、`/api/images/delete` 读写图片。
+     - 浏览器主图库使用独立 IndexedDB 数据库 `drawing_dreams_gallery`（配置离线兜底库为 `drawing_dreams_config`）；仅当 `indexedDB.databases()` 检测到浏览器已存在旧版 `chatu8_gallery` 或 `chatu8_config_images` 时才按需只读合并兼容，全新环境绝不创建任何 `chatu8` 数据库。
+     - 服务端缓存兼容只读读取 `extension_settings['st-chatu8']?.jiuguanStorage` 与 `user/images/chatu8List/图片缓存列表.png`，并通过酒馆 `/api/images/upload`、`/api/images/delete` 读写自有图片。
 
 ---
 
@@ -39,7 +39,7 @@
 
 ---
 
-## 4. 统一配置 Schema（`extension_settings['huimeng']`）
+## 4. 统一配置 Schema（`extension_settings['drawing_dreams']`）
 
 所有后续积木字段均已提前占位，保证版本演进不改字段名：
 
@@ -118,15 +118,14 @@
 
 ---
 
-## 5. 原版 `st-chatu8` (`/_legacy/index.js`) 关键参考行号
+## 5. 存储与兼容架构映射表
 
-| 功能模块 | 原版 `/_legacy/index.js` 行号（未改动） | 关键参考点 |
-| :--- | :--- | :--- |
-| 默认配置与字段定义 | `L2445-2665`（及 `L2666-3212`） | `startTag`/`endTag`、`yushe`、`novelai_profiles`、`imageAlignment`、`imageSizeScale`、`collapseImage` |
-| 图库缓存与 IndexedDB / 服务端存图 | `L3976-7188` | `chatu8_gallery` v6、`tupianhuancun`、`tupianshuju`、`/api/images/upload`、`/api/images/delete`、`jiuguanStorage` |
-| 配置图库与资源库 | `L7190-8525` | 配置库扩展结构与独立 store 管理 |
-| 提示词触发器 | `L14171-15033` | 关键词命中自动切换画风预设（积木 4 接入） |
-| 角色匹配与服装替换 | `L36576-37380` | 角色外貌/服装匹配与多别名支持（积木 2 接入） |
-| 局部重绘 Inpaint UI | `L44481-45251` | 画板遮罩与局部重绘交互（积木 4 接入） |
-| 消息与 iframe 扫描 | `L57738-57890`（及 `L57307-57737`） | `.mes_text` 与同源 `iframe` 扫描、跳过代码块、Range 替换与缓存挂载 |
-| NovelAI 生图与参数构建 | `L84344-91475`（核心 `L89599-91045`） | `params_version`、`v4_prompt`/`v4_negative_prompt`、AQT/UCP 映射、`straight_alpha`、`skip_cfg_above_sigma`、ZIP 解压与酒馆后端代理 |
+| 模块领域 | 主存储命名空间（`v0.4.0+`） | 自动迁移来源（旧版绘梦） | 只读兼容来源（原版 `st-chatu8`） |
+| :--- | :--- | :--- | :--- |
+| 插件设置对象 | `extension_settings['drawing_dreams']` | `extension_settings['huimeng']`（深拷贝后删除旧键） | `extension_settings['st-chatu8']`（一键导入） |
+| 配置备份包 `format` | `'drawing-dreams-config'` | `'huimeng-config'`（导入双兼容） | 旧版 Vibe 分组/预设 `.json` |
+| 酒馆配置资源目录 | `user/images/drawing_dreams_config/` | `user/images/huimeng_config/`（自动搬家并清理） | `user/images/chatu8_config/`（只读保护） |
+| 酒馆外置清单目录 | `user/images/drawing_dreams_data/` | `user/images/huimeng_data/`（自动搬家并清理） | `user/images/chatu8List/`（只读保护） |
+| 酒馆默认图库目录 | `user/images/drawing_dreams_gallery/` | `user/images/huimeng_gallery/` | `jiuguanStorage` 记录路径 |
+| 浏览器图库 IndexedDB | `drawing_dreams_gallery` | — | `chatu8_gallery`（仅已存在时按需只读合并） |
+| 配置兜底 IndexedDB | `drawing_dreams_config` | — | `chatu8_config_images`（仅已存在时只读上云） |

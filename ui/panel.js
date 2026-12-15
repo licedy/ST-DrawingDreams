@@ -42,6 +42,7 @@ import {
   deleteCachedImageWithUndo,
   deleteCachedImagesBatch,
   restoreDeletedImages,
+  migrateBrowserGalleryToServer,
 } from '../core/storage.js';
 import { createZipBlob, base64ToUint8 } from '../core/zip.js';
 import { sanitizeImageToCleanPngBlob } from '../core/sanitizer.js';
@@ -514,8 +515,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             galleryItems = galleryItems.filter((it) => getGalleryItemKey(it) !== delKey);
             selectedGalleryKeys.delete(delKey);
             galleryStats.totalCount = Math.max(0, galleryStats.totalCount - 1);
-            if (deletedEntry.source === 'db') galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
-            else if (deletedEntry.source === 'server') galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+            if (deletedEntry.source === 'db' || deletedEntry.source === 'legacy-db') {
+              galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
+            } else if (deletedEntry.source === 'server') {
+              galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+            }
             galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(deletedEntry.size) || 0));
             renderGalleryPageShell();
           } else {
@@ -2281,7 +2285,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       const a = document.createElement('a');
       a.href = url;
       const suffix = cleanMetadata ? 'clean' : 'raw';
-      a.download = `huimeng_${suffix}_${zipEntries.length}imgs_${Date.now()}.zip`;
+      a.download = `drawing_dreams_${suffix}_${zipEntries.length}imgs_${Date.now()}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -2312,7 +2316,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     let filteredItems = galleryFilter === 'current' ? [...currentCharItems] : [...galleryItems];
 
     if (gallerySourceFilter !== 'all') {
-      filteredItems = filteredItems.filter((it) => (it.source || 'db') === gallerySourceFilter);
+      if (gallerySourceFilter === 'db') {
+        filteredItems = filteredItems.filter((it) => (it.source || 'db') === 'db' || it.source === 'legacy-db');
+      } else {
+        filteredItems = filteredItems.filter((it) => (it.source || 'db') === gallerySourceFilter);
+      }
     }
 
     const q = gallerySearch.trim().toLowerCase();
@@ -2377,7 +2385,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <h3 class="hm-section-title">
             缓存概览与存储设置
             ${renderHelpBtn(
-              '浏览器缓存（IndexedDB chatu8_gallery）加载最快、不占酒馆硬盘；存到酒馆服务端可在手机与电脑间同步查看。\n旧版 st-chatu8 保存在酒馆服务端（图片缓存列表.png）的历史老图会自动以只读方式载入浏览，绝不破坏旧版数据。\n点数消耗：图库浏览、打包下载、设为画风预览与本地删除全部 0 点数（免费）。',
+              '浏览器缓存（IndexedDB drawing_dreams_gallery）加载最快、不占酒馆硬盘；存到酒馆服务端可在手机与电脑间同步查看。\n若浏览器中已存在历史旧库 chatu8_gallery 或酒馆服务端存在图片缓存列表.png，历史老图会自动合并载入浏览，绝不丢失。\n点数消耗：图库浏览、打包下载、迁入服务端、设为画风预览与本地删除全部 0 点数（免费）。',
               '图库与缓存说明'
             )}
           </h3>
@@ -2423,6 +2431,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
         <div class="hm-btn-group" style="margin-top:8px;">
           <button type="button" class="hm-btn hm-btn-sm" id="hm-gal-refresh">刷新图库</button>
+          ${
+            galleryStats.dbCount > 0
+              ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-gal-migrate-server">迁入服务端（${galleryStats.dbCount}）</button>`
+              : ''
+          }
           <button type="button" class="hm-btn hm-btn-sm" data-prune="7">清理 7 天前</button>
           <button type="button" class="hm-btn hm-btn-sm" data-prune="30">清理 30 天前</button>
           <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" data-prune="0">清空缓存</button>
@@ -2471,6 +2484,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <select class="hm-select" id="hm-gal-source" style="width:auto;min-height:30px;font-size:11.5px;padding:0 20px 0 7px;">
             <option value="all"${gallerySourceFilter === 'all' ? ' selected' : ''}>全部来源</option>
             <option value="db"${gallerySourceFilter === 'db' ? ' selected' : ''}>浏览器</option>
+            <option value="legacy-db"${gallerySourceFilter === 'legacy-db' ? ' selected' : ''}>旧版浏览器</option>
             <option value="server"${gallerySourceFilter === 'server' ? ' selected' : ''}>酒馆</option>
             <option value="legacy-server"${gallerySourceFilter === 'legacy-server' ? ' selected' : ''}>旧版老图</option>
           </select>
@@ -2574,6 +2588,32 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     contentEl.querySelector('#hm-gal-refresh').addEventListener('click', () => {
       loadGalleryAndRender();
+    });
+
+    contentEl.querySelector('#hm-gal-migrate-server')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      const origText = btn.textContent;
+      try {
+        const res = await migrateBrowserGalleryToServer({
+          cleanBrowserCache: true,
+          onProgress: ({ current, total }) => {
+            btn.textContent = `迁入中 ${current}/${total}...`;
+          },
+        });
+        showToast(
+          res.migratedCount > 0
+            ? `已迁入服务端 ${res.migratedCount} 张（释放浏览器 ${formatBytes(res.freedBytes)}）`
+            : '没有需要迁移的浏览器缓存图片',
+          'success'
+        );
+        await loadGalleryAndRender();
+        scanAllMessages({ forceRehydrate: true }).catch(() => {});
+      } catch (err) {
+        showToast(err?.message || '迁入服务端失败', 'error');
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
     });
 
     contentEl.querySelectorAll('[data-prune]').forEach((btn) => {
@@ -2822,8 +2862,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             galleryItems = galleryItems.filter((it) => getGalleryItemKey(it) !== key);
             selectedGalleryKeys.delete(key);
             galleryStats.totalCount = Math.max(0, galleryStats.totalCount - 1);
-            if (item.source === 'db') galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
-            else if (item.source === 'server') galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+            if (item.source === 'db' || item.source === 'legacy-db') {
+              galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
+            } else if (item.source === 'server') {
+              galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+            }
             galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(item.size) || 0));
             renderGalleryPageShell();
             if (delRes?.undoRecord) {
@@ -3002,7 +3045,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `huimeng-config-${new Date().toISOString().slice(0, 10)}.json`;
+        a.download = `drawing-dreams-config-${new Date().toISOString().slice(0, 10)}.json`;
         document.body.appendChild(a);
         a.click();
         a.remove();

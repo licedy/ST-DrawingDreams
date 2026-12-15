@@ -4,8 +4,10 @@
  * - 在本地预览台或独立浏览器环境中自动回退到 localStorage 与内存事件总线，零报错运行
  */
 
-const LOCAL_SETTINGS_KEY = 'huimeng_local_settings_v1';
-const LOCAL_LEGACY_KEY = 'huimeng_mock_legacy_st_chatu8';
+const LOCAL_SETTINGS_KEY = 'drawing_dreams_local_settings_v1';
+const LEGACY_LOCAL_SETTINGS_KEY = 'huimeng_local_settings_v1';
+const LOCAL_LEGACY_KEY = 'drawing_dreams_mock_legacy_st_chatu8';
+const LEGACY_MOCK_KEY = 'huimeng_mock_legacy_st_chatu8';
 
 const fallbackStore = {
   extensionSettings: {},
@@ -32,6 +34,15 @@ function writeLocalJson(key, value) {
     localStorage.setItem(key, JSON.stringify(value));
   } catch (err) {
     console.warn('[绘梦] 写入 localStorage 失败:', err);
+  }
+}
+
+function removeLocalKey(key) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(key);
+  } catch {
+    // 忽略清理异常
   }
 }
 
@@ -63,13 +74,18 @@ export async function initStBridge() {
     }
   }
 
-  // 非酒馆环境下从 localStorage 恢复
+  // 非酒馆环境下从 localStorage 恢复（若新键为空则自动回退读取旧版 huimeng 本地配置交由 getConfig 迁移）
   if (!isSillyTavernEnv()) {
     const saved = readLocalJson(LOCAL_SETTINGS_KEY);
     if (saved && typeof saved === 'object') {
-      fallbackStore.extensionSettings.huimeng = saved;
+      fallbackStore.extensionSettings['drawing_dreams'] = saved;
+    } else {
+      const legacySaved = readLocalJson(LEGACY_LOCAL_SETTINGS_KEY);
+      if (legacySaved && typeof legacySaved === 'object') {
+        fallbackStore.extensionSettings['huimeng'] = legacySaved;
+      }
     }
-    const mockLegacy = readLocalJson(LOCAL_LEGACY_KEY);
+    const mockLegacy = readLocalJson(LOCAL_LEGACY_KEY) || readLocalJson(LEGACY_MOCK_KEY);
     if (mockLegacy && typeof mockLegacy === 'object') {
       fallbackStore.extensionSettings['st-chatu8'] = mockLegacy;
     }
@@ -108,8 +124,11 @@ export function getStContext() {
     }
     clearTimeout(saveDebounceTimer);
     saveDebounceTimer = setTimeout(() => {
-      if (extensionSettings.huimeng) {
-        writeLocalJson(LOCAL_SETTINGS_KEY, extensionSettings.huimeng);
+      if (extensionSettings['drawing_dreams']) {
+        writeLocalJson(LOCAL_SETTINGS_KEY, extensionSettings['drawing_dreams']);
+        if (!extensionSettings['huimeng']) {
+          removeLocalKey(LEGACY_LOCAL_SETTINGS_KEY);
+        }
       }
     }, 120);
   };
@@ -124,8 +143,11 @@ export function getStContext() {
       return;
     }
     clearTimeout(saveDebounceTimer);
-    if (extensionSettings.huimeng) {
-      writeLocalJson(LOCAL_SETTINGS_KEY, extensionSettings.huimeng);
+    if (extensionSettings['drawing_dreams']) {
+      writeLocalJson(LOCAL_SETTINGS_KEY, extensionSettings['drawing_dreams']);
+      if (!extensionSettings['huimeng']) {
+        removeLocalKey(LEGACY_LOCAL_SETTINGS_KEY);
+      }
     }
   };
 

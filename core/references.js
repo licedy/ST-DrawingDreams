@@ -15,7 +15,8 @@ import { getConfig, saveConfig, normalizeStyleVibeOverride } from './config.js';
 import { getStContext } from './stBridge.js';
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
 import {
-  HUIMENG_CONFIG_FOLDER,
+  DRAWING_DREAMS_CONFIG_FOLDER,
+  LEGACY_HUIMENG_CONFIG_FOLDER,
   uploadServerFile,
   uploadServerTextFile,
   deleteServerFile,
@@ -25,14 +26,29 @@ import {
   saveServerManifest,
 } from './serverFiles.js';
 
-export const CONFIG_IDB_NAME = 'chatu8_config_images';
-export const CONFIG_IDB_VERSION = 2;
+export const CONFIG_IDB_NAME = 'drawing_dreams_config';
+export const LEGACY_CONFIG_IDB_NAME = 'chatu8_config_images';
+export const CONFIG_IDB_VERSION = 1;
+export const LEGACY_CONFIG_IDB_VERSION = 2;
 export const CONFIG_IDB_STORE = 'config_images';
 export const CONFIG_REGISTRY_MANIFEST = 'config_registry';
 export const VIBE_ALL_GROUP_ID = '__ALL__';
 
 let configDbInstance = null;
 let configDbPromise = null;
+let primaryConfigDbExistsCache = null;
+
+let legacyConfigDbInstance = null;
+let legacyConfigDbPromise = null;
+let legacyConfigDbExistsCache = null;
+
+function isDrawingDreamsConfigPath(p) {
+  return typeof p === 'string' && p.includes(`/${DRAWING_DREAMS_CONFIG_FOLDER}/`);
+}
+
+function isLegacyHuimengConfigPath(p) {
+  return typeof p === 'string' && p.includes(`/${LEGACY_HUIMENG_CONFIG_FOLDER}/`);
+}
 
 const MAX_CONFIG_IMAGE_RUNTIME_CACHE = 96;
 const configImageRuntimeCache = new Map();
@@ -255,6 +271,7 @@ export async function openConfigImagesDB() {
       };
       req.onsuccess = (ev) => {
         const db = ev.target.result;
+        primaryConfigDbExistsCache = true;
         db.onversionchange = () => {
           db.close();
           configDbInstance = null;
@@ -286,29 +303,119 @@ export async function initServerConfigRegistry() {
   return loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
 }
 
-async function hasExistingConfigIdb() {
+async function hasExistingPrimaryConfigIdb() {
   if (configDbInstance) return true;
+  if (primaryConfigDbExistsCache === true) return true;
   if (typeof indexedDB === 'undefined') return false;
   if (typeof indexedDB.databases === 'function') {
     try {
       const list = await indexedDB.databases();
       if (Array.isArray(list)) {
-        return list.some((d) => d && d.name === CONFIG_IDB_NAME);
+        const exists = list.some((d) => d && d.name === CONFIG_IDB_NAME);
+        if (exists) primaryConfigDbExistsCache = true;
+        return exists;
       }
     } catch {
-      // 不支持枚举时回退常规打开
+      return false;
     }
   }
-  return true;
+  return false;
+}
+
+/**
+ * 仅通过 indexedDB.databases() 检测浏览器是否原本已存在旧库 chatu8_config_images
+ * - 若不存在，绝不调用 indexedDB.open('chatu8_config_images')，保证全新环境零 chatu8 数据库残留
+ */
+export async function hasExistingLegacyConfigIdb() {
+  if (legacyConfigDbInstance) return true;
+  if (legacyConfigDbExistsCache !== null) return legacyConfigDbExistsCache;
+  if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+    legacyConfigDbExistsCache = false;
+    return false;
+  }
+  try {
+    const list = await indexedDB.databases();
+    legacyConfigDbExistsCache =
+      Array.isArray(list) && list.some((d) => d && d.name === LEGACY_CONFIG_IDB_NAME);
+    return legacyConfigDbExistsCache;
+  } catch {
+    legacyConfigDbExistsCache = false;
+    return false;
+  }
+}
+
+async function openLegacyConfigImagesDB() {
+  if (legacyConfigDbInstance) return legacyConfigDbInstance;
+  if (legacyConfigDbPromise) return legacyConfigDbPromise;
+  if (!(await hasExistingLegacyConfigIdb())) return null;
+
+  legacyConfigDbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(LEGACY_CONFIG_IDB_NAME);
+      req.onupgradeneeded = (ev) => {
+        // 双重保险：若实际上是空库升级（oldVersion === 0），立即中止事务防止创建 chatu8_config_images
+        if (ev.oldVersion === 0 && ev.target?.transaction) {
+          legacyConfigDbExistsCache = false;
+          try {
+            ev.target.transaction.abort();
+          } catch {
+            // ignore
+          }
+        }
+      };
+      req.onsuccess = (ev) => {
+        const db = ev.target.result;
+        if (!db.objectStoreNames.contains(CONFIG_IDB_STORE)) {
+          db.close();
+          resolve(null);
+          return;
+        }
+        db.onversionchange = () => {
+          db.close();
+          legacyConfigDbInstance = null;
+        };
+        legacyConfigDbInstance = db;
+        resolve(db);
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  }).finally(() => {
+    legacyConfigDbPromise = null;
+  });
+
+  return legacyConfigDbPromise;
 }
 
 async function readIdbConfigRecord(id) {
   if (!id || typeof indexedDB === 'undefined') return null;
+
+  // 1) 优先查主配置离线兜底库 drawing_dreams_config
   try {
-    if (!(await hasExistingConfigIdb())) return null;
-    const db = await openConfigImagesDB();
+    if (await hasExistingPrimaryConfigIdb()) {
+      const db = await openConfigImagesDB();
+      if (db.objectStoreNames.contains(CONFIG_IDB_STORE)) {
+        const hit = await new Promise((resolve, reject) => {
+          const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
+          const req = tx.objectStore(CONFIG_IDB_STORE).get(id);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+        if (hit) return hit;
+      }
+    }
+  } catch {
+    // 继续尝试历史旧库兜底
+  }
+
+  // 2) 仅当检测到历史旧库 chatu8_config_images 已存在时，只读兜底查询（读取成功后由上层自动上云迁入 drawing_dreams_config/）
+  try {
+    if (!(await hasExistingLegacyConfigIdb())) return null;
+    const legacyDb = await openLegacyConfigImagesDB();
+    if (!legacyDb) return null;
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
+      const tx = legacyDb.transaction([CONFIG_IDB_STORE], 'readonly');
       const req = tx.objectStore(CONFIG_IDB_STORE).get(id);
       req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
@@ -318,21 +425,47 @@ async function readIdbConfigRecord(id) {
   }
 }
 
-async function deleteIdbConfigRecord(id) {
+async function deleteIdbConfigRecord(id, { includeLegacyDb = true } = {}) {
   if (!id || typeof indexedDB === 'undefined') return false;
+  let deletedAny = false;
+
   try {
-    if (!(await hasExistingConfigIdb())) return false;
-    const db = await openConfigImagesDB();
-    await new Promise((resolve, reject) => {
-      const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
-      tx.objectStore(CONFIG_IDB_STORE).delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-    return true;
+    if (await hasExistingPrimaryConfigIdb()) {
+      const db = await openConfigImagesDB();
+      if (db.objectStoreNames.contains(CONFIG_IDB_STORE)) {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction([CONFIG_IDB_STORE], 'readwrite');
+          tx.objectStore(CONFIG_IDB_STORE).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        deletedAny = true;
+      }
+    }
   } catch {
-    return false;
+    // 忽略主兜底库删除异常
   }
+
+  if (includeLegacyDb) {
+    try {
+      if (await hasExistingLegacyConfigIdb()) {
+        const legacyDb = await openLegacyConfigImagesDB();
+        if (legacyDb && legacyDb.objectStoreNames.contains(CONFIG_IDB_STORE)) {
+          await new Promise((resolve, reject) => {
+            const tx = legacyDb.transaction([CONFIG_IDB_STORE], 'readwrite');
+            tx.objectStore(CONFIG_IDB_STORE).delete(id);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          });
+          deletedAny = true;
+        }
+      }
+    } catch {
+      // 忽略旧库清理异常
+    }
+  }
+
+  return deletedAny;
 }
 
 function collectLegacyProtectedAssetIds() {
@@ -410,20 +543,24 @@ export async function saveConfigImage(dataUrl, existingId = '') {
   }
   const fullDataUrl = `data:${mime};base64,${cleanB64}`;
 
-  // 优先直接写入酒馆正常存储空间（user/images/huimeng_config/），并同步记录真实路径到 assetPaths（跟随 TauriTavern 跨端同步）
+  // 优先直接写入酒馆正常存储空间（user/images/drawing_dreams_config/），并同步记录真实路径到 assetPaths（跟随 TauriTavern 跨端同步）
   try {
     const assetMap = getSyncedAssetPathsMap();
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
-    const prevPath = assetMap[id]?.path || registry[id]?.path || '';
-    if (prevPath && String(prevPath).includes(`/${HUIMENG_CONFIG_FOLDER}/`)) {
-      await deleteServerFile(prevPath);
+    const prevCandidates = [assetMap[id]?.path, registry[id]?.path].filter(Boolean);
+    for (const p of new Set(prevCandidates.filter(isDrawingDreamsConfigPath))) {
+      await deleteServerFile(p);
     }
     const uploaded = await uploadServerFile({
       base64: cleanB64,
       format: mimeToExt(mime),
-      folder: HUIMENG_CONFIG_FOLDER,
+      folder: DRAWING_DREAMS_CONFIG_FOLDER,
       filename: id,
     });
+    // 上传新目录成功后，安全清理旧目录 /huimeng_config/ 下的历史遗留文件
+    for (const oldHmP of new Set(prevCandidates.filter(isLegacyHuimengConfigPath))) {
+      await deleteServerFile(oldHmP);
+    }
     const entryMeta = {
       path: uploaded.path,
       kind: 'image',
@@ -437,7 +574,7 @@ export async function saveConfigImage(dataUrl, existingId = '') {
     putRuntimeConfigImage(id, fullDataUrl);
     return id;
   } catch (srvErr) {
-    // 仅在无后端纯离线静态环境回退
+    // 仅在无后端纯离线静态环境回退写入 drawing_dreams_config
     try {
       const db = await openConfigImagesDB();
       await new Promise((resolve, reject) => {
@@ -474,7 +611,9 @@ export async function getConfigImage(id, { autoMigrate = true } = {}) {
       const mime = detectImageMimeFromBytes(bytes, hmEntry.mimeType || 'image/png');
       const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
       putRuntimeConfigImage(id, dataUrl);
-      if (!syncedEntry?.path) {
+      if (autoMigrate && isLegacyHuimengConfigPath(hmEntry.path)) {
+        saveConfigImage(dataUrl, id).catch(() => {});
+      } else if (!syncedEntry?.path) {
         recordSyncedAssetPath(id, hmEntry);
       }
       return dataUrl;
@@ -534,19 +673,23 @@ export async function saveConfigText(text, existingId = '') {
   const id = existingId || `cfgtxt_${genUUID()}`;
   const str = String(text || '');
 
-  // 优先直接写入酒馆正常存储空间（user/images/huimeng_config/）并同步写入 assetPaths
+  // 优先直接写入酒馆正常存储空间（user/images/drawing_dreams_config/）并同步写入 assetPaths
   try {
     const assetMap = getSyncedAssetPathsMap();
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
-    const prevPath = assetMap[id]?.path || registry[id]?.path || '';
-    if (prevPath && String(prevPath).includes(`/${HUIMENG_CONFIG_FOLDER}/`)) {
-      await deleteServerFile(prevPath);
+    const prevCandidates = [assetMap[id]?.path, registry[id]?.path].filter(Boolean);
+    for (const p of new Set(prevCandidates.filter(isDrawingDreamsConfigPath))) {
+      await deleteServerFile(p);
     }
     const uploaded = await uploadServerTextFile({
       text: str,
-      folder: HUIMENG_CONFIG_FOLDER,
+      folder: DRAWING_DREAMS_CONFIG_FOLDER,
       filename: id,
     });
+    // 上传新目录成功后，安全清理旧目录 /huimeng_config/ 下的历史遗留文件
+    for (const oldHmP of new Set(prevCandidates.filter(isLegacyHuimengConfigPath))) {
+      await deleteServerFile(oldHmP);
+    }
     const entryMeta = {
       path: uploaded.path,
       kind: 'text',
@@ -596,7 +739,9 @@ export async function getConfigText(id, { autoMigrate = true } = {}) {
     const normalized = normalizeDecodedConfigText(rawText);
     if (normalized) {
       vibeTextRuntimeCache.set(id, normalized);
-      if (!syncedEntry?.path) {
+      if (autoMigrate && isLegacyHuimengConfigPath(hmEntry.path)) {
+        saveConfigText(normalized, id).catch(() => {});
+      } else if (!syncedEntry?.path) {
         recordSyncedAssetPath(id, hmEntry);
       }
       return normalized;
@@ -666,9 +811,11 @@ export async function deleteConfigImage(id) {
   try {
     const assetMap = getSyncedAssetPathsMap();
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
-    const targetPath = assetMap[id]?.path || registry[id]?.path || '';
-    if (targetPath && String(targetPath).includes(`/${HUIMENG_CONFIG_FOLDER}/`)) {
-      await deleteServerFile(targetPath);
+    const targetPaths = new Set([assetMap[id]?.path, registry[id]?.path].filter(Boolean));
+    for (const targetPath of targetPaths) {
+      if (isDrawingDreamsConfigPath(targetPath) || isLegacyHuimengConfigPath(targetPath)) {
+        await deleteServerFile(targetPath);
+      }
     }
     removeSyncedAssetPath(id);
     if (registry[id]) {
@@ -2442,9 +2589,10 @@ let syncAssetsQueue = Promise.resolve();
 /**
  * 全量同步并迁移所有配置级资源（Vibe 预览图、Vibe 原图与编码、画风封面、角色参考图）到酒馆正常存储空间：
  * 1) 将内联 thumbnail / _pendingThumbDataUrl 全部落盘为酒馆文件，保证 settings.json 零 Base64 膨胀
- * 2) 将仍停留在浏览器 IndexedDB 或旧版目录的 ID 自动上传到 user/images/huimeng_config/，实现手机/电脑无缝同步
+ * 2) 将仍停留在旧目录 /huimeng_config/、/chatu8_config/ 或浏览器 IndexedDB 的资源自动重新上传写入 user/images/drawing_dreams_config/，
+ *    并在上传成功后安全删除旧 /huimeng_config/ 下对应文件（严格保护 /chatu8_config/ 与 /chatu8List/）
  * 3) 对缺少 previewImageId 的 .naiv4vibe 滤镜自动从底层编码 JSON 提取内嵌预览图落盘修复
- * 4) 自动清理浏览器 chatu8_config_images 中属于绘梦且已完成上云的残留缓存（保留 st-chatu8 引用项不破坏旧版）
+ * 4) 自动清理浏览器配置库中属于绘梦且已完成上云的残留缓存（全新环境绝不创建 chatu8_config_images）
  */
 export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache = true } = {}) {
   const job = syncAssetsQueue.then(async () => {
@@ -2455,9 +2603,13 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
     let cfgChanged = false;
     const assetMap = getSyncedAssetPathsMap(cfg);
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
-    // 双向对齐 assetPaths 与 config_registry，确保老数据与跨端同步路径一致
+    // 双向对齐 assetPaths 与 config_registry（优先保留新目录 drawing_dreams_config 路径）
     for (const [aid, entry] of Object.entries(registry)) {
-      if (entry?.path && !assetMap[aid]?.path) {
+      if (!entry?.path) continue;
+      if (
+        !assetMap[aid]?.path ||
+        (isDrawingDreamsConfigPath(entry.path) && !isDrawingDreamsConfigPath(assetMap[aid].path))
+      ) {
         assetMap[aid] = {
           path: entry.path,
           kind: entry.kind || 'image',
@@ -2470,22 +2622,45 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
 
     const ensureImageOnServer = async (id) => {
       if (!id || typeof id !== 'string') return false;
-      if (assetMap[id]?.path || registry[id]?.path) {
-        if (!assetMap[id]?.path && registry[id]?.path) {
+      const assetPath = assetMap[id]?.path || '';
+      const regPath = registry[id]?.path || '';
+
+      // 仅当资源已位于新目录 /drawing_dreams_config/ 时才跳过重传（若仍位于 /huimeng_config/ 则继续执行自动搬家）
+      if (isDrawingDreamsConfigPath(assetPath) || isDrawingDreamsConfigPath(regPath)) {
+        const canonicalEntry = isDrawingDreamsConfigPath(assetPath) ? assetMap[id] : registry[id];
+        if (!isDrawingDreamsConfigPath(assetPath) && canonicalEntry?.path) {
           assetMap[id] = {
-            path: registry[id].path,
+            path: canonicalEntry.path,
             kind: 'image',
-            mimeType: registry[id].mimeType || '',
-            date: registry[id].date || Date.now(),
+            mimeType: canonicalEntry.mimeType || '',
+            date: canonicalEntry.date || Date.now(),
           };
           cfgChanged = true;
         }
+        if (!isDrawingDreamsConfigPath(regPath) && canonicalEntry?.path) {
+          registry[id] = {
+            ...(registry[id] || {}),
+            path: canonicalEntry.path,
+            kind: 'image',
+            mimeType: canonicalEntry.mimeType || '',
+            date: canonicalEntry.date || Date.now(),
+          };
+        }
+        // 清理可能残留的旧 /huimeng_config/ 副本文件
+        for (const oldP of new Set([assetPath, regPath].filter(isLegacyHuimengConfigPath))) {
+          await deleteServerFile(oldP);
+        }
         return true;
       }
+
+      const legacyHmPaths = [assetPath, regPath].filter(isLegacyHuimengConfigPath);
       const dataUrl = await getConfigImage(id, { autoMigrate: false }).catch(() => null);
       if (!dataUrl) return false;
       try {
         await saveConfigImage(dataUrl, id);
+        for (const oldP of new Set(legacyHmPaths)) {
+          await deleteServerFile(oldP);
+        }
         migratedCount++;
         cfgChanged = true;
         return true;
@@ -2496,22 +2671,44 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
 
     const ensureTextOnServer = async (id) => {
       if (!id || typeof id !== 'string') return false;
-      if (assetMap[id]?.path || registry[id]?.path) {
-        if (!assetMap[id]?.path && registry[id]?.path) {
+      const assetPath = assetMap[id]?.path || '';
+      const regPath = registry[id]?.path || '';
+
+      // 仅当资源已位于新目录 /drawing_dreams_config/ 时才跳过重传（若仍位于 /huimeng_config/ 则继续执行自动搬家）
+      if (isDrawingDreamsConfigPath(assetPath) || isDrawingDreamsConfigPath(regPath)) {
+        const canonicalEntry = isDrawingDreamsConfigPath(assetPath) ? assetMap[id] : registry[id];
+        if (!isDrawingDreamsConfigPath(assetPath) && canonicalEntry?.path) {
           assetMap[id] = {
-            path: registry[id].path,
+            path: canonicalEntry.path,
             kind: 'text',
             mimeType: 'application/json',
-            date: registry[id].date || Date.now(),
+            date: canonicalEntry.date || Date.now(),
           };
           cfgChanged = true;
         }
+        if (!isDrawingDreamsConfigPath(regPath) && canonicalEntry?.path) {
+          registry[id] = {
+            ...(registry[id] || {}),
+            path: canonicalEntry.path,
+            kind: 'text',
+            mimeType: 'application/json',
+            date: canonicalEntry.date || Date.now(),
+          };
+        }
+        for (const oldP of new Set([assetPath, regPath].filter(isLegacyHuimengConfigPath))) {
+          await deleteServerFile(oldP);
+        }
         return true;
       }
+
+      const legacyHmPaths = [assetPath, regPath].filter(isLegacyHuimengConfigPath);
       const txt = await getConfigText(id, { autoMigrate: false }).catch(() => null);
       if (!txt) return false;
       try {
         await saveConfigText(txt, id);
+        for (const oldP of new Set(legacyHmPaths)) {
+          await deleteServerFile(oldP);
+        }
         migratedCount++;
         cfgChanged = true;
         return true;
@@ -2601,30 +2798,74 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
       }
     }
 
+    // 3.5) 兜底检查 assetPaths 与 config_registry 中是否还有任何残留指向旧 /huimeng_config/ 的条目并一并搬家
+    const remainingIds = new Set([...Object.keys(assetMap), ...Object.keys(registry)]);
+    for (const aid of remainingIds) {
+      const aEntry = assetMap[aid] || registry[aid];
+      const p = aEntry?.path || '';
+      if (!isLegacyHuimengConfigPath(p)) continue;
+      if (aEntry?.kind === 'text' || aid.startsWith('cfgtxt_')) {
+        await ensureTextOnServer(aid);
+      } else {
+        await ensureImageOnServer(aid);
+      }
+    }
+
     // 4) 立即刷盘 config_registry
     await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry, { immediate: true });
 
-    // 5) 清理浏览器 IndexedDB 中已落盘到酒馆存储且未被旧版 st-chatu8 引用的残留缓存
-    if (cleanBrowserCache && typeof indexedDB !== 'undefined' && (await hasExistingConfigIdb())) {
-      try {
-        const protectedIds = collectLegacyProtectedAssetIds();
-        const db = await openConfigImagesDB();
-        const allKeys = await new Promise((resolve, reject) => {
-          const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
-          const req = tx.objectStore(CONFIG_IDB_STORE).getAllKeys();
-          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-          req.onerror = () => reject(req.error);
-        });
-        for (const key of allKeys) {
-          const k = String(key || '');
-          if (!k || protectedIds.has(k)) continue;
-          if (registry[k]?.path) {
-            const ok = await deleteIdbConfigRecord(k);
-            if (ok) cleanedIdbCount++;
+    // 5) 清理浏览器 IndexedDB 中已落盘到酒馆存储且未被旧版 st-chatu8 引用的残留缓存（按需检测，绝不创建空旧库）
+    if (cleanBrowserCache && typeof indexedDB !== 'undefined') {
+      const protectedIds = collectLegacyProtectedAssetIds();
+
+      // 清理主兜底库 drawing_dreams_config
+      if (await hasExistingPrimaryConfigIdb()) {
+        try {
+          const db = await openConfigImagesDB();
+          if (db.objectStoreNames.contains(CONFIG_IDB_STORE)) {
+            const allKeys = await new Promise((resolve, reject) => {
+              const tx = db.transaction([CONFIG_IDB_STORE], 'readonly');
+              const req = tx.objectStore(CONFIG_IDB_STORE).getAllKeys();
+              req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+              req.onerror = () => reject(req.error);
+            });
+            for (const key of allKeys) {
+              const k = String(key || '');
+              if (!k) continue;
+              if (isDrawingDreamsConfigPath(registry[k]?.path)) {
+                const ok = await deleteIdbConfigRecord(k, { includeLegacyDb: false });
+                if (ok) cleanedIdbCount++;
+              }
+            }
           }
+        } catch {
+          // 忽略主兜底库清理异常
         }
-      } catch {
-        // 忽略无 IndexedDB 或清理异常
+      }
+
+      // 仅当旧库 chatu8_config_images 已存在时，清理属于绘梦且非 st-chatu8 引用的已上云条目
+      if (await hasExistingLegacyConfigIdb()) {
+        try {
+          const legacyDb = await openLegacyConfigImagesDB();
+          if (legacyDb && legacyDb.objectStoreNames.contains(CONFIG_IDB_STORE)) {
+            const legacyKeys = await new Promise((resolve, reject) => {
+              const tx = legacyDb.transaction([CONFIG_IDB_STORE], 'readonly');
+              const req = tx.objectStore(CONFIG_IDB_STORE).getAllKeys();
+              req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+              req.onerror = () => reject(req.error);
+            });
+            for (const key of legacyKeys) {
+              const k = String(key || '');
+              if (!k || protectedIds.has(k)) continue;
+              if (isDrawingDreamsConfigPath(registry[k]?.path)) {
+                const ok = await deleteIdbConfigRecord(k, { includeLegacyDb: true });
+                if (ok) cleanedIdbCount++;
+              }
+            }
+          }
+        } catch {
+          // 忽略旧库清理异常
+        }
       }
     }
 

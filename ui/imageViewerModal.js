@@ -41,8 +41,9 @@ function formatDateTime(ts) {
 
 function formatSourceLabel(source) {
   if (source === 'legacy-server') return '旧版酒馆服务端';
+  if (source === 'legacy-db') return '旧版浏览器缓存（chatu8_gallery）';
   if (source === 'server') return '绘梦酒馆服务端';
-  if (source === 'db') return '浏览器缓存（IndexedDB）';
+  if (source === 'db') return '浏览器缓存（drawing_dreams_gallery）';
   return '本地/对话原图';
 }
 
@@ -82,7 +83,7 @@ function makePreviewThumbDataUrl(src, maxSide = 1600) {
 /**
  * 原样下载原图（完整保留原始 PNG 元数据 / NovelAI 信息块，不经 Canvas 重绘）
  */
-export async function downloadOriginalImageWithMetadata(src, filenameBase = 'huimeng_original') {
+export async function downloadOriginalImageWithMetadata(src, filenameBase = 'drawing_dreams_original') {
   if (!src) throw new Error('图片地址为空');
 
   let blob;

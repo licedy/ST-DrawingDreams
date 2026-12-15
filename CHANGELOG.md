@@ -4,6 +4,18 @@
 
 ---
 
+## v0.4.0 — 2026-12-15
+
+- **正式定名 `ST-DrawingDreams` 与仓库正式版大幅瘦身**：
+  - 仓库正式发布地址定为 `https://github.com/licedy/ST-DrawingDreams`（扩展显示名称保持「绘梦」，作者更新为 `licedy`），离线安装包统一打包为 `ST-DrawingDreams.zip`。
+  - 彻底移除 33MB 的 `/_legacy/` 历史参考归档与临时测试截图文件（完整保留配套世界书 `huimeng-worldbook-2.4.json`），仓库体积大幅精简。
+- **全链路存储命名空间统一升级为 `drawing_dreams`（老用户零感知 100% 无损自动迁移）**：
+  - **配置命名空间自动升级**：主配置键升级为 `extension_settings['drawing_dreams']`；首次加载时若检测到旧版 `extension_settings['huimeng']`，自动完整深拷贝继承全部参数档案、画风预设、角色衣柜、触发器、Vibe 与副 AI 配置，并自动清理旧冗余键即时保存。配置导出格式升级为 `drawing-dreams-config`（导入同时兼容 `drawing-dreams-config` 与旧版 `huimeng-config`）。
+  - **酒馆服务端目录自动搬家**：配置资源、外置索引清单与默认服务端图库目录统一升级为 `user/images/drawing_dreams_config/`、`drawing_dreams_data/` 与 `drawing_dreams_gallery/`；启动与同步时自动识别旧 `/huimeng_data/` 与 `/huimeng_config/` 下的清单及资源（Vibe 预览图、编码、画风封面、角色参考立绘），自动迁入新目录、更新路径指针并安全删除旧文件（严格保护原版 `st-chatu8` 的 `/chatu8List/` 与 `/chatu8_config/`）。
+  - **浏览器 IndexedDB 独立主库 + 历史旧库按需只读兼容**：浏览器聊天图库与配置离线兜底库统一升级为 `drawing_dreams_gallery` 与 `drawing_dreams_config`；通过 `indexedDB.databases()` 按需检测——仅当浏览器原本已存在 `chatu8_gallery` 或 `chatu8_config_images` 时才只读合并读取历史缓存图（标识 `legacy-db`，老聊天插图 100% 无缝显示，同时支持在图库主动删除或一键迁入服务端），全新环境绝不创建任何 `chatu8` 数据库。
+
+---
+
 ## v0.3.12 — 2026-12-14
 
 - **图片缓存保存升级为三档画质压缩**：

@@ -123,30 +123,6 @@ function buildZipBuffer(files) {
   return Buffer.concat([...localParts, ...centralParts, eocd]);
 }
 
-const ALLOWED_TABS = new Set([
-  'main',
-  'sd',
-  'novelai',
-  'comfyui',
-  'comfyui_video',
-  'runninghub',
-  'runninghub_video',
-  'video_assets',
-  'video_asset_gen',
-  'banana',
-  'llm',
-  'vocabulary',
-  'knowledgeBase',
-  'character',
-  'theme',
-  'fab',
-  'image-cache',
-  'regex',
-  'about',
-  'log',
-  'send_data',
-]);
-
 // 本地预览台模拟 SillyTavern 服务端正常存储空间（user/images/<ch_name>/<filename>.<format>）
 const previewUserImages = new Map();
 
@@ -220,19 +196,18 @@ app.get(/^\/user\/images\/(.+)$/, (req, res) => {
   return res.send(entry.buffer);
 });
 
+app.use('/scripts/extensions/third-party/ST-DrawingDreams', express.static(ROOT_DIR));
 app.use('/scripts/extensions/third-party/huimeng', express.static(ROOT_DIR));
-app.use('/scripts/extensions/third-party/st-chatu8', express.static(path.join(ROOT_DIR, '_legacy')));
-app.use('/_legacy', express.static(path.join(ROOT_DIR, '_legacy')));
 app.use(express.static(ROOT_DIR));
 
 app.get('/api/download-huimeng', (_req, res) => {
-  const files = collectHuimengCoreFiles(ROOT_DIR, 'huimeng');
+  const files = collectHuimengCoreFiles(ROOT_DIR, 'ST-DrawingDreams');
   if (!files.length) {
-    return res.status(404).type('text/plain').send('huimeng core files not found');
+    return res.status(404).type('text/plain').send('ST-DrawingDreams core files not found');
   }
   const zipBuf = buildZipBuffer(files);
   res.setHeader('Content-Type', 'application/zip');
-  res.setHeader('Content-Disposition', 'attachment; filename="huimeng.zip"');
+  res.setHeader('Content-Disposition', 'attachment; filename="ST-DrawingDreams.zip"');
   res.setHeader('Content-Length', zipBuf.length);
   return res.send(zipBuf);
 });
@@ -249,18 +224,6 @@ app.get('/api/download-worldbook', (_req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="huimeng-worldbook-2.4.json"; filename*=UTF-8''${utf8Name}`);
   res.setHeader('Content-Length', buf.length);
   return res.send(buf);
-});
-
-app.get('/api/tab/:tabName', (req, res) => {
-  const { tabName } = req.params;
-  if (!ALLOWED_TABS.has(tabName)) {
-    return res.status(404).type('text/plain').send('Tab not found');
-  }
-  const filePath = path.join(ROOT_DIR, '_legacy', 'html', 'settings', `${tabName}.html`);
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).type('text/plain').send('Tab template missing');
-  }
-  return res.type('text/html; charset=utf-8').sendFile(filePath);
 });
 
 app.get('/', (_req, res) => {
@@ -461,7 +424,7 @@ app.get('/', (_req, res) => {
         <button type="button" class="wb-mode-btn" data-theme="light">浅白酒馆</button>
         <button type="button" class="wb-mode-btn" data-theme="glass-pink">透明玻璃粉</button>
       </div>
-      <a class="wb-btn" href="/api/download-huimeng" download="huimeng.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
+      <a class="wb-btn" href="/api/download-huimeng" download="ST-DrawingDreams.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
       <a class="wb-btn" href="/api/download-worldbook" download="huimeng-worldbook-2.4.json" style="display:inline-flex;align-items:center;text-decoration:none;background:#2f6f5e;border-color:#2f6f5e;color:#fff;font-weight:600;">下载世界书 (.json)</a>
     </div>
   </header>
@@ -677,7 +640,7 @@ app.get('/', (_req, res) => {
         ],
       };
       stCtx.extensionSettings['st-chatu8'] = mockLegacy;
-      try { localStorage.setItem('huimeng_mock_legacy_st_chatu8', JSON.stringify(mockLegacy)); } catch {}
+      try { localStorage.setItem('drawing_dreams_mock_legacy_st_chatu8', JSON.stringify(mockLegacy)); } catch {}
       api.openPanel('logs');
       api.showToast('已注入模拟旧版 st-chatu8 配置（含角色、画风与 Vibe），可一键导入', 'success');
     });

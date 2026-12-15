@@ -5,7 +5,7 @@
   "optional": [],
   "js": "index.js",
   "css": "style.css",
-  "author": "huimeng",
-  "version": "0.3.12",
-  "homePage": ""
+  "author": "licedy",
+  "version": "0.4.0",
+  "homePage": "https://github.com/licedy/ST-DrawingDreams"
 }

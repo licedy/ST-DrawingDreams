@@ -1,16 +1,21 @@
-# 「绘梦」(`huimeng`) 开发进度记录
+# 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.0`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **积木 1（实战 Demo / MVP）** | 总控与出图 + 画室（NAI v3/v4/v4.5/v5 全参数、多档案、画风预设、词替换、串行排队）+ 兼容旧版缓存图库 + 消息与同源 iframe 扫描渲染 + 记录与备份 + 一键导入旧版配置 + 360px 本地预览台 | **已完成** | 100% 兼容 `image###...###`、MD5、`chatu8_gallery` 与 `jiuguanStorage` |
+| **积木 1（实战 Demo / MVP）** | 总控与出图 + 画室（NAI v3/v4/v4.5/v5 全参数、多档案、画风预设、词替换、串行排队）+ 双端独立图库（`drawing_dreams_gallery`）+ 消息与同源 iframe 扫描渲染 + 记录与备份 + 一键导入旧版配置 + 360px 本地预览台 | **已完成** | 100% 兼容 `image###...###`、MD5、按需只读兼容 `chatu8_gallery` 与 `jiuguanStorage` |
 | **积木 2（角色与换装）** | 角色外貌卡片 + 专属衣柜 + 三重触发（`$角色$` / `$角色:服装$` / 自动匹配名字 / 正文自动感应）+ 一键复制同层提示词规则 + NAI v4/v4.5/v5 分角色防串色（含 `A1..E5` 坐标）+ 旧版角色导入 | **已完成** | 已完整集成进 `/core/characters.js`、`/core/novelai.js` 与 Page 5 `/ui/tabs/characters.js` |
-| **积木 3（非同层与副 AI）** | 独立 OpenAI 兼容副 AI 写词（拉取模型/测试连接/最近 N 楼上下文）+ 酒馆世界书联动（搜索/关闭/关键词/常开）+ 非同层楼层配图按钮与自动配图 | **已完成** | 已完整集成进 `/core/assistant.js`、`/core/chatRunner.js` 与 Page 6 `/ui/tabs/assistant.js` |
-| **积木 4（参考图工坊、触发器与局部重绘）** | 场景关键词自动换画风触发器 + Vibe Transfer 编码缓存（兼容 `chatu8_config_images` v2）+ NAI v4.5/v5 人物长相参考 + 手机触屏局部重绘（8px 网格对齐 + `infill`） | **已完成** | 已完整集成进 `/core/triggers.js`、`/core/references.js`、`/core/novelai.js`、`/ui/tabs/studioExtras.js`、`/ui/inpaintModal.js` |
+| **积木 3（非同层与副 AI）** | 独立 OpenAI 兼容 / Gemini 副 AI 写词（拉取模型/测试连接/最近 N 楼上下文）+ 酒馆世界书联动（搜索/关闭/关键词/常开）+ 非同层楼层配图按钮与自动配图 | **已完成** | 已完整集成进 `/core/assistant.js`、`/core/chatRunner.js` 与 Page 6 `/ui/tabs/assistant.js` |
+| **积木 4（参考图工坊、触发器与局部重绘）** | 场景关键词自动换画风触发器 + Vibe Transfer 编码缓存（主落盘 `drawing_dreams_config/`，按需兼容 `chatu8_config_images`）+ NAI v4.5/v5 人物长相参考 + 手机触屏局部重绘（8px 网格对齐 + `infill`） | **已完成** | 已完整集成进 `/core/triggers.js`、`/core/references.js`、`/core/novelai.js`、`/ui/tabs/studioExtras.js`、`/ui/inpaintModal.js` |
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.0` 正式定名 `ST-DrawingDreams`、仓库瘦身与 `drawing_dreams` 全链路命名空间统一升级**：
+  - **仓库正式版清理瘦身**：彻底移除 33MB 的 `/_legacy/` 历史参考归档目录、`server.js` 中的 `_legacy` 静态挂载与废弃 `/api/tab` 路由，以及 `/public/assets/aistudio/` 下的临时截图废文件（完整保留 `/public/assets/huimeng-worldbook-2.4.json` 世界书）；`manifest.json` 更新作者为 `licedy`、主页为 `https://github.com/licedy/ST-DrawingDreams`、版本升至 `0.4.0`，打包下载统一输出 `ST-DrawingDreams.zip`。
+  - **配置命名空间无损自动迁移**：`EXTENSION_ID` 升级为 `'drawing_dreams'`；启动时自动检测并将旧版 `extension_settings['huimeng']` 完整深拷贝迁入 `extension_settings['drawing_dreams']` 后清理旧键并即时保存（预览台 `localStorage` 同步升级为 `drawing_dreams_local_settings_v1` 并回退兼容旧键）；配置备份格式升级为 `'drawing-dreams-config'`，导入同时兼容 `'drawing-dreams-config'` 与 `'huimeng-config'`。
+  - **酒馆服务端目录无损自动搬家**：服务端目录统一升级为 `drawing_dreams_config`、`drawing_dreams_data`、`drawing_dreams_gallery`；`loadServerManifest` 与 `syncConfigAssetsToServer` 自动检测旧 `/huimeng_data/` 与 `/huimeng_config/` 下的清单与配置资源（Vibe 预览图、编码、画风封面、角色立绘），自动迁入新目录、更新路径引用并清理旧 `/huimeng_*` 文件（严格保护 `/chatu8List/` 与 `/chatu8_config/`）。
+  - **浏览器 IndexedDB 主库独立 + 历史旧库按需只读兼容**：主聊天图库与配置离线兜底库统一升级为 `drawing_dreams_gallery` 与 `drawing_dreams_config`；仅当 `indexedDB.databases()` 检测到浏览器原本已存在 `'chatu8_gallery'` 或 `'chatu8_config_images'` 时才按需只读合并读取（历史缓存图标识 `source: 'legacy-db'`，支持正常显示、图库主动删除与迁入服务端），全新环境绝不创建任何 `chatu8` 数据库。
 - **看图与插件全浮层键盘/滑动防穿透护盾 + 悬浮窗吸附零方块修复**：
   - 新增 `/ui/overlayShield.js` 全局窗口捕获期（`window` capture）+ 浮层根节点冒泡边界双层护盾：当看图器、主面板、编辑/局部重绘子弹窗、`⋮` 菜单或 `?` 说明弹窗开启时，`ArrowLeft`/`ArrowRight`/`Escape` 等键盘事件与触屏左右滑动（含 `swiped-left`/`swiped-right`）严格限制在最顶层绘梦界面内生效（看图器左右切图、图库页左右翻页、输入框内正常打字与移动光标），彻底杜绝穿透到底层酒馆导致对话左右 Swipe 翻页。
   - 修复悬浮窗松手贴边吸附瞬间出现矩形方块底色：将 `#huimeng-fab-btn` 改为 `<div role="button">` 彻底免疫酒馆主题全局 `button` 样式污染，移除外层容器 `background` / `box-shadow` 过渡动画使吸附态 0ms 透明化，并将 `drop-shadow` 仅投射于内层 SVG 史莱姆曲面上。
@@ -37,19 +42,19 @@
 - `/core/serverFiles.js`：酒馆服务端文件上传/读取/外置 JSON 清单工具（适配 TauriTavern 跨端同步路径回写）；导出 `uploadServerFile`、`deleteServerFile`、`fetchServerBytes`、`fetchServerText`、`loadServerManifest`、`saveServerManifest`、`registerManifestPathHooks`。
 - `/core/md5.js`：纯 JS UTF-8 小写 32 位 MD5；导出 `md5`。
 - `/core/zip.js`：无依赖 NovelAI 响应/ZIP 单图提取；导出 `extractImageBase64FromResponse`、`uint8ToBase64`、`base64ToUint8`。
-- `/core/config.js`：统一配置 Schema 与旧版迁移；导出 `getConfig`、`saveConfig`、`onConfigChange`、`createDefaultNaiProfile`、`getActiveNaiProfile`、`getActiveStylePreset`、`pickEffectiveStylePreset`、`appendGenLog`、`clearGenLogs`、`initServerLogsStorage`、`exportConfigJson`、`exportFullConfigBundleJson`、`importConfigJson`、`getLegacyChatu8Settings`、`importFromLegacyChatu8`。
-- `/core/storage.js`：双端图库缓存（支持浏览器 `chatu8_gallery` v6 与酒馆服务端双模式自由选择，兼容旧版 `jiuguanStorage`）；导出 `openGalleryDB`、`initServerGalleryStorage`、`normalizeTagForKey`、`computeTagMd5`、`getMergedImagesByMd5`、`getCachedImageByTag`、`setActiveImageIndex`、`saveImageToCache`、`listAllCachedImages`、`getStorageStats`、`deleteCachedImage`、`pruneCacheOlderThanDays`、`convertDataUrlToJpeg`、`formatBytes`。
+- `/core/config.js`：统一配置 Schema（`extension_settings['drawing_dreams']`）与旧版无损自动迁移；导出 `EXTENSION_ID`、`LEGACY_HUIMENG_EXTENSION_ID`、`LEGACY_EXTENSION_ID`、`getConfig`、`saveConfig`、`onConfigChange`、`createDefaultNaiProfile`、`getActiveNaiProfile`、`getActiveStylePreset`、`pickEffectiveStylePreset`、`appendGenLog`、`clearGenLogs`、`initServerLogsStorage`、`exportConfigJson`、`exportFullConfigBundleJson`、`importConfigJson`、`getLegacyChatu8Settings`、`importFromLegacyChatu8`。
+- `/core/storage.js`：双端图库缓存（支持浏览器 `drawing_dreams_gallery` 与酒馆服务端 `drawing_dreams_gallery` 双模式自由选择，按需只读兼容 `chatu8_gallery` 与旧版 `jiuguanStorage`）；导出 `IDB_NAME`、`LEGACY_IDB_NAME`、`DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER`、`openGalleryDB`、`initServerGalleryStorage`、`normalizeTagForKey`、`computeTagMd5`、`getMergedImagesByMd5`、`getCachedImageByTag`、`setActiveImageIndex`、`saveImageToCache`、`listAllCachedImages`、`getStorageStats`、`deleteCachedImage`、`pruneCacheOlderThanDays`、`convertDataUrlToJpeg`、`formatBytes`。
 - `/core/sanitizer.js`：单图纯净下载防扒引擎（Canvas 白底重绘 + Alpha=255 销毁 PNG 元数据与 NovelAI LSB 隐写）；导出 `sanitizeImageToCleanPngBlob`、`downloadCleanImage`。
 - `/core/cleaner.js`：双模式正文清洗与同层受保护区块防误抓引擎；导出 `DEFAULT_STRIP_TAGS`、`getConfiguredStripTags`、`stripProtectedTagBlocks`、`findProtectedTagRanges`、`cleanTextForAssistant`、`cleanAssistantOutput`。
 - `/core/characters.js`：角色与衣柜、三重触发、分角色防串色（含 `A1~E5` 坐标）与旧版角色导入；导出 `createCharacterItem`、`getCharacterAliasList`、`getActiveOutfit`、`expandCharacterPrompts`、`buildInlinePromptRulesCopy`、`parseCoordinateCenter`、`parseMultiCharacterPrompt`、`importLegacyCharacters`。
 - `/core/triggers.js`：场景自动换画风触发器引擎；导出 `createTriggerRule`、`applyPromptTriggers`。
-- `/core/references.js`：参考图工坊引擎（配置资源统一落盘 `user/images/huimeng_config/` + `references.assetPaths` 跨端同步，兼容 `chatu8_config_images` v2）；导出 `openConfigImagesDB`、`saveConfigImage`、`getConfigImage`、`saveConfigText`、`getConfigText`、`deleteConfigImage`、`syncConfigAssetsToServer`、`processReferenceImageForNai`、`getVibeEncodingKeyForModel`、`encodeVibeWithNovelAI`、`resolveVibePayloadForModel`、`resolveDirectorRefPayloadForModel`。
+- `/core/references.js`：参考图工坊引擎（配置资源统一落盘 `user/images/drawing_dreams_config/` + `references.assetPaths` 跨端同步，自动迁移旧 `huimeng_config/`，按需只读兼容 `chatu8_config_images`）；导出 `CONFIG_IDB_NAME`、`LEGACY_CONFIG_IDB_NAME`、`openConfigImagesDB`、`saveConfigImage`、`getConfigImage`、`saveConfigText`、`getConfigText`、`deleteConfigImage`、`syncConfigAssetsToServer`、`processReferenceImageForNai`、`getVibeEncodingKeyForModel`、`encodeVibeWithNovelAI`、`resolveVibePayloadForModel`、`resolveDirectorRefPayloadForModel`。
 - `/core/assistant.js`：独立副 AI 写词/改词 + 酒馆世界书联动引擎；导出 `DEFAULT_ASSISTANT_PROMPT`、`fetchAssistantModels`、`testAssistantConnection`、`getAvailableWorldBooks`、`loadWorldBookEntries`、`collectTriggeredWorldBookText`、`getRecentChatMessages`、`generateTagWithAssistant`、`rewritePromptWithAssistant`。
 - `/core/novelai.js`：NovelAI 完整生图与局部重绘引擎（串联角色、触发器、Vibe、人物参考、`infill`）；导出 `buildNovelAIRequest`、`buildNovelAIInpaintRequest`、`resolveInpaintModel`、`cleanAndValidateNaiParameters`、`calculateSkipCfgAboveSigma`、`extractAndStripPromptSize`、`applyWordReplacements`、`testNovelAIConnection`、`generateImageWithNovelAI`、`inpaintImageWithNovelAI`、`isTagGenerating`。
 - `/core/chatRunner.js`：聊天消息与同源 `iframe` 扫描渲染引擎（极简图片 + 右上角 `⋮` 悬浮菜单 + 折叠小条 + Markdown `<h2>#</h2>` 还原与 `findSafeTagMatches` 防吞文 + 受保护区块防误抓 + 副 AI 非同层出图）；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`findSafeTagMatches`、`refreshAllRenderedSlotsDisplay`、`refreshSlotByElement`、`closeActiveImageMenu`、`setChatRunnerCallbacks`。
 
 ### 界面与交互 (`/ui/` 与根目录)
-- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，v0.2.0）。
+- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，author: `licedy`，v0.4.0）。
 - `/ui/themeSync.js`：自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 对比度校验；导出 `parseCssColor`、`getRelativeLuminance`、`getContrastRatio`、`syncHuimengTheme`、`applyPreviewThemePreset`、`getCurrentThemeInfo`。
 - `/style.css`：全作用域隔离的现代主题适配样式（360px 手机零溢出 + ≥768px 电脑宽屏）。
 - `/ui/panel.js`：6 页紧凑自适应主面板、全屏纯净下载灯箱与自适应避让 Toast；导出 `createHuimengPanel`、`showToast`。
@@ -60,12 +65,11 @@
 - `/ui/tabs/characters.js`：Page 5「角色与换装」面板；导出 `renderCharactersTab`。
 - `/ui/tabs/assistant.js`：Page 6「副 AI 与清洗」面板；导出 `renderAssistantTab`。
 - `/ui/tabs/studioExtras.js`：画室页「场景自动换画风」与「参考图工坊」面板；导出 `renderStudioExtras`。
-- `/server.js`：本地预览台（360px/宽屏切换 + 模拟暗黑/浅白/透明玻璃粉酒馆主题切换 + 核心文件打包下载 `/api/download-huimeng`）。
-- `/_legacy/`：原版 `st-chatu8` 全部只读参考文件（零修改）。
+- `/server.js`：本地预览台（360px/宽屏切换 + 模拟暗黑/浅白/透明玻璃粉酒馆主题切换 + 核心文件打包下载 `/api/download-huimeng` 输出 `ST-DrawingDreams.zip`）。
 
 ---
 
 ## 三、实装 SillyTavern 方法
 
-1. **GitHub 一键安装与更新（推荐）**：SillyTavern 顶部 **扩展 → 安装扩展** → 粘贴本仓库 GitHub 链接即可；后续点 **更新** 即可拉取最新版。
-2. **离线 ZIP 安装**：在本地预览台点击右上角 **「下载插件包」**，解压后将 `huimeng` 文件夹放入 `SillyTavern/public/scripts/extensions/third-party/huimeng/`，刷新即可。
+1. **GitHub 一键安装与更新（推荐）**：SillyTavern 顶部 **扩展 → 安装扩展** → 粘贴 `https://github.com/licedy/ST-DrawingDreams` 即可；后续点 **更新** 即可拉取最新版。
+2. **离线 ZIP 安装**：在本地预览台点击右上角 **「下载插件包」**，解压后将 `ST-DrawingDreams` 文件夹放入 `SillyTavern/public/scripts/extensions/third-party/ST-DrawingDreams/`，刷新即可。

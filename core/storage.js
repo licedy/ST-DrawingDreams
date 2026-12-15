@@ -1,9 +1,9 @@
 /**
- * 「绘梦」图库与缓存存储层（100% 兼容原版 st-chatu8）
- * - IndexedDB：直连 chatu8_gallery（v6，store: tupianhuancun，keyPath: "id"，索引键 id: "tupianshuju"）
- * - 严禁破坏原库中的 vocabularies / groups / subgroups / tags 等其他 store 或老缓存记录
- * - 酒馆服务端：兼容读取 extension_settings['st-chatu8']?.jiuguanStorage 与绘梦自身 serverStorage，
- *   使用 /api/images/upload 与 /api/images/delete 接口
+ * 「绘梦」（ST-DrawingDreams）图库与缓存存储层
+ * - 浏览器主库：独立 IndexedDB `drawing_dreams_gallery`（store: tupianhuancun，keyPath: "id"，索引键 id: "tupianshuju"）
+ * - 历史旧库兼容：仅当 `indexedDB.databases()` 检测到浏览器已存在 `chatu8_gallery` 时按需只读合并读取（标识 `legacy-db`），全新环境零 `chatu8` 数据库残留
+ * - 酒馆服务端：主存储目录 `user/images/<角色名或drawing_dreams_gallery>/` + 外置清单 `user/images/drawing_dreams_data/gallery_index.png`，
+ *   同时只读兼容旧版 `extension_settings['st-chatu8']?.jiuguanStorage` 与 `chatu8List/图片缓存列表.png`
  */
 
 import { md5 } from './md5.js';
@@ -21,15 +21,25 @@ import {
   isServerManifestLoaded,
 } from './serverFiles.js';
 
-export const IDB_NAME = 'chatu8_gallery';
-export const IDB_VERSION = 6;
+export const IDB_NAME = 'drawing_dreams_gallery';
+export const LEGACY_IDB_NAME = 'chatu8_gallery';
+export const IDB_VERSION = 1;
+export const LEGACY_IDB_VERSION = 6;
 export const IDB_STORE = 'tupianhuancun';
 export const IDB_METADATA_KEY = 'tupianshuju';
 export const GALLERY_INDEX_MANIFEST = 'gallery_index';
-export const HUIMENG_GALLERY_FALLBACK_FOLDER = 'huimeng_gallery';
+export const DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER = 'drawing_dreams_gallery';
+export const LEGACY_HUIMENG_GALLERY_FALLBACK_FOLDER = 'huimeng_gallery';
+// 保留旧常量名导出兼容别名，防止任何外部模块引用报错
+export const HUIMENG_GALLERY_FALLBACK_FOLDER = DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
 
 let dbInstance = null;
 let dbOpenPromise = null;
+let primaryDbExistsCache = null;
+
+let legacyDbInstance = null;
+let legacyDbOpenPromise = null;
+let legacyDbExistsCache = null;
 
 // 内存级元数据缓存与 ObjectURL 零拷贝缓存（避免每次扫描/翻页重复 JSON.parse 与 MB 级 Base64 编码）
 let idbMetadataCache = null;
@@ -37,6 +47,9 @@ let idbMetadataLoadPromise = null;
 let idbMetadataSaveTimer = null;
 let idbMetadataDirty = false;
 let flushListenersBound = false;
+
+let legacyIdbMetadataCache = null;
+let legacyIdbMetadataLoadPromise = null;
 
 const OBJECT_URL_CACHE_MAX = 240;
 const objectUrlCache = new Map(); // lookupId -> blobUrl
@@ -117,6 +130,11 @@ function invalidateTagFingerprintIndex() {
 export function invalidateIdbMetadataCache() {
   idbMetadataCache = null;
   idbMetadataLoadPromise = null;
+  legacyIdbMetadataCache = null;
+  legacyIdbMetadataLoadPromise = null;
+  if (!legacyDbInstance) {
+    legacyDbExistsCache = null;
+  }
   tagFingerprintMap = null;
 }
 
@@ -171,9 +189,7 @@ function formatToMime(format) {
 }
 
 /**
- * 安全打开原版 chatu8_gallery IndexedDB
- * - 绝不删除或修改任何旧 store
- * - 若用户浏览器中的数据库版本高于 6，自动回退无版本号打开，绝不触发 VersionError
+ * 打开绘梦主图库 IndexedDB（drawing_dreams_gallery）
  */
 export async function openGalleryDB() {
   if (dbInstance) return dbInstance;
@@ -188,30 +204,13 @@ export async function openGalleryDB() {
       const req = version !== undefined ? indexedDB.open(IDB_NAME, version) : indexedDB.open(IDB_NAME);
       req.onupgradeneeded = (event) => {
         const db = event.target.result;
-        // 仅在缺少时创建 store，严禁触碰原库已有数据或其他 store
         if (!db.objectStoreNames.contains(IDB_STORE)) {
           db.createObjectStore(IDB_STORE, { keyPath: 'id' });
-        }
-        // 保持与原版 v6 一致的基础 store 结构（仅在全新建库时补齐，避免原版后续打开时缺 store）
-        if (!db.objectStoreNames.contains('vocabularies')) {
-          db.createObjectStore('vocabularies', { keyPath: 'fileName' });
-        }
-        if (!db.objectStoreNames.contains('groups')) {
-          const s = db.createObjectStore('groups', { keyPath: 'id_index' });
-          s.createIndex('fileName', 'fileName', { unique: false });
-        }
-        if (!db.objectStoreNames.contains('subgroups')) {
-          const s = db.createObjectStore('subgroups', { keyPath: 'id_index' });
-          s.createIndex('fileName', 'fileName', { unique: false });
-        }
-        if (!db.objectStoreNames.contains('tags')) {
-          const s = db.createObjectStore('tags', { autoIncrement: true });
-          s.createIndex('fileName', 'fileName', { unique: false });
-          s.createIndex('hot', 'hot', { unique: false });
         }
       };
       req.onsuccess = (event) => {
         const db = event.target.result;
+        primaryDbExistsCache = true;
         db.onversionchange = () => {
           db.close();
           dbInstance = null;
@@ -252,6 +251,7 @@ async function idbGet(id) {
 
 async function idbPut(record) {
   const db = await openGalleryDB();
+  primaryDbExistsCache = true;
   return new Promise((resolve, reject) => {
     const tx = db.transaction([IDB_STORE], 'readwrite');
     const req = tx.objectStore(IDB_STORE).put(record);
@@ -272,19 +272,179 @@ async function idbDelete(id) {
 }
 
 async function hasExistingGalleryIdb() {
-  if (dbInstance) return true;
+  if (dbInstance || primaryDbExistsCache === true) return true;
   if (typeof indexedDB === 'undefined') return false;
   if (typeof indexedDB.databases === 'function') {
     try {
       const list = await indexedDB.databases();
       if (Array.isArray(list)) {
-        return list.some((d) => d && d.name === IDB_NAME);
+        const exists = list.some((d) => d && d.name === IDB_NAME);
+        if (exists) primaryDbExistsCache = true;
+        return exists;
       }
     } catch {
-      // 不支持枚举时回退常规打开
+      // 不支持枚举时回退常规打开主库
     }
   }
   return true;
+}
+
+/**
+ * 仅通过 indexedDB.databases() 检测浏览器中是否原本已存在历史旧库 chatu8_gallery
+ * - 若不存在，绝不调用 indexedDB.open('chatu8_gallery')，保证全新环境零 chatu8 数据库残留
+ */
+export async function hasExistingLegacyGalleryIdb() {
+  if (legacyDbInstance) return true;
+  if (legacyDbExistsCache !== null) return legacyDbExistsCache;
+  if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') {
+    legacyDbExistsCache = false;
+    return false;
+  }
+  try {
+    const list = await indexedDB.databases();
+    if (Array.isArray(list)) {
+      legacyDbExistsCache = list.some((d) => d && d.name === LEGACY_IDB_NAME);
+      return legacyDbExistsCache;
+    }
+  } catch {
+    // 枚举异常时视为不存在，绝不盲目 open 创建旧库
+  }
+  legacyDbExistsCache = false;
+  return false;
+}
+
+async function openLegacyGalleryDB() {
+  if (legacyDbInstance) return legacyDbInstance;
+  if (!(await hasExistingLegacyGalleryIdb())) return null;
+  if (legacyDbOpenPromise) return legacyDbOpenPromise;
+
+  legacyDbOpenPromise = new Promise((resolve) => {
+    let abortedCreate = false;
+    try {
+      const req = indexedDB.open(LEGACY_IDB_NAME);
+      req.onupgradeneeded = (event) => {
+        // 双重保险：若底层实际上触发了新建空库（oldVersion === 0），立即中止事务防止残留 chatu8_gallery
+        if (event.oldVersion === 0) {
+          abortedCreate = true;
+          legacyDbExistsCache = false;
+          try {
+            event.target.transaction.abort();
+          } catch {
+            // ignore
+          }
+        }
+      };
+      req.onsuccess = (event) => {
+        const db = event.target.result;
+        if (abortedCreate || !db.objectStoreNames.contains(IDB_STORE)) {
+          try {
+            db.close();
+          } catch {
+            // ignore
+          }
+          legacyDbExistsCache = false;
+          resolve(null);
+          return;
+        }
+        db.onversionchange = () => {
+          db.close();
+          legacyDbInstance = null;
+        };
+        legacyDbInstance = db;
+        resolve(db);
+      };
+      req.onerror = () => {
+        if (abortedCreate) legacyDbExistsCache = false;
+        resolve(null);
+      };
+    } catch {
+      resolve(null);
+    }
+  }).finally(() => {
+    legacyDbOpenPromise = null;
+  });
+
+  return legacyDbOpenPromise;
+}
+
+async function legacyIdbGet(id) {
+  if (!id) return null;
+  const db = await openLegacyGalleryDB();
+  if (!db || !db.objectStoreNames.contains(IDB_STORE)) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction([IDB_STORE], 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function legacyIdbPut(record) {
+  const db = await openLegacyGalleryDB();
+  if (!db || !db.objectStoreNames.contains(IDB_STORE)) return null;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([IDB_STORE], 'readwrite');
+    const req = tx.objectStore(IDB_STORE).put(record);
+    tx.oncomplete = () => resolve(req.result);
+    tx.onerror = () => reject(tx.error || req.error);
+    tx.onabort = () => reject(tx.error || new Error('更新旧版图库索引被中止'));
+  });
+}
+
+async function legacyIdbDelete(id) {
+  if (!id) return false;
+  const db = await openLegacyGalleryDB();
+  if (!db || !db.objectStoreNames.contains(IDB_STORE)) return false;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([IDB_STORE], 'readwrite');
+    tx.objectStore(IDB_STORE).delete(id);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getLegacyIdbMetadata(forceReload = false) {
+  if (legacyIdbMetadataCache && !forceReload) {
+    return legacyIdbMetadataCache;
+  }
+  if (legacyIdbMetadataLoadPromise && !forceReload) {
+    return legacyIdbMetadataLoadPromise;
+  }
+
+  legacyIdbMetadataLoadPromise = (async () => {
+    try {
+      if (!(await hasExistingLegacyGalleryIdb())) {
+        legacyIdbMetadataCache = {};
+        return legacyIdbMetadataCache;
+      }
+      const rec = await legacyIdbGet(IDB_METADATA_KEY);
+      if (rec && typeof rec.shuju === 'string') {
+        const parsed = JSON.parse(rec.shuju);
+        legacyIdbMetadataCache = parsed && typeof parsed === 'object' ? parsed : {};
+        return legacyIdbMetadataCache;
+      }
+      legacyIdbMetadataCache = {};
+      return legacyIdbMetadataCache;
+    } catch (err) {
+      console.warn('[绘梦] 读取历史旧库 chatu8_gallery 元数据失败:', err);
+      return legacyIdbMetadataCache || {};
+    } finally {
+      legacyIdbMetadataLoadPromise = null;
+    }
+  })();
+
+  return legacyIdbMetadataLoadPromise;
+}
+
+async function setLegacyIdbMetadata(metadata) {
+  legacyIdbMetadataCache = metadata && typeof metadata === 'object' ? metadata : {};
+  invalidateTagFingerprintIndex();
+  if (!(await hasExistingLegacyGalleryIdb())) return;
+  await legacyIdbPut({ id: IDB_METADATA_KEY, shuju: JSON.stringify(legacyIdbMetadataCache) });
 }
 
 export async function getIdbMetadata(forceReload = false) {
@@ -462,7 +622,7 @@ function getLegacyServerStorage() {
 let galleryInitPromise = null;
 
 /**
- * 初始化外置图库索引（user/images/huimeng_data/gallery_index.png）
+ * 初始化外置图库索引（user/images/drawing_dreams_data/gallery_index.png，自动搬家兼容旧 huimeng_data）
  * - 自动将早期版本写在 settings.json (cfg.storage.serverStorage) 里的索引无损迁出并清空，彻底消除 settings.json 体积膨胀
  */
 export async function initServerGalleryStorage() {
@@ -960,7 +1120,7 @@ async function createThumbnailBytes(dataUrl, maxDim = 280) {
 }
 
 /**
- * 合并读取同一 MD5 下的所有缓存图（浏览器 IndexedDB + 绘梦酒馆索引 + 原版 st-chatu8 jiuguanStorage）
+ * 合并读取同一 MD5 下的所有缓存图（drawing_dreams_gallery + 绘梦酒馆索引 + 按需只读兼容 chatu8_gallery / jiuguanStorage）
  */
 export async function getMergedImagesByMd5(md5Key) {
   const images = [];
@@ -974,6 +1134,7 @@ export async function getMergedImagesByMd5(md5Key) {
   };
 
   let preferredIndex = 0;
+  let hasPrimaryIndex = false;
 
   // 1) 原版酒馆服务端索引（只读兼容）
   const legacyServer = getLegacyServerStorage()[md5Key];
@@ -985,23 +1146,40 @@ export async function getMergedImagesByMd5(md5Key) {
     }
   }
 
-  // 2) 绘梦酒馆正常存储空间外置索引
-  const hmServerMap = await ensureHuimengServerStorage();
+  const [hmServerMap, metadata, legacyMetadata] = await Promise.all([
+    ensureHuimengServerStorage(),
+    getIdbMetadata(),
+    getLegacyIdbMetadata(),
+  ]);
+
+  // 2) 历史旧库浏览器 IndexedDB (chatu8_gallery -> tupianhuancun，仅当已存在时只读兼容)
+  const legacyDbEntry = legacyMetadata[md5Key];
+  if (legacyDbEntry && Array.isArray(legacyDbEntry.images)) {
+    preferredIndex = legacyDbEntry.index ?? preferredIndex;
+    for (const img of legacyDbEntry.images) {
+      if (img.isVideo) continue;
+      pushUnique({ ...img, source: 'legacy-db', date: img.date || 0 });
+    }
+  }
+
+  // 3) 绘梦酒馆正常存储空间外置索引 (drawing_dreams_data/gallery_index.png)
   const hmServer = hmServerMap[md5Key];
   if (hmServer && Array.isArray(hmServer.images)) {
-    preferredIndex = hmServer.index ?? preferredIndex;
+    if (Number.isInteger(hmServer.index)) {
+      preferredIndex = hmServer.index;
+      hasPrimaryIndex = true;
+    }
     for (const img of hmServer.images) {
       if (img.isVideo) continue;
       pushUnique({ ...img, source: 'server', date: img.date || 0 });
     }
   }
 
-  // 3) 只读兼容历史遗留浏览器 IndexedDB (chatu8_gallery -> tupianhuancun)
-  const metadata = await getIdbMetadata();
+  // 4) 绘梦主浏览器 IndexedDB (drawing_dreams_gallery -> tupianhuancun)
   const dbEntry = metadata[md5Key];
   if (dbEntry && Array.isArray(dbEntry.images)) {
-    if (images.length === 0) {
-      preferredIndex = dbEntry.index ?? preferredIndex;
+    if (!hasPrimaryIndex && Number.isInteger(dbEntry.index)) {
+      preferredIndex = dbEntry.index;
     }
     for (const img of dbEntry.images) {
       if (img.isVideo) continue;
@@ -1018,7 +1196,14 @@ export async function getMergedImagesByMd5(md5Key) {
     md5: md5Key,
     images,
     currentIndex: preferredIndex,
-    rawTag: hmServer?.rawTag || dbEntry?.rawTag || dbEntry?.change || legacyServer?.change || '',
+    rawTag:
+      hmServer?.rawTag ||
+      dbEntry?.rawTag ||
+      dbEntry?.change ||
+      legacyDbEntry?.rawTag ||
+      legacyDbEntry?.change ||
+      legacyServer?.change ||
+      '',
   };
 }
 
@@ -1045,17 +1230,34 @@ export async function resolveImageDataUrl(imageEntry, preferThumbnail = false) {
     }
   }
 
-  const inflightKey = `${lookupId}:${useBlob ? 'b' : 'd'}`;
+  const inflightKey = `${imageEntry.source || 'db'}:${lookupId}:${useBlob ? 'b' : 'd'}`;
   if (inflightUrlReads.has(inflightKey)) {
     return inflightUrlReads.get(inflightKey);
   }
 
+  const readRecordById = async (targetId) => {
+    if (imageEntry.source === 'legacy-db') {
+      const legacyRec = await legacyIdbGet(targetId);
+      if (legacyRec && legacyRec.data) return legacyRec;
+      if (await hasExistingGalleryIdb()) {
+        return idbGet(targetId);
+      }
+      return null;
+    }
+    const primaryRec = (await hasExistingGalleryIdb()) ? await idbGet(targetId) : null;
+    if (primaryRec && primaryRec.data) return primaryRec;
+    if (await hasExistingLegacyGalleryIdb()) {
+      return legacyIdbGet(targetId);
+    }
+    return null;
+  };
+
   const readPromise = (async () => {
     try {
-      let rec = await idbGet(lookupId);
+      let rec = await readRecordById(lookupId);
       let resolvedId = lookupId;
       if (!rec && preferThumbnail && imageEntry.uuid && imageEntry.uuid !== lookupId) {
-        rec = await idbGet(imageEntry.uuid);
+        rec = await readRecordById(imageEntry.uuid);
         resolvedId = imageEntry.uuid;
       }
       if (!rec || !rec.data) return null;
@@ -1095,13 +1297,17 @@ export function prewarmImageEntry(imageEntry) {
 }
 
 /**
- * 后台异步持久化某槽位当前页码（防抖写入，绝不阻塞翻页交互）
+ * 后台异步持久化某槽位当前页码（防抖写入主库/服务端；旧库仅更新内存会话索引，保持只读不落盘）
  */
 export function persistActiveImageIndex(rawTagOrMd5, clampedIndex) {
   const md5Key =
     rawTagOrMd5.length === 32 && /^[a-f0-9]{32}$/.test(rawTagOrMd5)
       ? rawTagOrMd5
       : computeTagMd5(rawTagOrMd5);
+
+  if (legacyIdbMetadataCache && legacyIdbMetadataCache[md5Key]) {
+    legacyIdbMetadataCache[md5Key].index = clampedIndex;
+  }
 
   if (idbMetadataCache && idbMetadataCache[md5Key]) {
     idbMetadataCache[md5Key].index = clampedIndex;
@@ -1152,9 +1358,14 @@ async function getTagFingerprintMap() {
       }
     }
   };
-  const [metadata, hmServer] = await Promise.all([getIdbMetadata(), ensureHuimengServerStorage()]);
+  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+    getIdbMetadata(),
+    getLegacyIdbMetadata(),
+    ensureHuimengServerStorage(),
+  ]);
   indexBucket(hmServer);
   indexBucket(metadata);
+  indexBucket(legacyMetadata);
   indexBucket(getLegacyServerStorage());
   tagFingerprintMap = map;
   return map;
@@ -1177,12 +1388,17 @@ export async function findCachedImageForTag(rawContent, normalizedTag = '') {
   }
 
   // 2) 全内存检查常见旧版 MD5 变体（零额外 I/O）
-  const [metadata, hmServer] = await Promise.all([getIdbMetadata(), ensureHuimengServerStorage()]);
+  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+    getIdbMetadata(),
+    getLegacyIdbMetadata(),
+    ensureHuimengServerStorage(),
+  ]);
   const legacyServer = getLegacyServerStorage();
   const hasMd5Bucket = (k) =>
     Boolean(
       (hmServer[k]?.images && hmServer[k].images.length > 0) ||
       (metadata[k]?.images && metadata[k].images.length > 0) ||
+      (legacyMetadata[k]?.images && legacyMetadata[k].images.length > 0) ||
       (legacyServer[k]?.images && legacyServer[k].images.length > 0)
     );
 
@@ -1272,6 +1488,9 @@ export async function setActiveImageIndex(rawTagOrMd5, nextIndex, { deferPersist
   if (deferPersist) {
     persistActiveImageIndex(md5Key, clamped);
   } else {
+    if (legacyIdbMetadataCache && legacyIdbMetadataCache[md5Key]) {
+      legacyIdbMetadataCache[md5Key].index = clamped;
+    }
     const metadata = await getIdbMetadata();
     if (metadata[md5Key]) {
       metadata[md5Key].index = clamped;
@@ -1351,15 +1570,15 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
     characterName: genParams?.characterName || curCharName || '',
   };
 
-  // 若用户选择「存到酒馆服务端」：写入 user/images/<角色名或huimeng_gallery>/ + 外置 gallery_index（零 settings.json 膨胀）
+  // 若用户选择「存到酒馆服务端」：写入 user/images/<角色名或drawing_dreams_gallery>/ + 外置 gallery_index（零 settings.json 膨胀）
   if (cfg.storage.target === 'server') {
     try {
-      const folder = curCharName || HUIMENG_GALLERY_FALLBACK_FOLDER;
+      const folder = curCharName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
       const mainUp = await uploadServerFile({
         base64: base64Body,
         format,
         folder,
-        filename: `huimeng_${md5Key.slice(0, 8)}_${now}`,
+        filename: `drawing_dreams_${md5Key.slice(0, 8)}_${now}`,
       });
       const imagePath = mainUp.path;
 
@@ -1370,7 +1589,7 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
             base64: uint8ToBase64(thumbBytes),
             format: 'jpeg',
             folder,
-            filename: `thumb_huimeng_${md5Key.slice(0, 8)}_${now}`,
+            filename: `thumb_drawing_dreams_${md5Key.slice(0, 8)}_${now}`,
           });
           thumbnailPath = thumbUp.path;
         } catch {
@@ -1422,7 +1641,7 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
     }
   }
 
-  // 用户选择「存到浏览器」（或纯离线无后端预览环境回退）：存到浏览器 IndexedDB chatu8_gallery
+  // 用户选择「存到浏览器」（或纯离线无后端预览环境回退）：存到主浏览器 IndexedDB drawing_dreams_gallery
   await idbPut({ id: uuid, data: imageBytes.buffer });
   if (thumbBytes) {
     await idbPut({ id: thumbnailUUID, data: thumbBytes.buffer });
@@ -1514,9 +1733,14 @@ export async function listAllCachedImages() {
     }
   };
 
-  const [metadata, hmServer] = await Promise.all([getIdbMetadata(), ensureHuimengServerStorage()]);
+  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+    getIdbMetadata(),
+    getLegacyIdbMetadata(),
+    ensureHuimengServerStorage(),
+  ]);
   collect(hmServer, 'server');
   collect(metadata, 'db');
+  collect(legacyMetadata, 'legacy-db');
   collect(getLegacyServerStorage(), 'legacy-server');
 
   items.sort((a, b) => (b.date || 0) - (a.date || 0));
@@ -1527,6 +1751,8 @@ export async function getStorageStats() {
   const items = await listAllCachedImages();
   let totalBytes = 0;
   let dbCount = 0;
+  let primaryDbCount = 0;
+  let legacyDbCount = 0;
   let dbBytes = 0;
   let serverCount = 0;
   let serverBytes = 0;
@@ -1537,6 +1763,11 @@ export async function getStorageStats() {
     totalBytes += b;
     if (item.source === 'db') {
       dbCount++;
+      primaryDbCount++;
+      dbBytes += b;
+    } else if (item.source === 'legacy-db') {
+      dbCount++;
+      legacyDbCount++;
       dbBytes += b;
     } else if (item.source === 'server') {
       serverCount++;
@@ -1550,6 +1781,8 @@ export async function getStorageStats() {
   return {
     totalCount: items.length,
     dbCount,
+    primaryDbCount,
+    legacyDbCount,
     dbBytes,
     serverCount,
     serverBytes,
@@ -1615,6 +1848,58 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
           group.index = group.images.length - 1;
         }
         await setIdbMetadata(metadata);
+        return { deleted: true, undoRecord };
+      }
+    }
+    return { deleted: false, undoRecord: null };
+  }
+
+  if (item.source === 'legacy-db') {
+    const legacyMetadata = await getLegacyIdbMetadata();
+    const group = legacyMetadata[item.md5];
+    if (group && Array.isArray(group.images)) {
+      const idx = group.images.findIndex((x) => x.uuid === item.uuid);
+      if (idx !== -1) {
+        const removed = group.images[idx];
+        let undoRecord = null;
+        if (captureUndo) {
+          const fullRec = removed.uuid ? await legacyIdbGet(removed.uuid).catch(() => null) : null;
+          const thumbRec = removed.thumbnail_uuid ? await legacyIdbGet(removed.thumbnail_uuid).catch(() => null) : null;
+          const fullBytes = fullRec?.data
+            ? new Uint8Array(fullRec.data instanceof Uint8Array ? fullRec.data : new Uint8Array(fullRec.data))
+            : null;
+          const thumbBytes = thumbRec?.data
+            ? new Uint8Array(thumbRec.data instanceof Uint8Array ? thumbRec.data : new Uint8Array(thumbRec.data))
+            : null;
+          if (fullBytes) {
+            undoRecord = {
+              source: 'legacy-db',
+              md5: item.md5,
+              rawTag: group.rawTag || group.change || removed.genParams?.rawTag || '',
+              originalIndex: idx,
+              prevGroupIndex: Number.isInteger(group.index) ? group.index : 0,
+              entry: JSON.parse(JSON.stringify(removed)),
+              fullBytes,
+              thumbBytes,
+            };
+          }
+        }
+
+        group.images.splice(idx, 1);
+        if (removed.uuid) {
+          revokeCachedBlobUrl(removed.uuid);
+          await legacyIdbDelete(removed.uuid);
+        }
+        if (removed.thumbnail_uuid) {
+          revokeCachedBlobUrl(removed.thumbnail_uuid);
+          await legacyIdbDelete(removed.thumbnail_uuid);
+        }
+        if (group.images.length === 0) {
+          delete legacyMetadata[item.md5];
+        } else if (group.index >= group.images.length) {
+          group.index = group.images.length - 1;
+        }
+        await setLegacyIdbMetadata(legacyMetadata);
         return { deleted: true, undoRecord };
       }
     }
@@ -1687,27 +1972,30 @@ export async function restoreDeletedImages(undoRecords) {
   }
 
   const ordered = [...undoRecords].reverse();
-  const dbRecords = ordered.filter((r) => r && r.source === 'db' && r.fullBytes && r.entry);
+  const dbRecords = ordered.filter((r) => r && (r.source === 'db' || r.source === 'legacy-db') && r.fullBytes && r.entry);
   const serverRecords = ordered.filter((r) => r && r.source === 'server' && r.fullBytes && r.entry);
 
   let restoredCount = 0;
+  let serverRestoredCount = 0;
+  let dbFallbackRestoredCount = 0;
   const md5Set = new Set();
 
-  // 无论原记录是浏览器 db 还是 server，撤销恢复一律优先回写到酒馆正常存储空间
+  // 无论原记录是浏览器 db / legacy-db 还是 server，撤销恢复优先回写到酒馆正常存储空间；若离线则回退写入主库 drawing_dreams_gallery
   const allToRestore = [...dbRecords, ...serverRecords];
   if (allToRestore.length > 0) {
     const hmServer = await ensureHuimengServerStorage();
+    let primaryMeta = null;
     for (const rec of allToRestore) {
       const entry = JSON.parse(JSON.stringify(rec.entry));
       const format = entry.format || 'png';
       const ts = entry.date || Date.now();
-      const folder = rec.charName || entry.genParams?.characterName || HUIMENG_GALLERY_FALLBACK_FOLDER;
+      const folder = rec.charName || entry.genParams?.characterName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
       try {
         const up = await uploadServerFile({
           base64: uint8ToBase64(rec.fullBytes),
           format,
           folder,
-          filename: `huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
+          filename: `drawing_dreams_${rec.md5.slice(0, 8)}_${ts}_restored`,
         });
         entry.path = up.path;
         delete entry.originalUrl;
@@ -1718,7 +2006,7 @@ export async function restoreDeletedImages(undoRecords) {
               base64: uint8ToBase64(rec.thumbBytes),
               format: 'jpeg',
               folder,
-              filename: `thumb_huimeng_${rec.md5.slice(0, 8)}_${ts}_restored`,
+              filename: `thumb_drawing_dreams_${rec.md5.slice(0, 8)}_${ts}_restored`,
             });
             entry.thumbnail_path = thumbUp.path;
           } catch {
@@ -1738,14 +2026,48 @@ export async function restoreDeletedImages(undoRecords) {
         group.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, group.images.length - 1));
         if (!group.rawTag && rec.rawTag) group.rawTag = rec.rawTag;
         restoredCount++;
+        serverRestoredCount++;
         md5Set.add(rec.md5);
       } catch {
-        // 单张恢复失败继续下一张
+        // 离线或无服务端上传环境时，回退恢复至主浏览器库 drawing_dreams_gallery
+        if (rec.source === 'db' || rec.source === 'legacy-db') {
+          try {
+            const uuid = entry.uuid || generateUUID();
+            entry.uuid = uuid;
+            await idbPut({ id: uuid, data: rec.fullBytes.buffer.slice(rec.fullBytes.byteOffset, rec.fullBytes.byteOffset + rec.fullBytes.byteLength) });
+            if (rec.thumbBytes && entry.thumbnail_uuid) {
+              await idbPut({
+                id: entry.thumbnail_uuid,
+                data: rec.thumbBytes.buffer.slice(rec.thumbBytes.byteOffset, rec.thumbBytes.byteOffset + rec.thumbBytes.byteLength),
+              });
+            }
+            if (!primaryMeta) primaryMeta = await getIdbMetadata();
+            if (!primaryMeta[rec.md5]) {
+              primaryMeta[rec.md5] = { images: [], index: 0, change: '', video: '', activeMode: '', rawTag: rec.rawTag || '' };
+            }
+            const g = primaryMeta[rec.md5];
+            if (!Array.isArray(g.images)) g.images = [];
+            if (!g.images.some((x) => x.uuid === entry.uuid)) {
+              const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, g.images.length));
+              g.images.splice(insertAt, 0, entry);
+            }
+            g.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, g.images.length - 1));
+            if (!g.rawTag && rec.rawTag) g.rawTag = rec.rawTag;
+            restoredCount++;
+            dbFallbackRestoredCount++;
+            md5Set.add(rec.md5);
+          } catch {
+            // ignore single item failure
+          }
+        }
       }
     }
-    if (restoredCount > 0) {
+    if (serverRestoredCount > 0) {
       invalidateTagFingerprintIndex();
       await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+    }
+    if (dbFallbackRestoredCount > 0 && primaryMeta) {
+      await setIdbMetadata(primaryMeta);
     }
   }
 
@@ -1753,13 +2075,13 @@ export async function restoreDeletedImages(undoRecords) {
 }
 
 /**
- * 按天数清理缓存（days=0 表示清理全部绘梦/浏览器图片缓存，不动旧版服务端索引）
+ * 按天数清理缓存（days=0 表示清理全部绘梦主浏览器库与酒馆缓存图，不动旧版 st-chatu8 数据）
  */
 export async function pruneCacheOlderThanDays(days) {
   const cutoff = days <= 0 ? Infinity : Date.now() - days * 24 * 60 * 60 * 1000;
   let removedCount = 0;
 
-  // 1) 清理遗留 IndexedDB
+  // 1) 清理绘梦主浏览器 IndexedDB (drawing_dreams_gallery)
   const metadata = await getIdbMetadata();
   let dbDirty = false;
   for (const md5Key of Object.keys(metadata)) {
@@ -1827,22 +2149,32 @@ export async function pruneCacheOlderThanDays(days) {
 }
 
 /**
- * 一键将历史遗留在浏览器缓存（IndexedDB chatu8_gallery）中的插图完整迁移至酒馆正常存储空间（user/images/）
+ * 一键将保存在浏览器缓存（drawing_dreams_gallery 及已存在的历史旧库 chatu8_gallery）中的插图完整迁移至酒馆正常存储空间（user/images/）
  * - 严格保留完全相同的 MD5 键、日期、提示词与版本顺序，旧聊天 100% 无缝继续显示
- * - 上传校验成功后清理浏览器 IndexedDB 对应二进制块，彻底释放浏览器缓存占用（不动词库 vocabularies/tags 等其他表）
+ * - 上传校验成功后按需清理对应浏览器 IndexedDB 二进制块，释放浏览器缓存占用（不动旧库 vocabularies/tags 等其他表）
  */
 export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBrowserCache = true } = {}) {
-  const metadata = await getIdbMetadata(true);
-  const hmServer = await ensureHuimengServerStorage();
+  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+    getIdbMetadata(true),
+    getLegacyIdbMetadata(true),
+    ensureHuimengServerStorage(),
+  ]);
   const ctx = getStContext();
-  const fallbackChar = (ctx.currentCharacterName ? ctx.currentCharacterName() : '') || HUIMENG_GALLERY_FALLBACK_FOLDER;
+  const fallbackChar = (ctx.currentCharacterName ? ctx.currentCharacterName() : '') || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
 
   const jobs = [];
   for (const [md5Key, group] of Object.entries(metadata)) {
     if (!group || !Array.isArray(group.images) || group.images.length === 0) continue;
     for (const img of group.images) {
       if (!img || img.isVideo || !img.uuid) continue;
-      jobs.push({ md5Key, group, img });
+      jobs.push({ dbSource: 'db', md5Key, group, img });
+    }
+  }
+  for (const [md5Key, group] of Object.entries(legacyMetadata)) {
+    if (!group || !Array.isArray(group.images) || group.images.length === 0) continue;
+    for (const img of group.images) {
+      if (!img || img.isVideo || !img.uuid) continue;
+      jobs.push({ dbSource: 'legacy-db', md5Key, group, img });
     }
   }
 
@@ -1853,12 +2185,20 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
   let migratedCount = 0;
   let skippedCount = 0;
   let freedBytes = 0;
-  let idbChanged = false;
+  let primaryIdbChanged = false;
+  let legacyIdbChanged = false;
   let serverChanged = false;
-  const migratedUuidsByMd5 = new Map();
+  const migratedPrimaryByMd5 = new Map();
+  const migratedLegacyByMd5 = new Map();
+
+  const markMigrated = (dbSource, md5Key, uuid) => {
+    const targetMap = dbSource === 'legacy-db' ? migratedLegacyByMd5 : migratedPrimaryByMd5;
+    if (!targetMap.has(md5Key)) targetMap.set(md5Key, new Set());
+    targetMap.get(md5Key).add(uuid);
+  };
 
   for (let i = 0; i < jobs.length; i++) {
-    const { md5Key, group, img } = jobs[i];
+    const { dbSource, md5Key, group, img } = jobs[i];
     if (typeof onProgress === 'function') {
       try {
         onProgress({ current: i + 1, total: jobs.length });
@@ -1869,12 +2209,12 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
 
     const alreadyInServer = hmServer[md5Key]?.images?.some((x) => x && x.uuid === img.uuid && x.path);
     if (alreadyInServer) {
-      if (!migratedUuidsByMd5.has(md5Key)) migratedUuidsByMd5.set(md5Key, new Set());
-      migratedUuidsByMd5.get(md5Key).add(img.uuid);
+      markMigrated(dbSource, md5Key, img.uuid);
       continue;
     }
 
-    const fullRec = await idbGet(img.uuid).catch(() => null);
+    const readFn = dbSource === 'legacy-db' ? legacyIdbGet : idbGet;
+    const fullRec = await readFn(img.uuid).catch(() => null);
     if (!fullRec || !fullRec.data) {
       skippedCount++;
       continue;
@@ -1892,13 +2232,13 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
         base64: uint8ToBase64(fullBytes),
         format,
         folder,
-        filename: `huimeng_${md5Key.slice(0, 8)}_${ts}_mig_${i}`,
+        filename: `drawing_dreams_${md5Key.slice(0, 8)}_${ts}_mig_${i}`,
       });
 
       let thumbnailPath = null;
       let thumbByteLen = 0;
       if (img.thumbnail_uuid) {
-        const thumbRec = await idbGet(img.thumbnail_uuid).catch(() => null);
+        const thumbRec = await readFn(img.thumbnail_uuid).catch(() => null);
         if (thumbRec?.data) {
           const thumbBytes = thumbRec.data instanceof Uint8Array ? thumbRec.data : new Uint8Array(thumbRec.data);
           thumbByteLen = thumbBytes.byteLength;
@@ -1907,7 +2247,7 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
               base64: uint8ToBase64(thumbBytes),
               format: 'jpeg',
               folder,
-              filename: `thumb_huimeng_${md5Key.slice(0, 8)}_${ts}_mig_${i}`,
+              filename: `thumb_drawing_dreams_${md5Key.slice(0, 8)}_${ts}_mig_${i}`,
             });
             thumbnailPath = thumbUp.path;
           } catch {
@@ -1944,8 +2284,7 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
         if (!hmServer[md5Key].rawTag && rawTag) hmServer[md5Key].rawTag = rawTag;
       }
 
-      if (!migratedUuidsByMd5.has(md5Key)) migratedUuidsByMd5.set(md5Key, new Set());
-      migratedUuidsByMd5.get(md5Key).add(img.uuid);
+      markMigrated(dbSource, md5Key, img.uuid);
       migratedCount++;
       freedBytes += fullBytes.byteLength + thumbByteLen;
       serverChanged = true;
@@ -1959,33 +2298,65 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
     await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
   }
 
-  if (cleanBrowserCache && migratedUuidsByMd5.size > 0) {
-    for (const [md5Key, uuidSet] of migratedUuidsByMd5.entries()) {
-      const group = metadata[md5Key];
-      if (!group || !Array.isArray(group.images)) continue;
-      const kept = [];
-      for (const img of group.images) {
-        if (img && img.uuid && uuidSet.has(img.uuid)) {
-          revokeCachedBlobUrl(img.uuid);
-          await idbDelete(img.uuid).catch(() => {});
-          if (img.thumbnail_uuid) {
-            revokeCachedBlobUrl(img.thumbnail_uuid);
-            await idbDelete(img.thumbnail_uuid).catch(() => {});
+  if (cleanBrowserCache) {
+    if (migratedPrimaryByMd5.size > 0) {
+      for (const [md5Key, uuidSet] of migratedPrimaryByMd5.entries()) {
+        const group = metadata[md5Key];
+        if (!group || !Array.isArray(group.images)) continue;
+        const kept = [];
+        for (const img of group.images) {
+          if (img && img.uuid && uuidSet.has(img.uuid)) {
+            revokeCachedBlobUrl(img.uuid);
+            await idbDelete(img.uuid).catch(() => {});
+            if (img.thumbnail_uuid) {
+              revokeCachedBlobUrl(img.thumbnail_uuid);
+              await idbDelete(img.thumbnail_uuid).catch(() => {});
+            }
+            primaryIdbChanged = true;
+          } else {
+            kept.push(img);
           }
-          idbChanged = true;
+        }
+        if (kept.length === 0) {
+          delete metadata[md5Key];
         } else {
-          kept.push(img);
+          group.images = kept;
+          if (group.index >= kept.length) group.index = Math.max(0, kept.length - 1);
         }
       }
-      if (kept.length === 0) {
-        delete metadata[md5Key];
-      } else {
-        group.images = kept;
-        if (group.index >= kept.length) group.index = Math.max(0, kept.length - 1);
+      if (primaryIdbChanged) {
+        await setIdbMetadata(metadata);
       }
     }
-    if (idbChanged) {
-      await setIdbMetadata(metadata);
+
+    if (migratedLegacyByMd5.size > 0) {
+      for (const [md5Key, uuidSet] of migratedLegacyByMd5.entries()) {
+        const group = legacyMetadata[md5Key];
+        if (!group || !Array.isArray(group.images)) continue;
+        const kept = [];
+        for (const img of group.images) {
+          if (img && img.uuid && uuidSet.has(img.uuid)) {
+            revokeCachedBlobUrl(img.uuid);
+            await legacyIdbDelete(img.uuid).catch(() => {});
+            if (img.thumbnail_uuid) {
+              revokeCachedBlobUrl(img.thumbnail_uuid);
+              await legacyIdbDelete(img.thumbnail_uuid).catch(() => {});
+            }
+            legacyIdbChanged = true;
+          } else {
+            kept.push(img);
+          }
+        }
+        if (kept.length === 0) {
+          delete legacyMetadata[md5Key];
+        } else {
+          group.images = kept;
+          if (group.index >= kept.length) group.index = Math.max(0, kept.length - 1);
+        }
+      }
+      if (legacyIdbChanged) {
+        await setLegacyIdbMetadata(legacyMetadata);
+      }
     }
   }
 

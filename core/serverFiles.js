@@ -9,10 +9,17 @@
 import { getStContext } from './stBridge.js';
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
 
-export const HUIMENG_DATA_FOLDER = 'huimeng_data';
-export const HUIMENG_CONFIG_FOLDER = 'huimeng_config';
+export const DRAWING_DREAMS_DATA_FOLDER = 'drawing_dreams_data';
+export const DRAWING_DREAMS_CONFIG_FOLDER = 'drawing_dreams_config';
+export const LEGACY_HUIMENG_DATA_FOLDER = 'huimeng_data';
+export const LEGACY_HUIMENG_CONFIG_FOLDER = 'huimeng_config';
 
-const FALLBACK_MANIFEST_PREFIX = 'huimeng_srv_manifest_v1_';
+// 兼容别名（指向新目录常量，防止外部引用报错）
+export const HUIMENG_DATA_FOLDER = DRAWING_DREAMS_DATA_FOLDER;
+export const HUIMENG_CONFIG_FOLDER = DRAWING_DREAMS_CONFIG_FOLDER;
+
+const FALLBACK_MANIFEST_PREFIX = 'drawing_dreams_srv_manifest_v1_';
+const LEGACY_FALLBACK_MANIFEST_PREFIX = 'huimeng_srv_manifest_v1_';
 
 /**
  * 规范化为浏览器可直接 fetch / <img src> 访问的 URL（确保以 / 开头，保留 data:/blob:/http(s):）
@@ -55,7 +62,7 @@ export function sanitizeUploadFilename(name, fallback = 'hm_file') {
 export async function uploadServerFile({
   base64,
   format = 'png',
-  folder = HUIMENG_CONFIG_FOLDER,
+  folder = DRAWING_DREAMS_CONFIG_FOLDER,
   filename = '',
 } = {}) {
   if (typeof fetch !== 'function') {
@@ -116,7 +123,7 @@ export async function uploadServerFile({
  */
 export async function uploadServerTextFile({
   text,
-  folder = HUIMENG_CONFIG_FOLDER,
+  folder = DRAWING_DREAMS_CONFIG_FOLDER,
   filename = '',
 } = {}) {
   const bytes = new TextEncoder().encode(String(text ?? ''));
@@ -231,7 +238,20 @@ export function registerManifestPathHooks({ getPath, setPath } = {}) {
 
 function getManifestCanonicalPath(name) {
   const safeName = sanitizeUploadFilename(name, 'manifest');
-  return `user/images/${HUIMENG_DATA_FOLDER}/${safeName}.png`;
+  return `user/images/${DRAWING_DREAMS_DATA_FOLDER}/${safeName}.png`;
+}
+
+function getLegacyManifestCanonicalPath(name) {
+  const safeName = sanitizeUploadFilename(name, 'manifest');
+  return `user/images/${LEGACY_HUIMENG_DATA_FOLDER}/${safeName}.png`;
+}
+
+function isDrawingDreamsDataPath(p) {
+  return typeof p === 'string' && p.includes(`/${DRAWING_DREAMS_DATA_FOLDER}/`);
+}
+
+function isLegacyHuimengDataPath(p) {
+  return typeof p === 'string' && p.includes(`/${LEGACY_HUIMENG_DATA_FOLDER}/`);
 }
 
 function getRecordedManifestPath(name) {
@@ -320,20 +340,32 @@ async function flushManifestNow(state) {
 
   const task = state.writeChain.then(async () => {
     const canonicalPath = getManifestCanonicalPath(state.name);
+    const legacyCanonicalPath = getLegacyManifestCanonicalPath(state.name);
+    const prevLastPath = state.lastPath;
     const recordedPath = getRecordedManifestPath(state.name);
-    const oldPaths = new Set([canonicalPath, state.lastPath, recordedPath].filter(Boolean));
-    for (const oldP of oldPaths) {
+    const sameFolderOldPaths = new Set(
+      [canonicalPath, prevLastPath, recordedPath].filter((p) => p && isDrawingDreamsDataPath(p))
+    );
+    for (const oldP of sameFolderOldPaths) {
       await deleteServerFile(oldP);
     }
     try {
       const res = await uploadServerTextFile({
         text: snapshotJson,
-        folder: HUIMENG_DATA_FOLDER,
+        folder: DRAWING_DREAMS_DATA_FOLDER,
         filename: state.name,
       });
       const actualPath = res.path || canonicalPath;
       state.lastPath = actualPath;
       recordManifestPath(state.name, actualPath);
+
+      // 上传成功后安全清理历史遗留的 huimeng_data 旧清单文件
+      const legacyOldPaths = new Set(
+        [legacyCanonicalPath, prevLastPath, recordedPath].filter((p) => p && isLegacyHuimengDataPath(p))
+      );
+      for (const oldLegacyP of legacyOldPaths) {
+        await deleteServerFile(oldLegacyP);
+      }
       return true;
     } catch (err) {
       // 仅在纯离线静态 HTML（无酒馆后端）时兜底，绝不污染酒馆 settings.json
@@ -341,6 +373,7 @@ async function flushManifestNow(state) {
       if (!ctx.isST && typeof localStorage !== 'undefined') {
         try {
           localStorage.setItem(`${FALLBACK_MANIFEST_PREFIX}${state.name}`, snapshotJson);
+          localStorage.removeItem(`${LEGACY_FALLBACK_MANIFEST_PREFIX}${state.name}`);
         } catch {
           // 忽略超限
         }
@@ -369,7 +402,9 @@ export function isServerManifestLoaded(name) {
 }
 
 /**
- * 从酒馆正常存储空间（user/images/huimeng_data/<name>.png）加载外置 JSON 清单
+ * 从酒馆正常存储空间（user/images/drawing_dreams_data/<name>.png）加载外置 JSON 清单
+ * - 当新路径尚未命中（或 recordedPath 仍指向旧的 user/images/huimeng_data/...）时，自动回退读取旧路径；
+ *   一旦从旧路径读出有效数据，立即迁入 user/images/drawing_dreams_data/<name>.png、更新 manifestPaths 并清理旧文件
  */
 export async function loadServerManifest(name, fallbackValue = {}, { forceReload = false } = {}) {
   const st = getOrCreateManifestState(name, fallbackValue);
@@ -380,13 +415,30 @@ export async function loadServerManifest(name, fallbackValue = {}, { forceReload
     try {
       await st.writeChain.catch(() => {});
       const canonicalPath = getManifestCanonicalPath(st.name);
+      const legacyCanonicalPath = getLegacyManifestCanonicalPath(st.name);
       const recordedPath = getRecordedManifestPath(st.name);
-      const tryPaths = Array.from(new Set([recordedPath, st.lastPath, canonicalPath].filter(Boolean)));
+
+      const newPaths = [
+        isDrawingDreamsDataPath(recordedPath) ? recordedPath : '',
+        isDrawingDreamsDataPath(st.lastPath) ? st.lastPath : '',
+        canonicalPath,
+      ].filter(Boolean);
+
+      const legacyPaths = [
+        isLegacyHuimengDataPath(recordedPath) ? recordedPath : '',
+        isLegacyHuimengDataPath(st.lastPath) ? st.lastPath : '',
+        legacyCanonicalPath,
+      ].filter(Boolean);
+
+      const tryPaths = Array.from(new Set([...newPaths, ...legacyPaths]));
       let parsed;
+      let hitPath = '';
       for (const candidatePath of tryPaths) {
         const rawText = await fetchServerText(candidatePath, { bustCache: true });
-        parsed = decodeManifestJson(rawText);
-        if (parsed !== undefined) {
+        const decoded = decodeManifestJson(rawText);
+        if (decoded !== undefined) {
+          parsed = decoded;
+          hitPath = candidatePath;
           st.lastPath = candidatePath;
           break;
         }
@@ -397,17 +449,67 @@ export async function loadServerManifest(name, fallbackValue = {}, { forceReload
         if (!ctx.isST && typeof localStorage !== 'undefined') {
           const localRaw = localStorage.getItem(`${FALLBACK_MANIFEST_PREFIX}${st.name}`);
           parsed = decodeManifestJson(localRaw);
+          if (parsed === undefined) {
+            const legacyLocalRaw = localStorage.getItem(`${LEGACY_FALLBACK_MANIFEST_PREFIX}${st.name}`);
+            parsed = decodeManifestJson(legacyLocalRaw);
+            if (parsed !== undefined) {
+              try {
+                localStorage.setItem(`${FALLBACK_MANIFEST_PREFIX}${st.name}`, JSON.stringify(parsed));
+                localStorage.removeItem(`${LEGACY_FALLBACK_MANIFEST_PREFIX}${st.name}`);
+              } catch {
+                // 忽略超限
+              }
+            }
+          }
         }
       }
 
+      let validPayload = false;
       if (parsed !== undefined && parsed !== null) {
         const expectArray = Array.isArray(fallbackValue);
         if (expectArray && Array.isArray(parsed)) {
           st.data = parsed;
+          validPayload = true;
         } else if (!expectArray && typeof parsed === 'object' && !Array.isArray(parsed)) {
           st.data = parsed;
+          validPayload = true;
         }
       }
+
+      // 若从旧目录 user/images/huimeng_data/... 读出有效清单数据，立即自动搬家至新目录并清理旧文件
+      if (validPayload && hitPath && isLegacyHuimengDataPath(hitPath)) {
+        try {
+          await deleteServerFile(canonicalPath);
+          const migrated = await uploadServerTextFile({
+            text: JSON.stringify(st.data),
+            folder: DRAWING_DREAMS_DATA_FOLDER,
+            filename: st.name,
+          });
+          const actualNewPath = migrated.path || canonicalPath;
+          st.lastPath = actualNewPath;
+          recordManifestPath(st.name, actualNewPath);
+          const legacyToClean = new Set(
+            [
+              hitPath,
+              legacyCanonicalPath,
+              isLegacyHuimengDataPath(recordedPath) ? recordedPath : '',
+            ].filter(Boolean)
+          );
+          for (const oldLegacyPath of legacyToClean) {
+            await deleteServerFile(oldLegacyPath);
+          }
+        } catch (migErr) {
+          console.warn(`[绘梦] 自动迁移清单 ${st.name} 至 ${DRAWING_DREAMS_DATA_FOLDER} 失败:`, migErr?.message || migErr);
+        }
+      } else if (validPayload && hitPath && isDrawingDreamsDataPath(hitPath) && isLegacyHuimengDataPath(recordedPath)) {
+        // 新目录已存在有效清单，但 manifestPaths 仍残留旧路径指针：修正指针并清理旧文件
+        recordManifestPath(st.name, hitPath);
+        await deleteServerFile(recordedPath);
+        if (recordedPath !== legacyCanonicalPath) {
+          await deleteServerFile(legacyCanonicalPath);
+        }
+      }
+
       st.loaded = true;
       return st.data;
     } finally {
