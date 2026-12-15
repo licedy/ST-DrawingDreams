@@ -21,6 +21,24 @@ export const HUIMENG_CONFIG_FOLDER = DRAWING_DREAMS_CONFIG_FOLDER;
 const FALLBACK_MANIFEST_PREFIX = 'drawing_dreams_srv_manifest_v1_';
 const LEGACY_FALLBACK_MANIFEST_PREFIX = 'huimeng_srv_manifest_v1_';
 
+// 记录本会话内已确认存在 / 已确认不存在（或已删除）的服务端相对路径，彻底杜绝向 /api/images/delete 发送不存在的文件路径触发 TauriTavern 后端报错弹窗
+const knownExistingServerPaths = new Set();
+const knownMissingServerPaths = new Set();
+
+function markServerPathExists(rawPath) {
+  const p = normalizeDeletePath(rawPath);
+  if (!p || !p.startsWith('user/images/')) return;
+  knownExistingServerPaths.add(p);
+  knownMissingServerPaths.delete(p);
+}
+
+function markServerPathMissing(rawPath) {
+  const p = normalizeDeletePath(rawPath);
+  if (!p || !p.startsWith('user/images/')) return;
+  knownExistingServerPaths.delete(p);
+  knownMissingServerPaths.add(p);
+}
+
 /**
  * 规范化为浏览器可直接 fetch / <img src> 访问的 URL（确保以 / 开头，保留 data:/blob:/http(s):）
  */
@@ -112,8 +130,11 @@ export async function uploadServerFile({
     throw new Error('酒馆存储接口未返回文件路径');
   }
 
+  const normalizedSavedPath = normalizeDeletePath(savedPath);
+  markServerPathExists(normalizedSavedPath);
+
   return {
-    path: normalizeDeletePath(savedPath),
+    path: normalizedSavedPath,
     url: normalizeServerUrl(savedPath),
   };
 }
@@ -137,7 +158,42 @@ export async function uploadServerTextFile({
 }
 
 /**
- * 从酒馆正常存储空间删除文件（严格保护旧版 st-chatu8 目录，绝不误删）
+ * 轻量探测酒馆静态目录 user/images/... 下文件是否真实存在（拿到响应头即关闭流，零大图下载流量，也不会触发 /api/* 后端报错弹窗）
+ */
+export async function serverFileExists(rawPath) {
+  const cleanPath = normalizeDeletePath(rawPath);
+  if (!cleanPath || !cleanPath.startsWith('user/images/')) return false;
+  if (knownMissingServerPaths.has(cleanPath)) return false;
+  if (knownExistingServerPaths.has(cleanPath)) return true;
+  if (typeof fetch !== 'function') return false;
+
+  const baseUrl = normalizeServerUrl(cleanPath);
+  const url = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}t=${Date.now()}`;
+  try {
+    const ctx = getStContext();
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: ctx.getRequestHeaders(),
+      cache: 'no-store',
+    });
+    if (resp.body && typeof resp.body.cancel === 'function') {
+      resp.body.cancel().catch(() => {});
+    }
+    if (resp.ok) {
+      markServerPathExists(cleanPath);
+      return true;
+    }
+    if (resp.status === 404 || resp.status === 410) {
+      markServerPathMissing(cleanPath);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从酒馆正常存储空间删除文件（严格保护旧版 st-chatu8 目录，且仅在文件确实存在时才调用 /api/images/delete，彻底杜绝 File not found 报错弹窗）
  */
 export async function deleteServerFile(rawPath) {
   const delPath = normalizeDeletePath(rawPath);
@@ -147,6 +203,13 @@ export async function deleteServerFile(rawPath) {
     return false;
   }
   if (typeof fetch !== 'function') return false;
+  if (knownMissingServerPaths.has(delPath)) return false;
+
+  // 若当前会话尚未确认该文件存在，先静默探测文件是否存在；不存在则直接跳过，避免触发 TauriTavern 后端错误 Toast
+  if (!knownExistingServerPaths.has(delPath)) {
+    const exists = await serverFileExists(delPath);
+    if (!exists) return false;
+  }
 
   try {
     const ctx = getStContext();
@@ -155,6 +218,7 @@ export async function deleteServerFile(rawPath) {
       headers: ctx.getRequestHeaders(),
       body: JSON.stringify({ path: delPath }),
     });
+    markServerPathMissing(delPath);
     return Boolean(resp.ok);
   } catch {
     return false;
@@ -180,7 +244,13 @@ export async function fetchServerText(rawPath, { bustCache = true } = {}) {
       headers: ctx.getRequestHeaders(),
       cache: 'no-store',
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      if (resp.status === 404 || resp.status === 410) {
+        markServerPathMissing(rawPath);
+      }
+      return null;
+    }
+    markServerPathExists(rawPath);
     return await resp.text();
   } catch {
     return null;
@@ -206,7 +276,13 @@ export async function fetchServerBytes(rawPath, { bustCache = false } = {}) {
       headers: ctx.getRequestHeaders(),
       cache: bustCache ? 'no-store' : 'default',
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      if (resp.status === 404 || resp.status === 410) {
+        markServerPathMissing(rawPath);
+      }
+      return null;
+    }
+    markServerPathExists(rawPath);
     return new Uint8Array(await resp.arrayBuffer());
   } catch {
     return null;
@@ -303,7 +379,7 @@ function getOrCreateManifestState(name, fallbackValue) {
       loaded: false,
       loadPromise: null,
       data: cloneDefault(fallbackValue),
-      lastPath: getManifestCanonicalPath(key),
+      lastPath: '',
       dirty: false,
       timer: null,
       writeChain: Promise.resolve(),
@@ -340,31 +416,29 @@ async function flushManifestNow(state) {
 
   const task = state.writeChain.then(async () => {
     const canonicalPath = getManifestCanonicalPath(state.name);
-    const legacyCanonicalPath = getLegacyManifestCanonicalPath(state.name);
     const prevLastPath = state.lastPath;
     const recordedPath = getRecordedManifestPath(state.name);
-    const sameFolderOldPaths = new Set(
-      [canonicalPath, prevLastPath, recordedPath].filter((p) => p && isDrawingDreamsDataPath(p))
-    );
-    for (const oldP of sameFolderOldPaths) {
-      await deleteServerFile(oldP);
-    }
     try {
       const res = await uploadServerTextFile({
         text: snapshotJson,
         folder: DRAWING_DREAMS_DATA_FOLDER,
         filename: state.name,
       });
-      const actualPath = res.path || canonicalPath;
+      const actualPath = normalizeDeletePath(res.path || canonicalPath);
       state.lastPath = actualPath;
       recordManifestPath(state.name, actualPath);
 
-      // 上传成功后安全清理历史遗留的 huimeng_data 旧清单文件
-      const legacyOldPaths = new Set(
-        [legacyCanonicalPath, prevLastPath, recordedPath].filter((p) => p && isLegacyHuimengDataPath(p))
+      // 仅清理与本次实际落盘路径不同的历史旧路径（同名覆盖原地更新时零 delete 请求，既更快又彻底杜绝误触发后端删除报错）
+      const stalePathsToClean = new Set(
+        [prevLastPath, recordedPath].filter(
+          (p) =>
+            p &&
+            normalizeDeletePath(p) !== actualPath &&
+            (isDrawingDreamsDataPath(p) || isLegacyHuimengDataPath(p))
+        )
       );
-      for (const oldLegacyP of legacyOldPaths) {
-        await deleteServerFile(oldLegacyP);
+      for (const staleP of stalePathsToClean) {
+        await deleteServerFile(staleP);
       }
       return true;
     } catch (err) {
@@ -476,10 +550,12 @@ export async function loadServerManifest(name, fallbackValue = {}, { forceReload
         }
       }
 
-      // 若从旧目录 user/images/huimeng_data/... 读出有效清单数据，立即自动搬家至新目录并清理旧文件
+      // 若从旧目录 user/images/huimeng_data/... 读出有效清单数据，立即自动搬家至新目录并清理已确认存在的旧文件
       if (validPayload && hitPath && isLegacyHuimengDataPath(hitPath)) {
         try {
-          await deleteServerFile(canonicalPath);
+          if (knownExistingServerPaths.has(canonicalPath)) {
+            await deleteServerFile(canonicalPath);
+          }
           const migrated = await uploadServerTextFile({
             text: JSON.stringify(st.data),
             folder: DRAWING_DREAMS_DATA_FOLDER,
@@ -491,7 +567,6 @@ export async function loadServerManifest(name, fallbackValue = {}, { forceReload
           const legacyToClean = new Set(
             [
               hitPath,
-              legacyCanonicalPath,
               isLegacyHuimengDataPath(recordedPath) ? recordedPath : '',
             ].filter(Boolean)
           );
@@ -502,12 +577,9 @@ export async function loadServerManifest(name, fallbackValue = {}, { forceReload
           console.warn(`[绘梦] 自动迁移清单 ${st.name} 至 ${DRAWING_DREAMS_DATA_FOLDER} 失败:`, migErr?.message || migErr);
         }
       } else if (validPayload && hitPath && isDrawingDreamsDataPath(hitPath) && isLegacyHuimengDataPath(recordedPath)) {
-        // 新目录已存在有效清单，但 manifestPaths 仍残留旧路径指针：修正指针并清理旧文件
+        // 新目录已存在有效清单，但 manifestPaths 仍残留旧路径指针：修正指针并按需清理确实存在的旧文件
         recordManifestPath(st.name, hitPath);
         await deleteServerFile(recordedPath);
-        if (recordedPath !== legacyCanonicalPath) {
-          await deleteServerFile(legacyCanonicalPath);
-        }
       }
 
       st.loaded = true;

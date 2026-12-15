@@ -548,18 +548,20 @@ export async function saveConfigImage(dataUrl, existingId = '') {
     const assetMap = getSyncedAssetPathsMap();
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
     const prevCandidates = [assetMap[id]?.path, registry[id]?.path].filter(Boolean);
-    for (const p of new Set(prevCandidates.filter(isDrawingDreamsConfigPath))) {
-      await deleteServerFile(p);
-    }
     const uploaded = await uploadServerFile({
       base64: cleanB64,
       format: mimeToExt(mime),
       folder: DRAWING_DREAMS_CONFIG_FOLDER,
       filename: id,
     });
-    // 上传新目录成功后，安全清理旧目录 /huimeng_config/ 下的历史遗留文件
-    for (const oldHmP of new Set(prevCandidates.filter(isLegacyHuimengConfigPath))) {
-      await deleteServerFile(oldHmP);
+    // 上传成功后，仅清理与新落盘路径不同的旧路径（例如格式变更或从 /huimeng_config/ 搬家）
+    for (const oldP of new Set(prevCandidates)) {
+      if (
+        oldP !== uploaded.path &&
+        (isDrawingDreamsConfigPath(oldP) || isLegacyHuimengConfigPath(oldP))
+      ) {
+        await deleteServerFile(oldP);
+      }
     }
     const entryMeta = {
       path: uploaded.path,
@@ -678,17 +680,19 @@ export async function saveConfigText(text, existingId = '') {
     const assetMap = getSyncedAssetPathsMap();
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
     const prevCandidates = [assetMap[id]?.path, registry[id]?.path].filter(Boolean);
-    for (const p of new Set(prevCandidates.filter(isDrawingDreamsConfigPath))) {
-      await deleteServerFile(p);
-    }
     const uploaded = await uploadServerTextFile({
       text: str,
       folder: DRAWING_DREAMS_CONFIG_FOLDER,
       filename: id,
     });
-    // 上传新目录成功后，安全清理旧目录 /huimeng_config/ 下的历史遗留文件
-    for (const oldHmP of new Set(prevCandidates.filter(isLegacyHuimengConfigPath))) {
-      await deleteServerFile(oldHmP);
+    // 上传成功后，仅清理与新落盘路径不同的旧路径（如旧目录 /huimeng_config/ 下的历史遗留文件）
+    for (const oldP of new Set(prevCandidates)) {
+      if (
+        oldP !== uploaded.path &&
+        (isDrawingDreamsConfigPath(oldP) || isLegacyHuimengConfigPath(oldP))
+      ) {
+        await deleteServerFile(oldP);
+      }
     }
     const entryMeta = {
       path: uploaded.path,
@@ -2653,14 +2657,10 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
         return true;
       }
 
-      const legacyHmPaths = [assetPath, regPath].filter(isLegacyHuimengConfigPath);
       const dataUrl = await getConfigImage(id, { autoMigrate: false }).catch(() => null);
       if (!dataUrl) return false;
       try {
         await saveConfigImage(dataUrl, id);
-        for (const oldP of new Set(legacyHmPaths)) {
-          await deleteServerFile(oldP);
-        }
         migratedCount++;
         cfgChanged = true;
         return true;
@@ -2701,14 +2701,10 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
         return true;
       }
 
-      const legacyHmPaths = [assetPath, regPath].filter(isLegacyHuimengConfigPath);
       const txt = await getConfigText(id, { autoMigrate: false }).catch(() => null);
       if (!txt) return false;
       try {
         await saveConfigText(txt, id);
-        for (const oldP of new Set(legacyHmPaths)) {
-          await deleteServerFile(oldP);
-        }
         migratedCount++;
         cfgChanged = true;
         return true;

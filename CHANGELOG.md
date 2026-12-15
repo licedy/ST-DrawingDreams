@@ -4,6 +4,14 @@
 
 ---
 
+## v0.4.1 — 2026-12-15
+
+- **修复翻页与重新生成时弹出 `Failed to delete user image: Entity not found: File not found` 后端错误提示**：
+  - 修复外置清单落盘（`flushManifestNow`）在完成 `huimeng_data` → `drawing_dreams_data` 迁移后，仍于每次保存页码与出图日志时重复请求删除已清理完毕的旧 `huimeng_data` 清单路径的问题。
+  - 为 `deleteServerFile` 新增会话级路径存在性追踪与静态存在性预检：若目标文件原本不存在或已被删除，直接静默跳过 `/api/images/delete` 请求，彻底消除 TauriTavern / SillyTavern 的 `File not found` 后端错误弹窗。
+
+---
+
 ## v0.4.0 — 2026-12-15
 
 - **正式定名 `ST-DrawingDreams` 与仓库正式版大幅瘦身**：

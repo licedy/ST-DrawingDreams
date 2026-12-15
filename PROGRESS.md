@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.0`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.1`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,8 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.1` 修复翻页与重新生成时触发 `File not found` 后端错误弹窗**：
+  - 移除 `flushManifestNow` 每次保存清单时对已迁移完毕的 `huimeng_data/<name>.png` 旧路径的无条件删除调用，并为 `deleteServerFile` 增加会话级路径存在性缓存与 `serverFileExists` 静态预检，确保绝不向 `/api/images/delete` 请求删除不存在的文件。
 - **`v0.4.0` 正式定名 `ST-DrawingDreams`、仓库瘦身与 `drawing_dreams` 全链路命名空间统一升级**：
   - **仓库正式版清理瘦身**：彻底移除 33MB 的 `/_legacy/` 历史参考归档目录、`server.js` 中的 `_legacy` 静态挂载与废弃 `/api/tab` 路由，以及 `/public/assets/aistudio/` 下的临时截图废文件（完整保留 `/public/assets/huimeng-worldbook-2.4.json` 世界书）；`manifest.json` 更新作者为 `licedy`、主页为 `https://github.com/licedy/ST-DrawingDreams`、版本升至 `0.4.0`，打包下载统一输出 `ST-DrawingDreams.zip`。
   - **配置命名空间无损自动迁移**：`EXTENSION_ID` 升级为 `'drawing_dreams'`；启动时自动检测并将旧版 `extension_settings['huimeng']` 完整深拷贝迁入 `extension_settings['drawing_dreams']` 后清理旧键并即时保存（预览台 `localStorage` 同步升级为 `drawing_dreams_local_settings_v1` 并回退兼容旧键）；配置备份格式升级为 `'drawing-dreams-config'`，导入同时兼容 `'drawing-dreams-config'` 与 `'huimeng-config'`。
