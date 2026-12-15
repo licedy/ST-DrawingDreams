@@ -926,8 +926,15 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         vibeGroups[newName] = { name: newName, items: activeGroup.items };
         delete vibeGroups[activeGroupId];
         refCfg.activeVibeGroupId = newName;
+        let stylesTouched = false;
+        for (const preset of Object.values(cfg.styles?.presets || {})) {
+          if (preset?.vibeOverride?.groupId === activeGroupId) {
+            preset.vibeOverride.groupId = newName;
+            stylesTouched = true;
+          }
+        }
         groupEditorMode = '';
-        saveConfig('references', true);
+        saveConfig(stylesTouched ? 'styles-and-references' : 'references', true);
         renderStudioExtras(containerEl, { showToast });
         showToast(`分组已改名为「${newName}」`, 'success');
       }
@@ -937,9 +944,17 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       if (isAllMode || groupNames.length <= 1) return;
       const oldName = activeGroupId;
       delete vibeGroups[oldName];
+      const fallbackGroup = Object.keys(vibeGroups)[0] || '';
+      let stylesTouched = false;
+      for (const preset of Object.values(cfg.styles?.presets || {})) {
+        if (preset?.vibeOverride?.groupId === oldName) {
+          preset.vibeOverride.groupId = fallbackGroup;
+          stylesTouched = true;
+        }
+      }
       refCfg.activeVibeGroupId = VIBE_ALL_GROUP_ID;
       groupEditorMode = '';
-      saveConfig('references', true);
+      saveConfig(stylesTouched ? 'styles-and-references' : 'references', true);
       renderStudioExtras(containerEl, { showToast });
       showToast(`已删除分组「${oldName}」（滤镜库未受影响）`);
     });

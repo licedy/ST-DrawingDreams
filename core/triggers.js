@@ -30,13 +30,15 @@ export function applyPromptTriggers(promptText, baseStylePicked, cfg = getConfig
   const rules = Array.isArray(trigCfg.rules) ? trigCfg.rules : [];
 
   let cleanedPrompt = String(promptText || '');
+  const basePreset = baseStylePicked?.preset && typeof baseStylePicked.preset === 'object' ? baseStylePicked.preset : {};
   let effectiveStyle = {
-    id: baseStylePicked.id,
-    isRandom: Boolean(baseStylePicked.isRandom),
+    id: baseStylePicked?.id || '默认',
+    isRandom: Boolean(baseStylePicked?.isRandom),
     preset: {
-      fixedPrompt: baseStylePicked.preset?.fixedPrompt || '',
-      fixedPromptEnd: baseStylePicked.preset?.fixedPromptEnd || '',
-      negativePrompt: baseStylePicked.preset?.negativePrompt || '',
+      ...basePreset,
+      fixedPrompt: basePreset.fixedPrompt || '',
+      fixedPromptEnd: basePreset.fixedPromptEnd || '',
+      negativePrompt: basePreset.negativePrompt || '',
     },
   };
 
@@ -69,13 +71,15 @@ export function applyPromptTriggers(promptText, baseStylePicked, cfg = getConfig
 
     const val = String(rule.value || '').trim();
     if (rule.action === 'switch_style' && val && cfg.styles?.presets?.[val]) {
+      const targetPreset = cfg.styles.presets[val];
       effectiveStyle = {
         id: val,
         isRandom: false,
         preset: {
-          fixedPrompt: cfg.styles.presets[val].fixedPrompt || '',
-          fixedPromptEnd: cfg.styles.presets[val].fixedPromptEnd || '',
-          negativePrompt: cfg.styles.presets[val].negativePrompt || '',
+          ...targetPreset,
+          fixedPrompt: targetPreset.fixedPrompt || '',
+          fixedPromptEnd: targetPreset.fixedPromptEnd || '',
+          negativePrompt: targetPreset.negativePrompt || '',
         },
       };
       matchedRules.push(`「${hitKeyword}」→ 切换画风：${val}`);

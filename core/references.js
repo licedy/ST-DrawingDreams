@@ -892,14 +892,15 @@ export function isVibeActiveForStyle(cfg = getConfig(), stylePreset = null) {
  * - 否则跟随全局设置：未开启「启用画风组」时仅返回单选的 1 条 Vibe；开启时返回当前激活分组
  */
 export function getActiveVibeList(cfg = getConfig(), stylePreset = null) {
-  const { activeGroupId, libMap } = ensureVibeStore(cfg);
+  const { groups, activeGroupId, libMap } = ensureVibeStore(cfg);
 
   if (stylePreset?.vibeOverride?.enabled) {
     const ov = normalizeStyleVibeOverride(stylePreset.vibeOverride);
     if (ov.mode === 'off') return [];
     if (ov.mode === 'group') {
-      if (!ov.groupId) return [];
-      return resolveGroupVibeEntries(ov.groupId, cfg);
+      const targetGroupId = ov.groupId && groups[ov.groupId] ? ov.groupId : Object.keys(groups)[0] || '';
+      if (!targetGroupId) return [];
+      return resolveGroupVibeEntries(targetGroupId, cfg);
     }
     if (ov.mode === 'custom') {
       const out = [];
@@ -1929,8 +1930,9 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig(),
   }
 
   const total = rawStrengths.reduce((s, n) => s + n, 0);
-  const isNAI45 = String(actualModel || '').includes('nai-diffusion-4-5');
-  const shouldAutoNormalize = Boolean(useStyleNormalize) && isNAI45;
+  const modelStr = String(actualModel || '');
+  const supportsServerNormalize = modelStr.includes('nai-diffusion-4-5') || modelStr.includes('nai-diffusion-5');
+  const shouldAutoNormalize = Boolean(useStyleNormalize) && supportsServerNormalize;
   const finalStrengths =
     !shouldAutoNormalize && total > 1
       ? rawStrengths.map((s) => Number((s / total).toFixed(4)))

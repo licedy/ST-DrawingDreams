@@ -39,7 +39,7 @@
   --hm-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* ==================== 极简调色盘悬浮球（圆形悬浮 / 半圆弧边贴边吸附，点击直开） ==================== */
+/* ==================== 极简调色盘悬浮球（圆形悬浮 / 极窄柔和圆角贴边签，点击直开） ==================== */
 .hm-fab {
   position: fixed;
   z-index: 99980;
@@ -56,67 +56,44 @@
   cursor: pointer;
   touch-action: none;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.34);
+  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .hm-fab.is-dragging {
   cursor: grabbing;
   border-radius: 999px;
+  border: 1px solid var(--hm-accent-border);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.38);
 }
 
-/* 贴右边半圆形弧边吸附：顺滑弯弧贴合屏幕边缘，不突兀不占视野 */
+.hm-fab.is-dragging svg {
+  opacity: 1;
+}
+
+/* 贴右边极窄贴边签：贴边侧平齐无边框，内侧使用柔和 11px 圆角，轻薄阴影不挡正文 */
 .hm-fab.is-docked.is-side-right {
-  border-radius: 999px 0 0 999px;
-  border-right-width: 0;
-  padding-left: 3px;
-  box-shadow: -2px 0 10px rgba(0, 0, 0, 0.3), inset 1px 0 0 rgba(255, 255, 255, 0.1);
+  border-radius: 11px 0 0 11px;
+  border-right: none;
+  padding-left: 2px;
+  box-shadow: -1px 1px 6px rgba(0, 0, 0, 0.22);
 }
 
-.hm-fab.is-docked.is-side-right::before,
-.hm-fab.is-docked.is-side-right::after {
-  content: '';
-  position: absolute;
-  right: 0;
-  width: 8px;
-  height: 8px;
-  pointer-events: none;
-}
-
-.hm-fab.is-docked.is-side-right::before {
-  top: -8px;
-  background: radial-gradient(circle at 0 0, transparent 7.5px, var(--hm-surface) 8px);
-}
-
-.hm-fab.is-docked.is-side-right::after {
-  bottom: -8px;
-  background: radial-gradient(circle at 0 100%, transparent 7.5px, var(--hm-surface) 8px);
-}
-
-/* 贴左边半圆形弧边吸附 */
+/* 贴左边极窄贴边签 */
 .hm-fab.is-docked.is-side-left {
-  border-radius: 0 999px 999px 0;
-  border-left-width: 0;
-  padding-right: 3px;
-  box-shadow: 2px 0 10px rgba(0, 0, 0, 0.3), inset -1px 0 0 rgba(255, 255, 255, 0.1);
+  border-radius: 0 11px 11px 0;
+  border-left: none;
+  padding-right: 2px;
+  box-shadow: 1px 1px 6px rgba(0, 0, 0, 0.22);
 }
 
-.hm-fab.is-docked.is-side-left::before,
-.hm-fab.is-docked.is-side-left::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  width: 8px;
-  height: 8px;
-  pointer-events: none;
+.hm-fab.is-docked svg {
+  opacity: 0.82;
+  transition: opacity 0.16s ease;
 }
 
-.hm-fab.is-docked.is-side-left::before {
-  top: -8px;
-  background: radial-gradient(circle at 100% 0, transparent 7.5px, var(--hm-surface) 8px);
-}
-
-.hm-fab.is-docked.is-side-left::after {
-  bottom: -8px;
-  background: radial-gradient(circle at 100% 100%, transparent 7.5px, var(--hm-surface) 8px);
+.hm-fab.is-docked:hover svg,
+.hm-fab.is-docked:active svg {
+  opacity: 1;
 }
 
 .hm-fab:hover:not(.is-dragging) {
@@ -1454,12 +1431,128 @@
   line-height: 1.2;
 }
 
+/* 未缓存槽位：紧凑「点击生成插图」按钮 / 高度稳定「绘梦生图中…」状态胶囊 / 紧凑失败重试条 */
+.hm-slot-gen-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-border-strong);
+  background: var(--hm-surface);
+  color: var(--hm-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: var(--hm-font);
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, transform 0.12s var(--hm-ease);
+}
+
+.hm-slot-gen-btn:hover {
+  border-color: var(--hm-accent-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-slot-gen-btn:active {
+  transform: scale(0.98);
+}
+
+.hm-slot-gen-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hm-accent);
+  flex-shrink: 0;
+}
+
+.hm-slot-status {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-border-strong);
+  background: var(--hm-surface);
+  color: var(--hm-text-soft);
+  font-size: 12.5px;
+  font-family: var(--hm-font);
+  line-height: 1.3;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.hm-slot-status.is-loading {
+  white-space: nowrap;
+  border-color: var(--hm-accent-border);
+}
+
+.hm-slot-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--hm-accent);
+  flex-shrink: 0;
+  animation: hmSlotPulse 1.5s ease-in-out infinite;
+}
+
+@keyframes hmSlotPulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.hm-slot-status.is-error {
+  border-color: rgba(248, 113, 113, 0.42);
+  background: var(--hm-surface);
+  color: var(--hm-err);
+}
+
+.hm-slot-err-inline {
+  font-size: 12px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-slot-retry-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 22px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.48);
+  background: var(--hm-err-soft);
+  color: var(--hm-err);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: var(--hm-font);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.hm-slot-retry-btn:hover {
+  border-color: var(--hm-err);
+}
+
 .hm-collapse-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  min-height: 34px;
-  padding: 5px 12px;
+  min-height: 32px;
+  padding: 5px 11px;
   border-radius: 9px;
   border: 1px solid var(--hm-border-strong);
   background: var(--hm-surface);
@@ -2041,70 +2134,267 @@
 
 .hm-toast-stack {
   position: fixed;
-  top: 14px;
+  top: 10px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 100000;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  width: min(332px, calc(100vw - 24px));
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  max-width: calc(100vw - 16px);
   pointer-events: none;
   font-family: var(--hm-font);
 }
 
 .hm-toast {
-  padding: 10px 14px;
-  border-radius: 11px;
-  background: var(--hm-surface);
-  border: 1px solid var(--hm-border-strong);
-  color: var(--hm-text);
-  font-size: 13px;
-  line-height: 1.4;
-  box-shadow: var(--hm-shadow-pop);
+  width: fit-content;
+  max-width: min(308px, calc(100vw - 20px));
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(20, 22, 30, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #f8fafc;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.18);
   pointer-events: auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: center;
+  gap: 8px;
 }
 
 .hm-toast-msg {
-  flex: 1;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hm-toast-action {
   flex-shrink: 0;
-  padding: 4px 10px;
-  min-height: 26px;
-  border-radius: 7px;
-  border: 1px solid var(--hm-accent);
-  background: var(--hm-accent);
-  color: var(--hm-accent-text);
-  font-size: 12px;
+  padding: 2px 8px;
+  min-height: 21px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+  font-size: 11px;
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
   white-space: nowrap;
-  transition: opacity 0.14s ease, transform 0.12s ease;
+  transition: background 0.14s ease, opacity 0.14s ease;
 }
 
 .hm-toast-action:hover {
-  opacity: 0.92;
+  background: rgba(255, 255, 255, 0.28);
 }
 
 .hm-toast-action:disabled {
-  opacity: 0.6;
+  opacity: 0.55;
   cursor: default;
 }
 
 .hm-toast.is-success {
-  border-color: var(--hm-ok);
+  border-color: rgba(74, 222, 128, 0.48);
 }
 
 .hm-toast.is-error {
-  border-color: var(--hm-err);
+  background: rgba(38, 16, 20, 0.68);
+  border-color: rgba(248, 113, 113, 0.6);
+}
+
+/* 合并式轻透缩略图撤销删除胶囊（单条不堆叠，高通透不挡底图，点缩略图可按张单撤） */
+.hm-undo-capsule {
+  width: fit-content;
+  max-width: min(340px, calc(100vw - 16px));
+  padding: 4px 6px 4px 5px;
+  border-radius: 999px;
+  background: rgba(16, 18, 26, 0.44);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.16);
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.68);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.hm-undo-thumbs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.hm-undo-more {
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.15);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hm-undo-thumb-btn {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  background: rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.hm-undo-thumb-btn.is-latest {
+  border-color: rgba(255, 255, 255, 0.85);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.hm-undo-thumb-btn:hover:not(:disabled) {
+  transform: scale(1.08);
+  border-color: #ffffff;
+}
+
+.hm-undo-thumb-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hm-undo-thumb-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.hm-undo-thumb-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.hm-undo-thumb-undo-ico {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.38);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.hm-undo-thumb-btn:hover .hm-undo-thumb-undo-ico,
+.hm-undo-thumb-btn:focus-visible .hm-undo-thumb-undo-ico {
+  opacity: 1;
+}
+
+.hm-undo-thumb-tag {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  max-width: 100%;
+  padding: 0 2px;
+  border-radius: 3px 0 0 0;
+  background: rgba(0, 0, 0, 0.62);
+  color: #ffffff;
+  font-size: 8.5px;
+  line-height: 1.25;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.hm-undo-text {
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  padding: 0 2px;
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.hm-undo-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.hm-undo-btn.is-primary {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.48);
+}
+
+.hm-undo-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.34);
+  border-color: rgba(255, 255, 255, 0.72);
+}
+
+.hm-undo-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.hm-undo-close {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.hm-undo-close:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
 }
 
 /* ==================== 画风预设专属 Vibe 覆写区块 ==================== */

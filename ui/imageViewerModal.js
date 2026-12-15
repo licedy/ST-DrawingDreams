@@ -703,10 +703,17 @@ export async function openImageViewerModal({
       items.splice(deletedIdx, 1);
       if (quickDelete && delRes?.undoRecord) {
         const undoSnap = delRes.undoRecord;
-        showToast('已直接删除当前图片', 'success', {
+        const badgeLabel = `#${deletedIdx + 1}`;
+        showToast(`已删 ${badgeLabel}`, 'success', {
           actionLabel: '撤销',
-          durationMs: 9000,
-          onAction: async () => {
+          durationMs: 7500,
+          undoMeta: {
+            previewBytes: undoSnap.thumbBytes || undoSnap.fullBytes || null,
+            badge: badgeLabel,
+            hint: cur.rawTag || deletedEntry?.rawTag || '',
+            count: 1,
+          },
+          onAction: async ({ silent = false } = {}) => {
             try {
               const restored = await restoreDeletedImages([undoSnap]);
               if (restored.restoredCount > 0) {
@@ -727,7 +734,9 @@ export async function openImageViewerModal({
                   scanAllMessages({ forceRehydrate: true }).catch(() => {});
                 }
                 if (typeof onRestored === 'function') onRestored([deletedEntry]);
-                showToast('已撤销删除并恢复图片', 'success');
+                if (!silent) {
+                  showToast('已恢复图片', 'success', { durationMs: 1600 });
+                }
               }
             } catch (restoreErr) {
               showToast(restoreErr?.message || '撤销恢复失败', 'error');

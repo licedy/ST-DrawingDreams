@@ -809,6 +809,8 @@ export function generateImageWithNovelAI(
         base64Image = await extractImageBase64FromResponse(rawText);
       } else {
         // 浏览器直连模式：装配画风参考（Vibe，支持当前画风专属设置）与人物长相参考（Director Ref）
+        const hasStyleVibeOverride = Boolean(req.stylePreset?.vibeOverride?.enabled);
+        const styleVibeMode = hasStyleVibeOverride ? String(req.stylePreset.vibeOverride.mode || 'group') : '';
         const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg, req.stylePreset);
         if (vibePayload) {
           const {
@@ -822,11 +824,17 @@ export function generateImageWithNovelAI(
             vibeCount = count;
             vibeNames = appliedLabels.length > 0 ? appliedLabels : appliedNames;
             Object.assign(req.directBody.parameters, vibeFields);
-            runtimeNotes.push(`Vibe：${vibeNames.join('、')}`);
+            runtimeNotes.push(`${hasStyleVibeOverride ? 'Vibe(画风专属)' : 'Vibe'}：${vibeNames.join('、')}`);
             saveConfig('vibe-cache');
           }
           if (skippedReasons.length > 0) {
             runtimeNotes.push(`Vibe 跳过：${skippedReasons.join('；')}`);
+          }
+        } else if (hasStyleVibeOverride) {
+          if (styleVibeMode === 'off' && cfg.references?.vibeEnabled) {
+            runtimeNotes.push('Vibe：本画风已设不用');
+          } else if (styleVibeMode === 'custom') {
+            runtimeNotes.push('Vibe(画风专属)：未加入启用滤镜（已跳过全局 Vibe）');
           }
         }
 

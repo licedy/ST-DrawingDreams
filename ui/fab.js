@@ -49,20 +49,22 @@ export function mountFab({ onTogglePanel }) {
     const { g, size, opacity, edgeDock, pos, side } = getFabMetrics();
 
     btn.style.display = g.showFab ? 'flex' : 'none';
-    btn.style.height = `${size}px`;
     btn.style.opacity = String(opacity);
-
-    const maxBottom = Math.max(12, window.innerHeight - size - 12);
-    const bottom = clamp(Number(pos.bottom ?? 76), 12, maxBottom);
-    btn.style.bottom = `${bottom}px`;
 
     btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
 
     const svg = btn.querySelector('svg');
     if (edgeDock) {
-      // 紧凑半圆贴边吸附：只露出精致窄半圆弧耳与调色盘小图标
-      const dockedWidth = Math.max(24, Math.round(size * 0.64));
+      // 极窄圆滑贴边标签：仅露出约 18~20px 宽度，轻巧贴边不挡正文
+      const dockedWidth = clamp(Math.round(size * 0.4), 16, 22);
+      const dockedHeight = Math.max(36, Math.round(size * 0.84));
       btn.style.width = `${dockedWidth}px`;
+      btn.style.height = `${dockedHeight}px`;
+
+      const maxBottom = Math.max(12, window.innerHeight - dockedHeight - 12);
+      const bottom = clamp(Number(pos.bottom ?? 76), 12, maxBottom);
+      btn.style.bottom = `${bottom}px`;
+
       btn.classList.add('is-docked', side === 'left' ? 'is-side-left' : 'is-side-right');
       if (side === 'left') {
         btn.style.left = '0px';
@@ -72,12 +74,18 @@ export function mountFab({ onTogglePanel }) {
         btn.style.left = 'auto';
       }
       if (svg) {
-        const iconPx = Math.max(14, Math.round(size * 0.4));
+        const iconPx = clamp(Math.round(size * 0.29), 12, 15);
         svg.setAttribute('width', String(iconPx));
         svg.setAttribute('height', String(iconPx));
       }
     } else {
       btn.style.width = `${size}px`;
+      btn.style.height = `${size}px`;
+
+      const maxBottom = Math.max(12, window.innerHeight - size - 12);
+      const bottom = clamp(Number(pos.bottom ?? 76), 12, maxBottom);
+      btn.style.bottom = `${bottom}px`;
+
       const maxRight = Math.max(8, window.innerWidth - size - 8);
       const right = clamp(Number(pos.right ?? 14), 8, maxRight);
       btn.style.left = 'auto';
@@ -126,6 +134,13 @@ export function mountFab({ onTogglePanel }) {
     btn.classList.add('is-dragging');
     btn.classList.remove('is-docked', 'is-side-left', 'is-side-right');
     btn.style.width = `${size}px`;
+    btn.style.height = `${size}px`;
+    const svg = btn.querySelector('svg');
+    if (svg) {
+      const iconPx = Math.max(16, Math.round(size * 0.46));
+      svg.setAttribute('width', String(iconPx));
+      svg.setAttribute('height', String(iconPx));
+    }
 
     const nextLeft = clamp(startLeft + dx, 4, Math.max(4, window.innerWidth - size - 4));
     const nextBottom = clamp(startBottom - dy, 12, Math.max(12, window.innerHeight - size - 12));
