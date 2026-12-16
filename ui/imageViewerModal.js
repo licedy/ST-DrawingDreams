@@ -20,6 +20,7 @@ import { refreshSlotByElement, scanAllMessages } from '../core/chatRunner.js';
 import { base64ToUint8 } from '../core/zip.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { shieldOverlayElement, setActiveViewerKeyHandler } from './overlayShield.js';
+import { enhanceSelectDropdowns, closeActiveDropdown } from './dropdownMemory.js';
 
 let activeViewerEl = null;
 let activeCleanup = null;
@@ -320,8 +321,11 @@ export async function openImageViewerModal({
       <button type="button" class="hm-btn hm-btn-sm" id="hm-vsp-cancel">取消</button>
     `;
 
+    enhanceSelectDropdowns(stylePickerEl);
+
     stylePickerEl.querySelector('#hm-vsp-cancel')?.addEventListener('click', (e) => {
       e.stopPropagation();
+      closeActiveDropdown();
       stylePickerOpen = false;
       renderStylePicker();
     });
@@ -921,6 +925,7 @@ export async function openImageViewerModal({
   setActiveViewerKeyHandler(onKeyDown);
 
   activeCleanup = () => {
+    closeActiveDropdown();
     window.removeEventListener('mousemove', onMouseMove);
     window.removeEventListener('mouseup', onMouseUp);
     setActiveViewerKeyHandler(null);

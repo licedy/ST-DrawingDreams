@@ -4,7 +4,10 @@
  * - 自动在 localStorage 记住每个板块上次的展开/折叠状态，下次打开面板或刷新酒馆直接恢复
  */
 
-const STORAGE_KEY = 'huimeng_collapsed_sections_v1';
+import { enhanceSelectDropdowns, bindScrollableMemory } from './dropdownMemory.js';
+
+const STORAGE_KEY = 'drawing_dreams_collapsed_sections_v1';
+const LEGACY_STORAGE_KEY = 'huimeng_collapsed_sections_v1';
 
 let stateCache = null;
 
@@ -12,7 +15,7 @@ function loadCollapsedMap() {
   if (stateCache) return stateCache;
   try {
     if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') {
@@ -126,4 +129,7 @@ export function bindCollapsibleSections(rootEl) {
       applyState(next);
     });
   });
+
+  enhanceSelectDropdowns(rootEl);
+  bindScrollableMemory(rootEl);
 }

@@ -74,6 +74,12 @@ export function shieldOverlayElement(el, { autoFocus = true } = {}) {
 export function getTopOpenHuimengOverlay() {
   if (typeof document === 'undefined') return null;
 
+  // 0. 自定义记忆滚动下拉菜单 (.hm-dd-portal, z-index: 100010)
+  const ddEl = document.querySelector('.hm-dd-portal');
+  if (ddEl && ddEl.isConnected) {
+    return { kind: 'dropdown', el: ddEl };
+  }
+
   // 1. 「?」功能说明气泡 (z-index: 100005)
   const helpEl = document.querySelector('.hm-help-backdrop');
   if (helpEl && helpEl.isConnected) {
@@ -187,6 +193,30 @@ export function initOverlayInputShield() {
     if (isBrowserDevKey) return;
 
     const inControl = isEditableOrRangeControl(e.target, top.el);
+
+    // ---------- 0. 自定义记忆滚动下拉菜单 (.hm-dd-portal) ----------
+    if (top.kind === 'dropdown') {
+      if (e.key === 'Escape') {
+        blockEventCompletely(e, { preventDefault: true });
+        top.el.dispatchEvent(new CustomEvent('hm-dd-close'));
+        return;
+      }
+      if (inControl) {
+        return;
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'PageUp' || e.key === 'PageDown') {
+        blockEventCompletely(e, { preventDefault: true });
+        const listEl = top.el.querySelector('.hm-dd-list');
+        if (listEl) {
+          const step = e.key === 'PageUp' || e.key === 'PageDown' ? 180 : 38;
+          listEl.scrollTop += e.key === 'ArrowUp' || e.key === 'PageUp' ? -step : step;
+        }
+        return;
+      }
+      const navKey = ['ArrowLeft', 'ArrowRight', ' ', 'Backspace'].includes(e.key);
+      blockEventCompletely(e, { preventDefault: navKey });
+      return;
+    }
 
     // ---------- 1. 说明气泡 (.hm-help-backdrop) ----------
     if (top.kind === 'help') {

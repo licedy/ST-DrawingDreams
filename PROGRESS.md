@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.1`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.2`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,9 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.2` 修复自定义/多条 Vibe 强度锁定回弹问题 & 全插件下拉框与展开列表滚动位置记忆**：
+  - 修复 `ui/panel.js` 专属自定义 Vibe 列表逐行初始化时克隆覆盖 `stylePreset.vibeOverride` 造成闭包引用脱节、强度修改丢失并在切页后回弹初始强度的问题；同时修复 `core/references.js` `resolveVibePayloadForModel` 在取消勾选「自动归一化」时误触发前端 `s / total` 比例缩放的问题，并加固单条/分组 Vibe 滑块松手即时落盘。
+  - 新增 `/ui/dropdownMemory.js`：将全部 `.hm-select` 升级为自适应 SmartTheme 且支持滚动位置记忆（长列表带快速筛选）的自定义下拉菜单，并为「+ 挑入滤镜」展开列表、世界书条目列表、画风预览整理弹窗及主面板 6 页签同步记住上次滚动位置，合上再开直接停在原处。
 - **`v0.4.1` 修复翻页与重新生成时触发 `File not found` 后端错误弹窗**：
   - 移除 `flushManifestNow` 每次保存清单时对已迁移完毕的 `huimeng_data/<name>.png` 旧路径的无条件删除调用，并为 `deleteServerFile` 增加会话级路径存在性缓存与 `serverFileExists` 静态预检，确保绝不向 `/api/images/delete` 请求删除不存在的文件。
 - **`v0.4.0` 正式定名 `ST-DrawingDreams`、仓库瘦身与 `drawing_dreams` 全链路命名空间统一升级**：
@@ -56,8 +59,9 @@
 - `/core/chatRunner.js`：聊天消息与同源 `iframe` 扫描渲染引擎（极简图片 + 右上角 `⋮` 悬浮菜单 + 折叠小条 + Markdown `<h2>#</h2>` 还原与 `findSafeTagMatches` 防吞文 + 受保护区块防误抓 + 副 AI 非同层出图）；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`findSafeTagMatches`、`refreshAllRenderedSlotsDisplay`、`refreshSlotByElement`、`closeActiveImageMenu`、`setChatRunnerCallbacks`。
 
 ### 界面与交互 (`/ui/` 与根目录)
-- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，author: `licedy`，v0.4.0）。
+- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，author: `licedy`，v0.4.2）。
 - `/ui/themeSync.js`：自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 对比度校验；导出 `parseCssColor`、`getRelativeLuminance`、`getContrastRatio`、`syncHuimengTheme`、`applyPreviewThemePreset`、`getCurrentThemeInfo`。
+- `/ui/dropdownMemory.js`：全插件自定义记忆滚动下拉框与展开列表滚动位置记忆组件；导出 `enhanceSelectDropdowns`、`bindScrollableMemory`、`closeActiveDropdown`、`hasRememberedScroll`、`getRememberedScroll`、`setRememberedScroll`。
 - `/style.css`：全作用域隔离的现代主题适配样式（360px 手机零溢出 + ≥768px 电脑宽屏）。
 - `/ui/panel.js`：6 页紧凑自适应主面板、全屏纯净下载灯箱与自适应避让 Toast；导出 `createHuimengPanel`、`showToast`。
 - `/ui/imageViewerModal.js`：单图全屏高清查看器（双指/滚轮缩放、拖拽、90° 横屏旋转、左右切图、非重叠撤销删除停靠）；导出 `openImageViewerModal`、`closeImageViewerModal`。

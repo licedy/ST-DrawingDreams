@@ -417,11 +417,14 @@ export function normalizeStyleVibeOverride(raw) {
   const items = Array.isArray(src.items)
     ? src.items
         .filter((it) => it && typeof it === 'object' && it.vibeId)
-        .map((it) => ({
-          vibeId: String(it.vibeId),
-          enabled: it.enabled !== false,
-          strength: Math.min(1, Math.max(0.01, Number(it.strength) || 0.6)),
-        }))
+        .map((it) => {
+          const n = Number(it.strength);
+          return {
+            vibeId: String(it.vibeId),
+            enabled: it.enabled !== false,
+            strength: Math.min(1, Math.max(0.01, Number.isFinite(n) && n > 0 ? n : 0.6)),
+          };
+        })
     : [];
   return {
     enabled: Boolean(src.enabled),

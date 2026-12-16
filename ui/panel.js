@@ -53,6 +53,13 @@ import { openImageViewerModal } from './imageViewerModal.js';
 import { shieldOverlayElement } from './overlayShield.js';
 import { renderHelpBtn } from './helpTip.js';
 import { bindCollapsibleSections } from './collapsible.js';
+import {
+  closeActiveDropdown,
+  bindScrollableMemory,
+  hasRememberedScroll,
+  getRememberedScroll,
+  setRememberedScroll,
+} from './dropdownMemory.js';
 import { renderCharactersTab } from './tabs/characters.js';
 import { renderAssistantTab } from './tabs/assistant.js';
 import { renderStudioExtras } from './tabs/studioExtras.js';
@@ -463,6 +470,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   let galleryPageSize = 24;
   let gallerySelectMode = false;
   let galleryPacking = false;
+  let lastCustomVibeAddIdx = 0;
+  let suppressContentScrollRecord = false;
   const selectedGalleryKeys = new Set();
 
   // 创建主容器
@@ -501,6 +510,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   const navEl = backdrop.querySelector('.hm-nav');
   const contentEl = backdrop.querySelector('.hm-content');
+
+  contentEl.addEventListener(
+    'scroll',
+    () => {
+      if (suppressContentScrollRecord) return;
+      setRememberedScroll(`panel_tab:${activeTab}`, contentEl.scrollTop);
+    },
+    { passive: true }
+  );
 
   function openLightbox(payload = {}) {
     openImageViewerModal({
@@ -557,6 +575,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       btn.addEventListener('click', () => {
         const next = btn.dataset.tab;
         if (!next || next === activeTab) return;
+        closeActiveDropdown();
+        setRememberedScroll(`panel_tab:${activeTab}`, contentEl.scrollTop);
         activeTab = next;
         inlineMode = null;
         renderNav();
@@ -613,7 +633,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </h3>
             <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
           </div>
-          <div class="hm-modal-body">
+          <div class="hm-modal-body" data-hm-scroll-key="style_organizer:${escapeHtml(modalGroupFilter)}">
             ${
               styleGroups.length > 1
                 ? `<div class="hm-style-group-pills" id="hm-so-groups">
@@ -738,10 +758,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           pendingUploadStyleName = '';
         }
       });
+
+      bindScrollableMemory(modal);
     };
 
     modal.addEventListener('click', (e) => {
       if (e.target === modal || e.target.closest('[data-act="close"]')) {
+        closeActiveDropdown();
         modal.remove();
       }
     });
@@ -1572,9 +1595,18 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                             : `
                           <div class="hm-input-row">
                             <select class="hm-select" id="hm-s-svibe-add-sel">
-                              ${addableVibes
-                                .map((f) => `<option value="${escapeHtml(f.id)}">${escapeHtml(f.name || '未命名 Vibe')}</option>`)
-                                .join('')}
+                              ${(() => {
+                                const defIdx = Math.min(
+                                  Math.max(0, lastCustomVibeAddIdx),
+                                  Math.max(0, addableVibes.length - 1)
+                                );
+                                return addableVibes
+                                  .map(
+                                    (f, idx) =>
+                                      `<option value="${escapeHtml(f.id)}"${idx === defIdx ? ' selected' : ''}>${escapeHtml(f.name || '未命名 Vibe')}</option>`
+                                  )
+                                  .join('');
+                              })()}
                             </select>
                             <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-svibe-add-btn">+ 加入</button>
                           </div>
@@ -1590,9 +1622,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                           .map((it, idx) => {
                             const f = vibeLibMap.get(it.vibeId);
                             if (!f) return '';
-                            const sVal = Number(it.strength || 0.6);
+                            const rawStr = Number(it.strength);
+                            const sVal = Number.isFinite(rawStr) ? Math.min(1, Math.max(0.05, rawStr)) : 0.6;
                             return `
-                              <div class="hm-svibe-row" data-svidx="${idx}">
+                              <div class="hm-svibe-row" data-svidx="${idx}" data-vibe-id="${escapeHtml(it.vibeId)}">
                                 <div class="hm-svibe-row-top">
                                   <label class="hm-svibe-name-wrap">
                                     <input type="checkbox" class="hm-svibe-en" ${it.enabled !== false ? 'checked' : ''} />
@@ -2071,15 +2104,28 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
 
     // 画风预设专属 Vibe 覆写事件（默认不勾选，仅在勾选后展开配置）
+    // 注意：必须就地复用同一个 stylePreset.vibeOverride 对象与 items 数组，严禁每次调用克隆覆盖，否则会令前面各行绑定的闭包引用脱节导致强度改动丢失！
     const ensureStyleVibeObj = () => {
-      const normalized = normalizeStyleVibeOverride(stylePreset.vibeOverride);
+      if (
+        !stylePreset.vibeOverride ||
+        typeof stylePreset.vibeOverride !== 'object' ||
+        !Array.isArray(stylePreset.vibeOverride.items)
+      ) {
+        stylePreset.vibeOverride = normalizeStyleVibeOverride(stylePreset.vibeOverride);
+      }
+      const ov = stylePreset.vibeOverride;
+      if (ov.mode !== 'custom' && ov.mode !== 'off' && ov.mode !== 'group') {
+        ov.mode = 'group';
+      }
+      if (typeof ov.normalizeStrength !== 'boolean') {
+        ov.normalizeStrength = ov.normalizeStrength !== false;
+      }
       const { groups: vibeGrps } = ensureVibeStore(cfg);
       const groupNames = Object.keys(vibeGrps);
-      if (!normalized.groupId || !vibeGrps[normalized.groupId]) {
-        normalized.groupId = groupNames[0] || '';
+      if (!ov.groupId || !vibeGrps[ov.groupId]) {
+        ov.groupId = groupNames[0] || '';
       }
-      stylePreset.vibeOverride = normalized;
-      return stylePreset.vibeOverride;
+      return ov;
     };
 
     contentEl.querySelector('#hm-s-style-vibe-en')?.addEventListener('change', (e) => {
@@ -2112,17 +2158,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
 
     contentEl.querySelector('#hm-s-svibe-add-btn')?.addEventListener('click', () => {
-      const selId = contentEl.querySelector('#hm-s-svibe-add-sel')?.value;
+      const selEl = contentEl.querySelector('#hm-s-svibe-add-sel');
+      const selId = selEl?.value;
       if (!selId) return;
+      if (selEl && selEl.selectedIndex >= 0) {
+        lastCustomVibeAddIdx = selEl.selectedIndex;
+      }
       const { libMap } = ensureVibeStore(cfg);
       const filter = libMap.get(selId);
       if (!filter) return;
       const ov = ensureStyleVibeObj();
       if (ov.items.some((it) => it.vibeId === selId)) return;
+      const defStr = Number(filter.defaultStrength);
       ov.items.push({
         vibeId: selId,
         enabled: true,
-        strength: Math.min(1, Math.max(0.05, Number(filter.defaultStrength) || 0.6)),
+        strength: Math.min(1, Math.max(0.05, Number.isFinite(defStr) && defStr > 0 ? defStr : 0.6)),
       });
       saveConfig('styles', true);
       renderStudioPage();
@@ -2130,32 +2181,58 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     contentEl.querySelectorAll('#hm-s-svibe-list .hm-svibe-row').forEach((row) => {
       const idx = Number(row.dataset.svidx);
-      const ov = ensureStyleVibeObj();
+      const vibeId = row.dataset.vibeId || '';
+      const resolveRowItem = () => {
+        const ov = ensureStyleVibeObj();
+        if (vibeId) {
+          const byId = ov.items.find((it) => it && it.vibeId === vibeId);
+          if (byId) return byId;
+        }
+        return ov.items[idx] || null;
+      };
+
       row.querySelector('.hm-svibe-en')?.addEventListener('change', (e) => {
-        if (ov.items[idx]) {
-          ov.items[idx].enabled = e.target.checked;
-          saveConfig('styles');
+        const target = resolveRowItem();
+        if (target) {
+          target.enabled = e.target.checked;
+          saveConfig('styles', true);
         }
       });
+
       const valEl = row.querySelector('.hm-svibe-val');
+      const parseSliderVal = (rawVal) => {
+        const num = Number(rawVal);
+        return Number.isFinite(num) ? Math.min(1, Math.max(0.05, Number(num.toFixed(2)))) : 0.6;
+      };
+
       row.querySelector('.hm-svibe-range')?.addEventListener('input', (e) => {
-        const v = Number(e.target.value) || 0.6;
+        const v = parseSliderVal(e.target.value);
         if (valEl) valEl.textContent = v.toFixed(2);
-        if (ov.items[idx]) {
-          ov.items[idx].strength = v;
-        }
-      });
-      row.querySelector('.hm-svibe-range')?.addEventListener('change', (e) => {
-        const v = Number(e.target.value) || 0.6;
-        if (ov.items[idx]) {
-          ov.items[idx].strength = v;
+        const target = resolveRowItem();
+        if (target) {
+          target.strength = v;
           saveConfig('styles');
         }
       });
+
+      row.querySelector('.hm-svibe-range')?.addEventListener('change', (e) => {
+        const v = parseSliderVal(e.target.value);
+        if (valEl) valEl.textContent = v.toFixed(2);
+        const target = resolveRowItem();
+        if (target) {
+          target.strength = v;
+          saveConfig('styles', true);
+        }
+      });
+
       row.querySelector('.hm-svibe-del')?.addEventListener('click', () => {
-        ov.items.splice(idx, 1);
-        saveConfig('styles', true);
-        renderStudioPage();
+        const ov = ensureStyleVibeObj();
+        const delIdx = vibeId ? ov.items.findIndex((it) => it && it.vibeId === vibeId) : idx;
+        if (delIdx >= 0 && delIdx < ov.items.length) {
+          ov.items.splice(delIdx, 1);
+          saveConfig('styles', true);
+          renderStudioPage();
+        }
       });
     });
 
@@ -3115,7 +3192,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   }
 
   function renderActivePage() {
-    contentEl.scrollTop = 0;
+    closeActiveDropdown();
+    suppressContentScrollRecord = true;
+    const tabScrollKey = `panel_tab:${activeTab}`;
+    const savedScrollTop = hasRememberedScroll(tabScrollKey) ? getRememberedScroll(tabScrollKey, 0) : 0;
+
     switch (activeTab) {
       case 'general':
         renderGeneralPage();
@@ -3135,6 +3216,18 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       case 'assistant':
         renderAssistantPage();
         break;
+    }
+
+    contentEl.scrollTop = savedScrollTop;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (contentEl.isConnected) {
+          contentEl.scrollTop = savedScrollTop;
+        }
+        suppressContentScrollRecord = false;
+      });
+    } else {
+      suppressContentScrollRecord = false;
     }
   }
 
@@ -3161,6 +3254,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   function closePanel() {
     if (embedded) return;
+    closeActiveDropdown();
+    setRememberedScroll(`panel_tab:${activeTab}`, contentEl.scrollTop);
     if (openGuardTimer) {
       clearTimeout(openGuardTimer);
       openGuardTimer = null;

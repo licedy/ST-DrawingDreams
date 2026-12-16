@@ -25,6 +25,7 @@ import {
 } from '../../core/cleaner.js';
 import { renderHelpBtn } from '../helpTip.js';
 import { bindCollapsibleSections } from '../collapsible.js';
+import { enhanceSelectDropdowns, bindScrollableMemory } from '../dropdownMemory.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -459,7 +460,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
           </div>
         </div>
 
-        <div class="hm-wb-list" id="hm-wb-entries">
+        <div class="hm-wb-list" id="hm-wb-entries" data-hm-scroll-key="wb_entries:${escapeHtml(activeBookName)}">
           <div class="hm-empty" style="padding:12px;">正在加载条目...</div>
         </div>
       `
@@ -964,6 +965,10 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
           saveConfig('assistant');
         });
       });
+
+      listBox.dataset.hmScrollKey = `wb_entries:${activeBookName}`;
+      enhanceSelectDropdowns(listBox);
+      bindScrollableMemory(listBox);
     } catch {
       listBox.innerHTML = `<div class="hm-empty" style="padding:12px;">读取世界书条目失败</div>`;
     }

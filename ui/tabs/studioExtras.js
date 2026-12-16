@@ -317,7 +317,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         ${
           library.length === 0
             ? `<div class="hm-notice" style="margin:0;">滤镜库还是空的，先切到「滤镜库」导入 .naiv4vibe 或上传图片。</div>`
-            : `<div class="hm-vg-pick-list">
+            : `<div class="hm-vg-pick-list" data-hm-scroll-key="vg_picker_library">
                 ${library
                   .map((f) => {
                     const inGroup = activeGroupIdsSet.has(f.id);
@@ -702,8 +702,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         if (renderToken !== vibeRenderToken) return;
         if (changed) {
           saveConfig('references');
-          renderStudioExtras(containerEl, { showToast });
-          return;
+          const hasActiveInteraction =
+            Boolean(document.querySelector('.hm-dd-portal')) ||
+            Boolean(document.activeElement && containerEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT');
+          if (!hasActiveInteraction) {
+            renderStudioExtras(containerEl, { showToast });
+            return;
+          }
         }
         library.forEach((item) => {
           const st = statusById.get(item.id);
@@ -860,14 +865,22 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       renderStudioExtras(containerEl, { showToast });
     });
 
-    containerEl.querySelector('#hm-vibe-single-str')?.addEventListener('input', (e) => {
-      const val = Number(e.target.value);
+    const singleSliderEl = containerEl.querySelector('#hm-vibe-single-str');
+    const applySingleVibeStrength = (rawVal, immediate = false) => {
+      const parsed = Number(rawVal);
+      const val = Number.isFinite(parsed) ? Math.min(1, Math.max(0.05, Number(parsed.toFixed(2)))) : 0.6;
+      const targetFilter = singleFilter || library[0] || null;
+      if (targetFilter && !refCfg.activeSingleVibeId) {
+        refCfg.activeSingleVibeId = targetFilter.id;
+      }
       refCfg.singleVibeStrength = val;
-      if (singleFilter) singleFilter.defaultStrength = val;
+      if (targetFilter) targetFilter.defaultStrength = val;
       const valEl = containerEl.querySelector('#hm-vibe-single-str-val');
       if (valEl) valEl.textContent = val.toFixed(2);
-      saveConfig('references');
-    });
+      saveConfig('references', immediate);
+    };
+    singleSliderEl?.addEventListener('input', (e) => applySingleVibeStrength(e.target.value, false));
+    singleSliderEl?.addEventListener('change', (e) => applySingleVibeStrength(e.target.value, true));
   } else if (vibeSubTab === 'groups') {
     containerEl.querySelector('#hm-vibe-group-select')?.addEventListener('change', (e) => {
       refCfg.activeVibeGroupId = e.target.value;
@@ -1053,8 +1066,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         renderStudioExtras(containerEl, { showToast });
       });
 
-      card.querySelector('.hm-gv-str')?.addEventListener('input', (e) => {
-        const val = Number(e.target.value);
+      const gvSliderEl = card.querySelector('.hm-gv-str');
+      const applyGroupVibeStrength = (rawVal, immediate = false) => {
+        const parsed = Number(rawVal);
+        const val = Number.isFinite(parsed) ? Math.min(1, Math.max(0.05, Number(parsed.toFixed(2)))) : 0.6;
         if (isAllMode) {
           if (entry._filterRef) entry._filterRef.defaultStrength = val;
         } else if (entry._groupItem) {
@@ -1062,8 +1077,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         }
         const valEl = card.querySelector('.hm-gv-str-val');
         if (valEl) valEl.textContent = val.toFixed(2);
-        saveConfig('references');
-      });
+        saveConfig('references', immediate);
+      };
+      gvSliderEl?.addEventListener('input', (e) => applyGroupVibeStrength(e.target.value, false));
+      gvSliderEl?.addEventListener('change', (e) => applyGroupVibeStrength(e.target.value, true));
 
       if (!isAllMode) {
         card.querySelector('.hm-gv-remove')?.addEventListener('click', () => {
@@ -1160,11 +1177,16 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       const filter = libById.get(vibeId);
       if (!filter) return;
 
-      card.querySelector('.hm-lib-info')?.addEventListener('input', (e) => {
+      const infoSliderEl = card.querySelector('.hm-lib-info');
+      infoSliderEl?.addEventListener('input', (e) => {
         filter.infoExtracted = Number(e.target.value);
         const valEl = card.querySelector('.hm-lib-info-val');
         if (valEl) valEl.textContent = filter.infoExtracted.toFixed(2);
         saveConfig('references');
+      });
+      infoSliderEl?.addEventListener('change', (e) => {
+        filter.infoExtracted = Number(e.target.value);
+        saveConfig('references', true);
       });
 
       card.querySelector('.hm-lib-rename')?.addEventListener('click', () => {

@@ -2388,9 +2388,9 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig(),
         continue;
       }
       const b64 = await processReferenceImageForNai(dataUrl, actualModel);
-      const st = Math.min(1, Math.max(0.01, Number(v.strength) || 0.6));
+      const st = clampStrength(v.strength, 0.6);
       images.push(b64);
-      infos.push(Math.min(1, Math.max(0.01, Number(v.infoExtracted) || 1)));
+      infos.push(clampInfo(v.infoExtracted, 1));
       strengths.push(st);
       appliedNames.push(v.name || 'Vibe');
       appliedLabels.push(formatVibeStrengthTag(v.name, st));
@@ -2473,14 +2473,13 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig(),
     }
 
     if (encodedStr) {
-      const st = Math.min(1, Math.max(0.01, Number(v.strength) || 0.6));
+      const st = clampStrength(v.strength, 0.6);
       cachedList.push({
         cache_secret_key: genUUID(),
         data: encodedStr,
       });
       rawStrengths.push(st);
       appliedNames.push(v.name || 'Vibe');
-      appliedLabels.push(formatVibeStrengthTag(v.name, st));
     } else if (!foundAnyData) {
       const reason = `「${v.name || 'Vibe'}」未读取到底层编码文件（请重新导入 .naiv4vibe 或分组 .json）`;
       skippedReasons.push(reason);
@@ -2502,16 +2501,22 @@ export async function resolveVibePayloadForModel(actualModel, cfg = getConfig(),
   const total = rawStrengths.reduce((s, n) => s + n, 0);
   const modelStr = String(actualModel || '');
   const supportsServerNormalize = modelStr.includes('nai-diffusion-4-5') || modelStr.includes('nai-diffusion-5');
-  const shouldAutoNormalize = Boolean(useStyleNormalize) && supportsServerNormalize;
-  const finalStrengths =
-    !shouldAutoNormalize && total > 1
-      ? rawStrengths.map((s) => Number((s / total).toFixed(4)))
-      : rawStrengths;
+  // 仅当用户勾选「自动归一化」且当前模型不支持服务端 normalize_reference_strength_multiple（如 V4.0）时才做前端归一化；
+  // 用户取消勾选「自动归一化」时严格按每条滑块设定的原始强度发送，绝不私自按比例缩放锁死强度
+  const shouldServerNormalize = Boolean(useStyleNormalize) && supportsServerNormalize;
+  const shouldClientNormalize = Boolean(useStyleNormalize) && !supportsServerNormalize && total > 1;
+  const finalStrengths = shouldClientNormalize
+    ? rawStrengths.map((s) => Number((s / total).toFixed(4)))
+    : rawStrengths;
+
+  for (let i = 0; i < appliedNames.length; i++) {
+    appliedLabels.push(formatVibeStrengthTag(appliedNames[i], finalStrengths[i]));
+  }
 
   return {
     reference_image_multiple_cached: cachedList,
     reference_strength_multiple: finalStrengths,
-    normalize_reference_strength_multiple: Boolean(useStyleNormalize),
+    normalize_reference_strength_multiple: shouldServerNormalize,
     count: cachedList.length,
     appliedNames,
     appliedLabels,
