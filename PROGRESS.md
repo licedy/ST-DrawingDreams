@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.2`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.3`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,10 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.3` 全系统内部深度排查与跨模块状态同步加固**：
+  - 修复画风预设改名/删除时场景触发器 `switch_style` 目标（`rule.value`）未同步更新、看图器「设为画风预览」默认读取旧字段 `cfg.styles.active`（修正为 `activePresetId`），以及看图器删除图片后点击「撤销」仍持有旧缓存路径导致二次删除失败的问题（`restoreDeletedImages` 现返回含最新 `source` 与 `path` 的 `restoredEntries`）。
+  - 为全面板所有文本输入与多行框（API Key、固定正反画风词、词替换表、角色外貌与衣柜、触发器、副 AI 指令与清洗词表）补齐 `input` 实时同步防抖保存，并为所有异步测试/拉取/编码/世界书加载补齐页签在位校验，消除切页丢字与异步跨页覆盖竞态。
+  - 修复词替换表/清洗词表 `$` 符号被 JS `replace` 特殊模式篡改、同句重复角色名重复展开两遍 `1girl` 外貌、`scale = 0` 被 `|| 5` 强制重置、AI 自动尺寸无 `2048` 上限、V3/V4/V4.5 空 `reference_*` 数组残留、配置导入 `assetPaths` 被本地旧路径反盖，以及 `importFromLegacyChatu8` 空服装角色未默认设为 `NO_OUTFIT_LOCK_ID` 等边界隐患。
 - **`v0.4.2` 修复自定义/多条 Vibe 强度锁定回弹问题 & 全插件下拉框与展开列表滚动位置记忆**：
   - 修复 `ui/panel.js` 专属自定义 Vibe 列表逐行初始化时克隆覆盖 `stylePreset.vibeOverride` 造成闭包引用脱节、强度修改丢失并在切页后回弹初始强度的问题；同时修复 `core/references.js` `resolveVibePayloadForModel` 在取消勾选「自动归一化」时误触发前端 `s / total` 比例缩放的问题，并加固单条/分组 Vibe 滑块松手即时落盘。
   - 新增 `/ui/dropdownMemory.js`：将全部 `.hm-select` 升级为自适应 SmartTheme 且支持滚动位置记忆（长列表带快速筛选）的自定义下拉菜单，并为「+ 挑入滤镜」展开列表、世界书条目列表、画风预览整理弹窗及主面板 6 页签同步记住上次滚动位置，合上再开直接停在原处。
@@ -59,7 +63,7 @@
 - `/core/chatRunner.js`：聊天消息与同源 `iframe` 扫描渲染引擎（极简图片 + 右上角 `⋮` 悬浮菜单 + 折叠小条 + Markdown `<h2>#</h2>` 还原与 `findSafeTagMatches` 防吞文 + 受保护区块防误抓 + 副 AI 非同层出图）；导出 `startChatRunner`、`scanAllMessages`、`scanElementForImageTags`、`findSafeTagMatches`、`refreshAllRenderedSlotsDisplay`、`refreshSlotByElement`、`closeActiveImageMenu`、`setChatRunnerCallbacks`。
 
 ### 界面与交互 (`/ui/` 与根目录)
-- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，author: `licedy`，v0.4.2）。
+- `/manifest.json` & `/index.js`：SillyTavern 扩展入口（`display_name: "绘梦"`，author: `licedy`，v0.4.3）。
 - `/ui/themeSync.js`：自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 对比度校验；导出 `parseCssColor`、`getRelativeLuminance`、`getContrastRatio`、`syncHuimengTheme`、`applyPreviewThemePreset`、`getCurrentThemeInfo`。
 - `/ui/dropdownMemory.js`：全插件自定义记忆滚动下拉框与展开列表滚动位置记忆组件；导出 `enhanceSelectDropdowns`、`bindScrollableMemory`、`closeActiveDropdown`、`hasRememberedScroll`、`getRememberedScroll`、`setRememberedScroll`。
 - `/style.css`：全作用域隔离的现代主题适配样式（360px 手机零溢出 + ≥768px 电脑宽屏）。

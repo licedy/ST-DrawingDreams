@@ -531,7 +531,11 @@ export function enhanceSelectDropdowns(rootEl) {
     // 支持点击关联的 <label for="..."> 时打开下拉菜单
     if (selectEl.id) {
       const host = selectEl.getRootNode?.() || document;
-      const assocLabel = host.querySelector?.(`label[for="${CSS.escape(selectEl.id)}"]`);
+      const safeFor =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(selectEl.id)
+          : String(selectEl.id).replace(/["\\]/g, '\\$&');
+      const assocLabel = host.querySelector?.(`label[for="${safeFor}"]`);
       if (assocLabel && assocLabel.dataset.hmDdLabelBound !== '1') {
         assocLabel.dataset.hmDdLabelBound = '1';
         assocLabel.addEventListener('click', (e) => {

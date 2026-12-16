@@ -705,12 +705,20 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     showToast(`已从酒馆读取 ${info.sourceLabel} 反代配置并切至酒馆后端转发`, 'success');
   });
 
-  // ---------- 绑定接口输入框（按当前协议区分） ----------
+  const isStillAssistantTab = () => {
+    if (!containerEl || !containerEl.isConnected) return false;
+    const active = containerEl.dataset?.hmActiveTab;
+    return !active || active === 'assistant';
+  };
+
+  // ---------- 绑定接口输入框（按当前协议区分，input 实时保存防止切页/切换明文丢字） ----------
   if (isStCurrent) {
-    containerEl.querySelector('#hm-ai-st-model')?.addEventListener('change', (e) => {
+    const syncStModel = (e) => {
       aCfg.stModelOverride = e.target.value.trim();
       saveConfig('assistant');
-    });
+    };
+    containerEl.querySelector('#hm-ai-st-model')?.addEventListener('input', syncStModel);
+    containerEl.querySelector('#hm-ai-st-model')?.addEventListener('change', syncStModel);
   } else if (isGemini) {
     containerEl.querySelector('#hm-ai-st-proxy-pick')?.addEventListener('change', (e) => {
       const idx = parseInt(e.target.value, 10);
@@ -723,37 +731,49 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       renderAssistantTab(containerEl, { showToast });
       showToast(`已套用酒馆反代预设「${picked.name}」`, 'success');
     });
-    containerEl.querySelector('#hm-ai-gemini-url')?.addEventListener('change', (e) => {
+    const syncGeminiUrl = (e) => {
       aCfg.geminiApiUrl = e.target.value.trim() || DEFAULT_GEMINI_BASE_URL;
       saveConfig('assistant');
-    });
+    };
+    containerEl.querySelector('#hm-ai-gemini-url')?.addEventListener('input', syncGeminiUrl);
+    containerEl.querySelector('#hm-ai-gemini-url')?.addEventListener('change', syncGeminiUrl);
     containerEl.querySelector('#hm-ai-gemini-reset-url')?.addEventListener('click', () => {
       aCfg.geminiApiUrl = DEFAULT_GEMINI_BASE_URL;
       saveConfig('assistant');
       renderAssistantTab(containerEl, { showToast });
       showToast('已恢复 Google AI Studio 官方地址');
     });
-    containerEl.querySelector('#hm-ai-gemini-key')?.addEventListener('change', (e) => {
+    const syncGeminiKey = (e) => {
       aCfg.geminiApiKey = e.target.value.trim();
       saveConfig('assistant');
-    });
-    containerEl.querySelector('#hm-ai-gemini-model')?.addEventListener('change', (e) => {
+    };
+    containerEl.querySelector('#hm-ai-gemini-key')?.addEventListener('input', syncGeminiKey);
+    containerEl.querySelector('#hm-ai-gemini-key')?.addEventListener('change', syncGeminiKey);
+    const syncGeminiModel = (e) => {
       aCfg.geminiModel = e.target.value.trim();
       saveConfig('assistant');
-    });
+    };
+    containerEl.querySelector('#hm-ai-gemini-model')?.addEventListener('input', syncGeminiModel);
+    containerEl.querySelector('#hm-ai-gemini-model')?.addEventListener('change', syncGeminiModel);
   } else {
-    containerEl.querySelector('#hm-ai-url')?.addEventListener('change', (e) => {
+    const syncOpenAiUrl = (e) => {
       aCfg.apiUrl = e.target.value.trim();
       saveConfig('assistant');
-    });
-    containerEl.querySelector('#hm-ai-key')?.addEventListener('change', (e) => {
+    };
+    containerEl.querySelector('#hm-ai-url')?.addEventListener('input', syncOpenAiUrl);
+    containerEl.querySelector('#hm-ai-url')?.addEventListener('change', syncOpenAiUrl);
+    const syncOpenAiKey = (e) => {
       aCfg.apiKey = e.target.value.trim();
       saveConfig('assistant');
-    });
-    containerEl.querySelector('#hm-ai-model')?.addEventListener('change', (e) => {
+    };
+    containerEl.querySelector('#hm-ai-key')?.addEventListener('input', syncOpenAiKey);
+    containerEl.querySelector('#hm-ai-key')?.addEventListener('change', syncOpenAiKey);
+    const syncOpenAiModel = (e) => {
       aCfg.model = e.target.value.trim();
       saveConfig('assistant');
-    });
+    };
+    containerEl.querySelector('#hm-ai-model')?.addEventListener('input', syncOpenAiModel);
+    containerEl.querySelector('#hm-ai-model')?.addEventListener('change', syncOpenAiModel);
   }
 
   containerEl.querySelector('#hm-ai-toggle-key')?.addEventListener('click', () => {
@@ -789,10 +809,12 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     aCfg.autoWriteOnMessage = e.target.checked;
     saveConfig('assistant');
   });
-  containerEl.querySelector('#hm-ai-sys')?.addEventListener('change', (e) => {
+  const syncSysPrompt = (e) => {
     aCfg.systemPrompt = e.target.value;
     saveConfig('assistant');
-  });
+  };
+  containerEl.querySelector('#hm-ai-sys')?.addEventListener('input', syncSysPrompt);
+  containerEl.querySelector('#hm-ai-sys')?.addEventListener('change', syncSysPrompt);
   containerEl.querySelector('#hm-ai-reset-sys')?.addEventListener('click', () => {
     aCfg.systemPrompt = DEFAULT_ASSISTANT_PROMPT;
     saveConfig('assistant');
@@ -820,6 +842,8 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       if (k !== undefined) aCfg.apiKey = k;
       if (m !== undefined) aCfg.model = m;
     }
+    const sysVal = containerEl.querySelector('#hm-ai-sys')?.value;
+    if (sysVal !== undefined) aCfg.systemPrompt = sysVal;
     saveConfig('assistant');
   };
 
@@ -835,7 +859,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
     } catch (err) {
       showToast(err?.message || '拉取模型失败', 'error');
     } finally {
-      renderAssistantTab(containerEl, { showToast });
+      if (isStillAssistantTab()) renderAssistantTab(containerEl, { showToast });
     }
   });
 
@@ -861,7 +885,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       assistantConnResult = { ok: false, text: err?.message || '连接测试失败' };
       showToast(assistantConnResult.text, 'error');
     } finally {
-      renderAssistantTab(containerEl, { showToast });
+      if (isStillAssistantTab()) renderAssistantTab(containerEl, { showToast });
     }
   });
 
@@ -901,7 +925,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
       showToast(debugResult.error, 'error');
     } finally {
       debugRunning = false;
-      renderAssistantTab(containerEl, { showToast });
+      if (isStillAssistantTab()) renderAssistantTab(containerEl, { showToast });
     }
   });
 
@@ -919,9 +943,12 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   // ---------- 绑定世界书事件 ----------
   const renderWorldBookEntries = async () => {
     const listBox = containerEl.querySelector('#hm-wb-entries');
-    if (!listBox || !activeBookName) return;
+    const requestedBook = activeBookName;
+    if (!listBox || !requestedBook) return;
     try {
-      activeBookEntries = await loadWorldBookEntries(activeBookName);
+      const entries = await loadWorldBookEntries(requestedBook);
+      if (!listBox.isConnected || requestedBook !== activeBookName) return;
+      activeBookEntries = entries;
       const q = wbSearchQuery.trim().toLowerCase();
       const filtered = q
         ? activeBookEntries.filter((e) => {
@@ -1062,14 +1089,22 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   });
   containerEl.querySelectorAll('[data-pre-idx]').forEach((row) => {
     const i = Number(row.dataset.preIdx);
-    row.querySelector('.hm-pre-from')?.addEventListener('change', (e) => {
-      clCfg.preWordMap[i].from = e.target.value;
-      saveConfig('cleaner');
-    });
-    row.querySelector('.hm-pre-to')?.addEventListener('change', (e) => {
-      clCfg.preWordMap[i].to = e.target.value;
-      saveConfig('cleaner');
-    });
+    const syncPreFrom = (e) => {
+      if (clCfg.preWordMap[i]) {
+        clCfg.preWordMap[i].from = e.target.value;
+        saveConfig('cleaner');
+      }
+    };
+    row.querySelector('.hm-pre-from')?.addEventListener('input', syncPreFrom);
+    row.querySelector('.hm-pre-from')?.addEventListener('change', syncPreFrom);
+    const syncPreTo = (e) => {
+      if (clCfg.preWordMap[i]) {
+        clCfg.preWordMap[i].to = e.target.value;
+        saveConfig('cleaner');
+      }
+    };
+    row.querySelector('.hm-pre-to')?.addEventListener('input', syncPreTo);
+    row.querySelector('.hm-pre-to')?.addEventListener('change', syncPreTo);
     row.querySelector('[data-del-pre]')?.addEventListener('click', () => {
       clCfg.preWordMap.splice(i, 1);
       saveConfig('cleaner');
@@ -1085,14 +1120,22 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   });
   containerEl.querySelectorAll('[data-post-idx]').forEach((row) => {
     const i = Number(row.dataset.postIdx);
-    row.querySelector('.hm-post-from')?.addEventListener('change', (e) => {
-      clCfg.postWordMap[i].from = e.target.value;
-      saveConfig('cleaner');
-    });
-    row.querySelector('.hm-post-to')?.addEventListener('change', (e) => {
-      clCfg.postWordMap[i].to = e.target.value;
-      saveConfig('cleaner');
-    });
+    const syncPostFrom = (e) => {
+      if (clCfg.postWordMap[i]) {
+        clCfg.postWordMap[i].from = e.target.value;
+        saveConfig('cleaner');
+      }
+    };
+    row.querySelector('.hm-post-from')?.addEventListener('input', syncPostFrom);
+    row.querySelector('.hm-post-from')?.addEventListener('change', syncPostFrom);
+    const syncPostTo = (e) => {
+      if (clCfg.postWordMap[i]) {
+        clCfg.postWordMap[i].to = e.target.value;
+        saveConfig('cleaner');
+      }
+    };
+    row.querySelector('.hm-post-to')?.addEventListener('input', syncPostTo);
+    row.querySelector('.hm-post-to')?.addEventListener('change', syncPostTo);
     row.querySelector('[data-del-post]')?.addEventListener('click', () => {
       clCfg.postWordMap.splice(i, 1);
       saveConfig('cleaner');
@@ -1109,16 +1152,24 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   });
   containerEl.querySelectorAll('[data-reg-idx]').forEach((row) => {
     const i = Number(row.dataset.regIdx);
-    row.querySelector('.hm-reg-pat')?.addEventListener('change', (e) => {
-      clCfg.regexEnabled = true;
-      clCfg.regexRules[i].pattern = e.target.value;
-      saveConfig('cleaner');
-    });
-    row.querySelector('.hm-reg-rep')?.addEventListener('change', (e) => {
-      clCfg.regexEnabled = true;
-      clCfg.regexRules[i].replacement = e.target.value;
-      saveConfig('cleaner');
-    });
+    const syncRegPat = (e) => {
+      if (clCfg.regexRules[i]) {
+        clCfg.regexEnabled = true;
+        clCfg.regexRules[i].pattern = e.target.value;
+        saveConfig('cleaner');
+      }
+    };
+    row.querySelector('.hm-reg-pat')?.addEventListener('input', syncRegPat);
+    row.querySelector('.hm-reg-pat')?.addEventListener('change', syncRegPat);
+    const syncRegRep = (e) => {
+      if (clCfg.regexRules[i]) {
+        clCfg.regexEnabled = true;
+        clCfg.regexRules[i].replacement = e.target.value;
+        saveConfig('cleaner');
+      }
+    };
+    row.querySelector('.hm-reg-rep')?.addEventListener('input', syncRegRep);
+    row.querySelector('.hm-reg-rep')?.addEventListener('change', syncRegRep);
     row.querySelector('[data-del-reg]')?.addEventListener('click', () => {
       clCfg.regexRules.splice(i, 1);
       saveConfig('cleaner');

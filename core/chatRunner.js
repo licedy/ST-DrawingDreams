@@ -1502,10 +1502,17 @@ function renderSlotContent(wrapEl, tag, md5Key, cached, options = {}) {
   }
 }
 
+function safeAttrVal(val) {
+  const s = String(val ?? '');
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(s)
+    : s.replace(/["\\]/g, '\\$&');
+}
+
 function collectSlotsByMd5(md5Key) {
   const results = [];
   if (!md5Key || typeof document === 'undefined') return results;
-  const sel = `.hm-slot-wrap[data-hm-md5="${md5Key}"]`;
+  const sel = `.hm-slot-wrap[data-hm-md5="${safeAttrVal(md5Key)}"]`;
   document.querySelectorAll(sel).forEach((el) => results.push(el));
   document.querySelectorAll('iframe').forEach((iframe) => {
     try {
@@ -2329,7 +2336,7 @@ async function runExternalAssistantForMessage(mesEl, triggerBtn) {
 
     persistExternalTagToChatExtra(mesEl, normalizedTag);
 
-    let wrap = mesEl.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`);
+    let wrap = mesEl.querySelector(`.hm-slot-wrap[data-hm-md5="${safeAttrVal(md5Key)}"]`);
     if (!wrap) {
       wrap = doc.createElement('div');
       wrap.className = 'hm-slot-wrap';
@@ -2431,7 +2438,7 @@ async function mountLegacyExtraImagesForMessage(mesEl) {
     const normalizedTag = normalizeTagForKey(rawTag);
     if (!normalizedTag) continue;
     const md5Key = computeTagMd5(normalizedTag);
-    if (mesEl.querySelector(`.hm-slot-wrap[data-hm-md5="${md5Key}"]`)) continue;
+    if (mesEl.querySelector(`.hm-slot-wrap[data-hm-md5="${safeAttrVal(md5Key)}"]`)) continue;
 
     const cached = await getCachedImageByTag(md5Key);
     if (!cached || !cached.src) continue;

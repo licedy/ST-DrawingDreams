@@ -996,15 +996,19 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
 
-    contentEl.querySelector('#hm-g-startTag').addEventListener('change', (e) => {
+    const syncStartTag = (e) => {
       cfg.general.startTag = e.target.value || 'image###';
       saveConfig('tags');
-    });
+    };
+    contentEl.querySelector('#hm-g-startTag').addEventListener('input', syncStartTag);
+    contentEl.querySelector('#hm-g-startTag').addEventListener('change', syncStartTag);
 
-    contentEl.querySelector('#hm-g-endTag').addEventListener('change', (e) => {
+    const syncEndTag = (e) => {
       cfg.general.endTag = e.target.value || '###';
       saveConfig('tags');
-    });
+    };
+    contentEl.querySelector('#hm-g-endTag').addEventListener('input', syncEndTag);
+    contentEl.querySelector('#hm-g-endTag').addEventListener('change', syncEndTag);
 
     contentEl.querySelector('#hm-g-reset-tags').addEventListener('click', () => {
       cfg.general.startTag = 'image###';
@@ -1287,7 +1291,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           </div>
           <div class="hm-field">
             <label class="hm-label" for="hm-s-scale">提示词服从度</label>
-            <input class="hm-input" id="hm-s-scale" type="number" step="0.5" min="1" max="20" value="${profile.scale}" />
+            <input class="hm-input" id="hm-s-scale" type="number" step="0.5" min="0" max="20" value="${profile.scale}" />
           </div>
         </div>
 
@@ -1694,10 +1698,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     `;
 
     // 账号与连接事件
-    contentEl.querySelector('#hm-s-key').addEventListener('change', (e) => {
+    const syncNaiKey = (e) => {
       cfg.novelai.apiKey = e.target.value.trim();
       saveConfig('novelai-key');
-    });
+    };
+    contentEl.querySelector('#hm-s-key').addEventListener('input', syncNaiKey);
+    contentEl.querySelector('#hm-s-key').addEventListener('change', syncNaiKey);
     contentEl.querySelector('#hm-s-toggle-key').addEventListener('click', () => {
       keyVisible = !keyVisible;
       renderStudioPage();
@@ -1714,10 +1720,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       saveConfig('novelai-site');
       renderStudioPage();
     });
-    contentEl.querySelector('#hm-s-customUrl')?.addEventListener('change', (e) => {
+    const syncCustomSiteUrl = (e) => {
       cfg.novelai.customSiteUrl = e.target.value.trim();
       saveConfig('novelai-site');
-    });
+    };
+    contentEl.querySelector('#hm-s-customUrl')?.addEventListener('input', syncCustomSiteUrl);
+    contentEl.querySelector('#hm-s-customUrl')?.addEventListener('change', syncCustomSiteUrl);
 
     contentEl.querySelector('#hm-s-test-conn').addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -1735,7 +1743,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         connState = { ok: false, text: err?.message || '连接测试失败' };
         showToast(connState.text, 'error');
       } finally {
-        renderStudioPage();
+        if (activeTab === 'studio') renderStudioPage();
       }
     });
 
@@ -1825,12 +1833,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
     contentEl.querySelector('#hm-s-width').addEventListener('change', (e) => {
-      profile.width = Math.max(64, Math.round((Number(e.target.value) || 832) / 64) * 64);
+      profile.width = Math.min(2048, Math.max(64, Math.round((Number(e.target.value) || 832) / 64) * 64));
       saveConfig('novelai-params');
       renderStudioPage();
     });
     contentEl.querySelector('#hm-s-height').addEventListener('change', (e) => {
-      profile.height = Math.max(64, Math.round((Number(e.target.value) || 1216) / 64) * 64);
+      profile.height = Math.min(2048, Math.max(64, Math.round((Number(e.target.value) || 1216) / 64) * 64));
       saveConfig('novelai-params');
       renderStudioPage();
     });
@@ -1839,7 +1847,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       saveConfig('novelai-params');
     });
     contentEl.querySelector('#hm-s-scale').addEventListener('change', (e) => {
-      profile.scale = Number(e.target.value) || 5;
+      const raw = String(e.target.value ?? '').trim();
+      const parsed = raw === '' ? NaN : Number(raw);
+      profile.scale = Number.isFinite(parsed) ? Math.min(20, Math.max(0, parsed)) : 5;
+      e.target.value = String(profile.scale);
       saveConfig('novelai-params');
     });
     contentEl.querySelector('#hm-s-rescale').addEventListener('change', (e) => {
@@ -2041,11 +2052,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
         renameObjectKeyInPlace(cfg.styles.presets, oldName, name);
         cfg.styles.activePresetId = name;
-        // 同步更新场景触发器中引用该画风的规则
+        // 同步更新场景触发器中引用该画风的规则（rule.action === 'switch_style' 的目标画风存于 rule.value）
         if (Array.isArray(cfg.triggers?.rules)) {
           cfg.triggers.rules.forEach((rule) => {
-            if (rule && rule.stylePresetId === oldName) {
-              rule.stylePresetId = name;
+            if (!rule) return;
+            if ((rule.action === 'switch_style' || !rule.action) && rule.value === oldName) {
+              rule.value = name;
+            }
+            if (rule.stylePresetId === oldName) {
+              rule.value = name;
+              delete rule.stylePresetId;
             }
           });
         }
@@ -2081,27 +2097,43 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         await deleteConfigImage(cfg.styles.presets[cur].previewImageId);
       }
       delete cfg.styles.presets[cur];
-      cfg.styles.activePresetId = Object.keys(cfg.styles.presets)[0];
+      const fallbackStyle = Object.keys(cfg.styles.presets)[0];
+      cfg.styles.activePresetId = fallbackStyle;
+      if (Array.isArray(cfg.triggers?.rules)) {
+        cfg.triggers.rules.forEach((rule) => {
+          if (rule && (rule.action === 'switch_style' || !rule.action) && rule.value === cur) {
+            rule.value = fallbackStyle;
+          }
+        });
+      }
       saveConfig('styles', true);
-      renderStudioPage();
+      if (activeTab === 'studio') renderStudioPage();
       showToast(`已删除画风「${cur}」`);
     });
     contentEl.querySelector('#hm-s-randomStyle').addEventListener('change', (e) => {
       cfg.styles.randomEnabled = e.target.checked;
       saveConfig('styles');
     });
-    contentEl.querySelector('#hm-s-fixedPre').addEventListener('change', (e) => {
+    const syncFixedPre = (e) => {
       stylePreset.fixedPrompt = e.target.value;
       saveConfig('styles');
-    });
-    contentEl.querySelector('#hm-s-fixedEnd').addEventListener('change', (e) => {
+    };
+    contentEl.querySelector('#hm-s-fixedPre').addEventListener('input', syncFixedPre);
+    contentEl.querySelector('#hm-s-fixedPre').addEventListener('change', syncFixedPre);
+
+    const syncFixedEnd = (e) => {
       stylePreset.fixedPromptEnd = e.target.value;
       saveConfig('styles');
-    });
-    contentEl.querySelector('#hm-s-fixedNeg').addEventListener('change', (e) => {
+    };
+    contentEl.querySelector('#hm-s-fixedEnd').addEventListener('input', syncFixedEnd);
+    contentEl.querySelector('#hm-s-fixedEnd').addEventListener('change', syncFixedEnd);
+
+    const syncFixedNeg = (e) => {
       stylePreset.negativePrompt = e.target.value;
       saveConfig('styles');
-    });
+    };
+    contentEl.querySelector('#hm-s-fixedNeg').addEventListener('input', syncFixedNeg);
+    contentEl.querySelector('#hm-s-fixedNeg').addEventListener('change', syncFixedNeg);
 
     // 画风预设专属 Vibe 覆写事件（默认不勾选，仅在勾选后展开配置）
     // 注意：必须就地复用同一个 stylePreset.vibeOverride 对象与 items 数组，严禁每次调用克隆覆盖，否则会令前面各行绑定的闭包引用脱节导致强度改动丢失！
@@ -2244,18 +2276,23 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
     contentEl.querySelectorAll('.hm-rep-row').forEach((row) => {
       const idx = Number(row.dataset.idx);
-      row.querySelector('.hm-rep-from')?.addEventListener('change', (e) => {
+      const syncRepFrom = (e) => {
         if (cfg.styles.replacements[idx]) {
           cfg.styles.replacements[idx].from = e.target.value;
           saveConfig('styles');
         }
-      });
-      row.querySelector('.hm-rep-to')?.addEventListener('change', (e) => {
+      };
+      row.querySelector('.hm-rep-from')?.addEventListener('input', syncRepFrom);
+      row.querySelector('.hm-rep-from')?.addEventListener('change', syncRepFrom);
+
+      const syncRepTo = (e) => {
         if (cfg.styles.replacements[idx]) {
           cfg.styles.replacements[idx].to = e.target.value;
           saveConfig('styles');
         }
-      });
+      };
+      row.querySelector('.hm-rep-to')?.addEventListener('input', syncRepTo);
+      row.querySelector('.hm-rep-to')?.addEventListener('change', syncRepTo);
       row.querySelector('[data-del-rep]')?.addEventListener('click', () => {
         cfg.styles.replacements.splice(idx, 1);
         saveConfig('styles');
@@ -3193,6 +3230,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   function renderActivePage() {
     closeActiveDropdown();
+    contentEl.dataset.hmActiveTab = activeTab;
     suppressContentScrollRecord = true;
     const tabScrollKey = `panel_tab:${activeTab}`;
     const savedScrollTop = hasRememberedScroll(tabScrollKey) ? getRememberedScroll(tabScrollKey, 0) : 0;

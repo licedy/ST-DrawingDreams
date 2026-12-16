@@ -22,6 +22,19 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+function safeCssEsc(s) {
+  const str = String(s ?? '');
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(str)
+    : str.replace(/["\\]/g, '\\$&');
+}
+
+function isCharactersTabActive(containerEl) {
+  if (!containerEl || !containerEl.isConnected) return false;
+  const active = containerEl.dataset?.hmActiveTab;
+  return !active || active === 'characters';
+}
+
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -321,7 +334,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
     if (char.refImageId) {
       getConfigImage(char.refImageId)
         .then((url) => {
-          const box = card.querySelector(`[data-avatar-box="${char.id}"]`);
+          const box = card.querySelector(`[data-avatar-box="${safeCssEsc(char.id)}"]`);
           if (box && url) {
             box.innerHTML = `<img src="${escapeHtml(url)}" alt="${escapeHtml(char.name)}" />`;
           }
@@ -344,24 +357,40 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
     if (!isExpanded) return;
 
-    // 展开区编辑事件
+    // 展开区编辑事件（同时绑定 input 实时写入内存 + 防抖保存，避免未失焦切页或点按钮丢失输入）
+    card.querySelector('.hm-cf-name').addEventListener('input', (e) => {
+      char.name = e.target.value.trim() || '未命名角色';
+      const headNameEl = card.querySelector('.hm-char-name');
+      if (headNameEl) headNameEl.textContent = char.name;
+      saveConfig('characters');
+    });
     card.querySelector('.hm-cf-name').addEventListener('change', (e) => {
       char.name = e.target.value.trim() || '未命名角色';
       saveConfig('characters');
       renderCharactersTab(containerEl, { showToast });
     });
-    card.querySelector('.hm-cf-aliases').addEventListener('change', (e) => {
+
+    const syncCharAliases = (e) => {
       char.aliases = e.target.value.trim();
       saveConfig('characters');
-    });
-    card.querySelector('.hm-cf-appearance').addEventListener('change', (e) => {
+    };
+    card.querySelector('.hm-cf-aliases').addEventListener('input', syncCharAliases);
+    card.querySelector('.hm-cf-aliases').addEventListener('change', syncCharAliases);
+
+    const syncCharAppearance = (e) => {
       char.appearance = e.target.value.trim();
       saveConfig('characters');
-    });
-    card.querySelector('.hm-cf-neg').addEventListener('change', (e) => {
+    };
+    card.querySelector('.hm-cf-appearance').addEventListener('input', syncCharAppearance);
+    card.querySelector('.hm-cf-appearance').addEventListener('change', syncCharAppearance);
+
+    const syncCharNeg = (e) => {
       char.negativePrompt = e.target.value.trim();
       saveConfig('characters');
-    });
+    };
+    card.querySelector('.hm-cf-neg').addEventListener('input', syncCharNeg);
+    card.querySelector('.hm-cf-neg').addEventListener('change', syncCharNeg);
+
     card.querySelector('.hm-cf-bindRef').addEventListener('change', (e) => {
       char.bindToCharRef = e.target.checked;
       saveConfig('characters');
@@ -378,7 +407,9 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         char.refImageId = newId;
         char.bindToCharRef = true;
         saveConfig('characters', true);
-        renderCharactersTab(containerEl, { showToast });
+        if (isCharactersTabActive(containerEl)) {
+          renderCharactersTab(containerEl, { showToast });
+        }
         showToast('已保存角色立绘参考图', 'success');
       } catch (err) {
         showToast(err?.message || '上传参考图失败', 'error');
@@ -394,7 +425,9 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       char.refImageId = '';
       char.bindToCharRef = false;
       saveConfig('characters', true);
-      renderCharactersTab(containerEl, { showToast });
+      if (isCharactersTabActive(containerEl)) {
+        renderCharactersTab(containerEl, { showToast });
+      }
       showToast('已移除角色立绘参考图');
     });
 
@@ -423,16 +456,23 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       const outfit = char.outfits[oIdx];
       if (!outfit) return;
 
-      row.querySelector('.hm-of-name').addEventListener('change', (e) => {
+      const syncOutfitName = (e) => {
         outfit.name = e.target.value.trim() || `服装 ${oIdx + 1}`;
         saveConfig('characters');
-      });
-      row.querySelector('.hm-of-prompt').addEventListener('change', (e) => {
+      };
+      row.querySelector('.hm-of-name').addEventListener('input', syncOutfitName);
+      row.querySelector('.hm-of-name').addEventListener('change', syncOutfitName);
+
+      const syncOutfitPrompt = (e) => {
         outfit.prompt = e.target.value.trim();
         saveConfig('characters');
-      });
+      };
+      row.querySelector('.hm-of-prompt').addEventListener('input', syncOutfitPrompt);
+      row.querySelector('.hm-of-prompt').addEventListener('change', syncOutfitPrompt);
       row.querySelector('.hm-of-wear').addEventListener('click', () => {
-        if (!outfit.prompt || !outfit.prompt.trim()) {
+        const latestPrompt = row.querySelector('.hm-of-prompt')?.value?.trim() ?? outfit.prompt;
+        outfit.prompt = String(latestPrompt || '').trim();
+        if (!outfit.prompt) {
           showToast('请先填写这套服装的英文提示词，再锁定服装', 'info');
           return;
         }
@@ -458,7 +498,9 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       cCfg.items.splice(idx, 1);
       expandedCharId = null;
       saveConfig('characters', true);
-      renderCharactersTab(containerEl, { showToast });
+      if (isCharactersTabActive(containerEl)) {
+        renderCharactersTab(containerEl, { showToast });
+      }
       showToast(`已删除角色「${char.name}」`);
     });
   });

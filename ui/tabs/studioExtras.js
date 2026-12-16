@@ -710,12 +710,16 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             return;
           }
         }
+        const safeEsc = (s) =>
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(String(s ?? ''))
+            : String(s ?? '').replace(/["\\]/g, '\\$&');
         library.forEach((item) => {
           const st = statusById.get(item.id);
           if (st && !st.readable) {
             const card =
-              containerEl.querySelector(`[data-gitem-id="${CSS.escape(item.id)}"]`) ||
-              containerEl.querySelector(`[data-lib-id="${CSS.escape(item.id)}"]`);
+              containerEl.querySelector(`[data-gitem-id="${safeEsc(item.id)}"]`) ||
+              containerEl.querySelector(`[data-lib-id="${safeEsc(item.id)}"]`);
             const hint = card?.querySelector('.hm-hint');
             if (hint && !hint.textContent.includes('未读取到编码数据')) {
               hint.textContent = `${hint.textContent} · 未读取到编码数据`;
@@ -743,10 +747,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     const rule = trigCfg.rules[idx];
     if (!rule) return;
 
-    card.querySelector('.hm-tr-kw').addEventListener('change', (e) => {
+    const syncTrigKw = (e) => {
       rule.keyword = e.target.value.trim();
       saveConfig('triggers');
-    });
+    };
+    card.querySelector('.hm-tr-kw').addEventListener('input', syncTrigKw);
+    card.querySelector('.hm-tr-kw').addEventListener('change', syncTrigKw);
     card.querySelector('.hm-tr-act').addEventListener('change', (e) => {
       rule.action = e.target.value;
       if (rule.action === 'switch_style' && !styleNames.includes(rule.value)) {
@@ -755,10 +761,17 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       saveConfig('triggers');
       renderStudioExtras(containerEl, { showToast });
     });
-    card.querySelector('.hm-tr-val').addEventListener('change', (e) => {
-      rule.value = e.target.value.trim();
-      saveConfig('triggers');
-    });
+    const valCtrl = card.querySelector('.hm-tr-val');
+    if (valCtrl) {
+      const syncTrigVal = (e) => {
+        rule.value = e.target.value.trim();
+        saveConfig('triggers');
+      };
+      if (valCtrl.tagName === 'INPUT' || valCtrl.tagName === 'TEXTAREA') {
+        valCtrl.addEventListener('input', syncTrigVal);
+      }
+      valCtrl.addEventListener('change', syncTrigVal);
+    }
     card.querySelector('.hm-tr-rm').addEventListener('change', (e) => {
       rule.removeKeyword = e.target.checked;
       saveConfig('triggers');
@@ -835,12 +848,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           refCfg.vibeEnabled = true;
           refCfg.vibeGroupEnabled = true;
           saveConfig('references', true);
-          renderStudioExtras(containerEl, { showToast });
+          if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
           showToast(`已导入 ${totalGroups} 个分组共 ${totalVibes} 条滤镜（已切至「${lastGroupName}」）`, 'success');
         } else {
           vibeSubTab = 'library';
           saveConfig('references', true);
-          renderStudioExtras(containerEl, { showToast });
+          if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
           showToast(`已导入 ${totalVibes} 条滤镜到「滤镜库」`, 'success');
         }
       }
@@ -1116,7 +1129,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           source: 'image',
         });
         saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
+        if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
         showToast('已加入滤镜库，点「编码」后即可在方案分组中选用', 'success');
       } catch (err) {
         showToast(err?.message || '上传失败', 'error');
@@ -1136,7 +1149,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       await syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
       saveConfig('references', true);
       if (res.groupCount > 0) vibeSubTab = 'groups';
-      renderStudioExtras(containerEl, { showToast });
+      if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
       if (res.importedCount > 0) {
         showToast(`已继承 ${res.importedCount} 条滤镜与 ${res.groupCount} 个方案分组`, 'success');
       } else if (res.repairedCount > 0) {
@@ -1162,7 +1175,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         targetFilter.previewImageId = imgId;
         targetFilter.thumbnail = '';
         saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
+        if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
         showToast(`已更换「${targetFilter.name || '滤镜'}」的预览图`, 'success');
       } catch (err) {
         showToast(err?.message || '更换预览图失败', 'error');
@@ -1178,22 +1191,26 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       if (!filter) return;
 
       const infoSliderEl = card.querySelector('.hm-lib-info');
-      infoSliderEl?.addEventListener('input', (e) => {
-        filter.infoExtracted = Number(e.target.value);
+      const applyLibInfoVal = (rawVal, immediate = false) => {
+        const parsed = Number(rawVal);
+        const val = Number.isFinite(parsed) ? Math.min(1, Math.max(0.05, Number(parsed.toFixed(2)))) : 1;
+        filter.infoExtracted = val;
         const valEl = card.querySelector('.hm-lib-info-val');
-        if (valEl) valEl.textContent = filter.infoExtracted.toFixed(2);
-        saveConfig('references');
-      });
-      infoSliderEl?.addEventListener('change', (e) => {
-        filter.infoExtracted = Number(e.target.value);
-        saveConfig('references', true);
-      });
+        if (valEl) valEl.textContent = val.toFixed(2);
+        saveConfig('references', immediate);
+      };
+      infoSliderEl?.addEventListener('input', (e) => applyLibInfoVal(e.target.value, false));
+      infoSliderEl?.addEventListener('change', (e) => applyLibInfoVal(e.target.value, true));
 
       card.querySelector('.hm-lib-rename')?.addEventListener('click', () => {
         renamingFilterId = renamingFilterId === vibeId ? '' : vibeId;
         confirmDeleteFilterId = '';
         renderStudioExtras(containerEl, { showToast });
-        const inp = containerEl.querySelector(`[data-lib-id="${CSS.escape(vibeId)}"] .hm-lib-rename-input`);
+        const safeId =
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(vibeId)
+            : String(vibeId).replace(/["\\]/g, '\\$&');
+        const inp = containerEl.querySelector(`[data-lib-id="${safeId}"] .hm-lib-rename-input`);
         inp?.focus();
         inp?.select?.();
       });
@@ -1241,7 +1258,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         } catch (err) {
           showToast(err?.message || 'Vibe 编码失败', 'error');
         } finally {
-          renderStudioExtras(containerEl, { showToast });
+          if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
         }
       });
 
@@ -1267,7 +1284,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         confirmDeleteFilterId = '';
         await deleteVibeFromLibrary(vibeId, cfg);
         saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
+        if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
         showToast('已从滤镜库删除');
       });
     });

@@ -168,8 +168,8 @@ export function extractAndStripPromptSize(text) {
   const sizeRegex = /,?\s*(\d{2,4})\s*[xX×]\s*(\d{2,4})(?=[;\s,]|$)/;
   const match = text.match(sizeRegex);
   if (match) {
-    const w = Math.max(64, Math.round(parseInt(match[1], 10) / 64) * 64);
-    const h = Math.max(64, Math.round(parseInt(match[2], 10) / 64) * 64);
+    const w = Math.min(2048, Math.max(64, Math.round(parseInt(match[1], 10) / 64) * 64));
+    const h = Math.min(2048, Math.max(64, Math.round(parseInt(match[2], 10) / 64) * 64));
     const cleaned = text
       .replace(sizeRegex, '')
       .replace(/\bsize\s*:\s*;?\s*/gi, '')
@@ -221,7 +221,7 @@ export function applyWordReplacements(prompt, replacements) {
     if (!from) continue;
     const to = String(rule.to ?? '');
     const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    out = out.replace(new RegExp(escaped, 'gi'), to);
+    out = out.replace(new RegExp(escaped, 'gi'), () => to);
   }
   return out.replace(/,\s*,+/g, ', ').replace(/^,\s*|\s*,\s*$/g, '').trim();
 }
@@ -300,6 +300,17 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
       p.steps = 14;
       p.sampler = 'k_euler_ancestral';
       stripDirectorRefs();
+    }
+  }
+
+  for (const refKey of [
+    'reference_image_multiple',
+    'reference_image_multiple_cached',
+    'reference_information_extracted_multiple',
+    'reference_strength_multiple',
+  ]) {
+    if (Array.isArray(p[refKey]) && p[refKey].length === 0) {
+      delete p[refKey];
     }
   }
 
@@ -430,7 +441,7 @@ export function buildNovelAIRequest(
       params_version: 3,
       width,
       height,
-      scale: Number(profile.scale) || 5,
+      scale: Number.isFinite(Number(profile.scale)) ? Math.max(0, Number(profile.scale)) : 5,
       sampler: profile.sampler || 'k_euler_ancestral',
       steps: Number(profile.steps) || 28,
       n_samples: 1,
@@ -489,7 +500,7 @@ export function buildNovelAIRequest(
       params_version: isV5 ? 4 : 3,
       width,
       height,
-      scale: Number(profile.scale) || 5,
+      scale: Number.isFinite(Number(profile.scale)) ? Math.max(0, Number(profile.scale)) : 5,
       sampler: profile.sampler || 'k_euler_ancestral',
       steps: Number(profile.steps) || 28,
       n_samples: 1,

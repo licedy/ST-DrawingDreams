@@ -1968,7 +1968,7 @@ export async function deleteCachedImage(item) {
  */
 export async function restoreDeletedImages(undoRecords) {
   if (!Array.isArray(undoRecords) || undoRecords.length === 0) {
-    return { restoredCount: 0, md5s: [] };
+    return { restoredCount: 0, md5s: [], restoredEntries: [] };
   }
 
   const ordered = [...undoRecords].reverse();
@@ -1979,6 +1979,7 @@ export async function restoreDeletedImages(undoRecords) {
   let serverRestoredCount = 0;
   let dbFallbackRestoredCount = 0;
   const md5Set = new Set();
+  const restoredEntries = [];
 
   // 无论原记录是浏览器 db / legacy-db 还是 server，撤销恢复优先回写到酒馆正常存储空间；若离线则回退写入主库 drawing_dreams_gallery
   const allToRestore = [...dbRecords, ...serverRecords];
@@ -2028,37 +2029,52 @@ export async function restoreDeletedImages(undoRecords) {
         restoredCount++;
         serverRestoredCount++;
         md5Set.add(rec.md5);
+        restoredEntries.push({
+          ...entry,
+          md5: rec.md5,
+          rawTag: rec.rawTag || group.rawTag || entry.genParams?.rawTag || '',
+          source: 'server',
+        });
       } catch {
         // 离线或无服务端上传环境时，回退恢复至主浏览器库 drawing_dreams_gallery
-        if (rec.source === 'db' || rec.source === 'legacy-db') {
-          try {
-            const uuid = entry.uuid || generateUUID();
-            entry.uuid = uuid;
-            await idbPut({ id: uuid, data: rec.fullBytes.buffer.slice(rec.fullBytes.byteOffset, rec.fullBytes.byteOffset + rec.fullBytes.byteLength) });
-            if (rec.thumbBytes && entry.thumbnail_uuid) {
-              await idbPut({
-                id: entry.thumbnail_uuid,
-                data: rec.thumbBytes.buffer.slice(rec.thumbBytes.byteOffset, rec.thumbBytes.byteOffset + rec.thumbBytes.byteLength),
-              });
-            }
-            if (!primaryMeta) primaryMeta = await getIdbMetadata();
-            if (!primaryMeta[rec.md5]) {
-              primaryMeta[rec.md5] = { images: [], index: 0, change: '', video: '', activeMode: '', rawTag: rec.rawTag || '' };
-            }
-            const g = primaryMeta[rec.md5];
-            if (!Array.isArray(g.images)) g.images = [];
-            if (!g.images.some((x) => x.uuid === entry.uuid)) {
-              const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, g.images.length));
-              g.images.splice(insertAt, 0, entry);
-            }
-            g.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, g.images.length - 1));
-            if (!g.rawTag && rec.rawTag) g.rawTag = rec.rawTag;
-            restoredCount++;
-            dbFallbackRestoredCount++;
-            md5Set.add(rec.md5);
-          } catch {
-            // ignore single item failure
+        try {
+          const uuid = entry.uuid || generateUUID();
+          entry.uuid = uuid;
+          delete entry.path;
+          delete entry.thumbnail_path;
+          await idbPut({
+            id: uuid,
+            data: rec.fullBytes.buffer.slice(rec.fullBytes.byteOffset, rec.fullBytes.byteOffset + rec.fullBytes.byteLength),
+          });
+          if (rec.thumbBytes && entry.thumbnail_uuid) {
+            await idbPut({
+              id: entry.thumbnail_uuid,
+              data: rec.thumbBytes.buffer.slice(rec.thumbBytes.byteOffset, rec.thumbBytes.byteOffset + rec.thumbBytes.byteLength),
+            });
           }
+          if (!primaryMeta) primaryMeta = await getIdbMetadata();
+          if (!primaryMeta[rec.md5]) {
+            primaryMeta[rec.md5] = { images: [], index: 0, change: '', video: '', activeMode: '', rawTag: rec.rawTag || '' };
+          }
+          const g = primaryMeta[rec.md5];
+          if (!Array.isArray(g.images)) g.images = [];
+          if (!g.images.some((x) => x.uuid === entry.uuid)) {
+            const insertAt = Math.max(0, Math.min(Number(rec.originalIndex) || 0, g.images.length));
+            g.images.splice(insertAt, 0, entry);
+          }
+          g.index = Math.max(0, Math.min(Number(rec.prevGroupIndex) || 0, g.images.length - 1));
+          if (!g.rawTag && rec.rawTag) g.rawTag = rec.rawTag;
+          restoredCount++;
+          dbFallbackRestoredCount++;
+          md5Set.add(rec.md5);
+          restoredEntries.push({
+            ...entry,
+            md5: rec.md5,
+            rawTag: rec.rawTag || g.rawTag || entry.genParams?.rawTag || '',
+            source: 'db',
+          });
+        } catch {
+          // ignore single item failure
         }
       }
     }
@@ -2071,7 +2087,7 @@ export async function restoreDeletedImages(undoRecords) {
     }
   }
 
-  return { restoredCount, md5s: Array.from(md5Set) };
+  return { restoredCount, md5s: Array.from(md5Set), restoredEntries };
 }
 
 /**

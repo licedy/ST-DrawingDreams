@@ -307,7 +307,7 @@ export async function openImageViewerModal({
     }
 
     const cur = items[currentIndex] || {};
-    const hintStyle = cur.entry?.genParams?.styleName || cfg.styles?.active || names[0];
+    const hintStyle = cur.entry?.genParams?.styleName || cfg.styles?.activePresetId || names[0];
     const defaultSel = names.includes(hintStyle) ? hintStyle : names[0];
 
     stylePickerEl.innerHTML = `
@@ -741,11 +741,13 @@ export async function openImageViewerModal({
             try {
               const restored = await restoreDeletedImages([undoSnap]);
               if (restored.restoredCount > 0) {
+                const liveEntry = restored.restoredEntries?.[0] || deletedEntry;
                 if (activeViewerEl === backdrop) {
-                  const restoredSrc = (await resolveImageDataUrl(deletedEntry, false).catch(() => '')) || cur.src || '';
+                  const restoredSrc = (await resolveImageDataUrl(liveEntry, false).catch(() => '')) || cur.src || '';
                   const insertPos = Math.max(0, Math.min(deletedIdx, items.length));
                   items.splice(insertPos, 0, {
                     ...cur,
+                    entry: liveEntry,
                     src: restoredSrc,
                     thumbSrc: restoredSrc,
                   });
@@ -757,7 +759,7 @@ export async function openImageViewerModal({
                 } else {
                   scanAllMessages({ forceRehydrate: true }).catch(() => {});
                 }
-                if (typeof onRestored === 'function') onRestored([deletedEntry]);
+                if (typeof onRestored === 'function') onRestored([liveEntry]);
                 if (!silent) {
                   showToast('已恢复图片', 'success', { durationMs: 1600 });
                 }

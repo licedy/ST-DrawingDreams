@@ -83,7 +83,7 @@ function applySimpleWordList(text, rules) {
     const from = String(r.from || '').trim();
     if (!from) continue;
     const to = String(r.to ?? '');
-    out = out.replace(new RegExp(escapeRegExp(from), 'gi'), to);
+    out = out.replace(new RegExp(escapeRegExp(from), 'gi'), () => to);
   }
   return out;
 }

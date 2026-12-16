@@ -411,7 +411,12 @@ export function expandCharacterPrompts(rawPrompt, { messageText = '', cfg = getC
           ? new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'gi')
           : new RegExp(escapeRegExp(alias), 'g');
         if (re.test(out)) {
-          out = out.replace(re, makeSlot(expanded, char, outfit));
+          re.lastIndex = 0;
+          let hitIdx = 0;
+          out = out.replace(re, () => {
+            hitIdx++;
+            return hitIdx === 1 ? makeSlot(expanded, char, outfit) : '';
+          });
           markMatched(char, outfit, 'auto-name');
           break;
         }

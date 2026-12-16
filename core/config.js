@@ -15,6 +15,7 @@ import {
   resolveVibeItemThumbnail,
 } from './references.js';
 import { loadServerManifest, saveServerManifest, registerManifestPathHooks } from './serverFiles.js';
+import { importLegacyCharacters } from './characters.js';
 
 export const EXTENSION_ID = 'drawing_dreams';
 export const LEGACY_HUIMENG_EXTENSION_ID = 'huimeng';
@@ -696,11 +697,13 @@ export async function importConfigJson(jsonText) {
 
   // 先将备份包内附带的 Vibe 预览图、编码数据、画风封面与角色立绘还原写入酒馆正常存储空间
   const bundleAssets = isPlainObject(parsed?.assets) ? parsed.assets : null;
+  const uploadedAssetIds = new Set();
   if (bundleAssets) {
     if (isPlainObject(bundleAssets.images)) {
       for (const [id, dataUrl] of Object.entries(bundleAssets.images)) {
         if (id && typeof dataUrl === 'string' && dataUrl.length > 32) {
-          await saveConfigImage(dataUrl, id).catch(() => {});
+          const savedId = await saveConfigImage(dataUrl, id).catch(() => '');
+          if (savedId) uploadedAssetIds.add(savedId);
         }
       }
     }
@@ -708,16 +711,23 @@ export async function importConfigJson(jsonText) {
       for (const [id, txt] of Object.entries(bundleAssets.texts)) {
         if (id && (typeof txt === 'string' || isPlainObject(txt))) {
           const str = typeof txt === 'string' ? txt : JSON.stringify(txt);
-          await saveConfigText(str, id).catch(() => {});
+          const savedId = await saveConfigText(str, id).catch(() => '');
+          if (savedId) uploadedAssetIds.add(savedId);
         }
       }
     }
   }
 
   const current = getConfig();
-  const freshlyUploadedPaths = isPlainObject(current?.references?.assetPaths)
+  const prevAssetPaths = isPlainObject(current?.references?.assetPaths)
     ? { ...current.references.assetPaths }
     : {};
+  const uploadedBundlePaths = {};
+  for (const id of uploadedAssetIds) {
+    if (prevAssetPaths[id]) {
+      uploadedBundlePaths[id] = prevAssetPaths[id];
+    }
+  }
   const preservedLogs = Array.isArray(current.logs) ? current.logs : [];
   const incomingLogs = Array.isArray(payload.logs) && payload.logs.length > 0 ? payload.logs : preservedLogs;
 
@@ -726,8 +736,9 @@ export async function importConfigJson(jsonText) {
   merged.storage.target = merged.storage.target === 'server' ? 'server' : 'browser';
   merged.storage.serverStorage = {};
   merged.references.assetPaths = {
+    ...prevAssetPaths,
     ...(isPlainObject(merged.references?.assetPaths) ? merged.references.assetPaths : {}),
-    ...freshlyUploadedPaths,
+    ...uploadedBundlePaths,
   };
   attachRuntimeLogsProperty(merged, incomingLogs);
 
@@ -924,70 +935,9 @@ export function importFromLegacyChatu8() {
     cfg.storage.convertToJpeg = true;
   }
 
-  // 7. 尝试导入旧版角色预设（如有）
-  let legacyCharCount = 0;
-  const legacyCharContainers = [
-    legacy.characters,
-    legacy.characterPresets,
-    legacy.character_presets,
-    legacy.rolePresets,
-    legacy.characterProfiles,
-  ];
-  const existingCharNames = new Set((cfg.characters.items || []).map((c) => String(c.name || '').trim().toLowerCase()));
-  for (const container of legacyCharContainers) {
-    const entries = Array.isArray(container)
-      ? container.map((v) => [v?.name, v])
-      : isPlainObject(container)
-        ? Object.entries(container)
-        : [];
-    for (const [k, v] of entries) {
-      if (!isPlainObject(v)) continue;
-      const cName = String(v.name || k || '').trim();
-      if (!cName || existingCharNames.has(cName.toLowerCase())) continue;
-      const outfits = [];
-      const rawOutfits = v.outfits || v.clothes || v.costumes;
-      if (Array.isArray(rawOutfits)) {
-        rawOutfits.forEach((o, i) =>
-          outfits.push({
-            id: `outfit_${Date.now()}_${legacyCharCount}_${i}`,
-            name: String(o?.name || `服装 ${i + 1}`),
-            prompt: String(o?.prompt || o?.tags || ''),
-          })
-        );
-      } else if (isPlainObject(rawOutfits)) {
-        Object.entries(rawOutfits).forEach(([oName, oVal], i) =>
-          outfits.push({
-            id: `outfit_${Date.now()}_${legacyCharCount}_${i}`,
-            name: oName,
-            prompt: typeof oVal === 'string' ? oVal : String(oVal?.prompt || oVal?.tags || ''),
-          })
-        );
-      }
-      if (outfits.length === 0) {
-        outfits.push({
-          id: `outfit_${Date.now()}_${legacyCharCount}_0`,
-          name: '默认服装',
-          prompt: String(v.clothing || ''),
-        });
-      }
-      cfg.characters.items.push({
-        id: `char_${Date.now()}_${legacyCharCount}`,
-        name: cName,
-        aliases: Array.isArray(v.aliases) ? v.aliases.join('|') : String(v.aliases || v.triggers || ''),
-        enabled: v.enabled !== false,
-        appearance: String(v.appearance || v.prompt || v.positivePrompt || v.features || ''),
-        negativePrompt: String(v.negativePrompt || v.uc || ''),
-        refImageId: String(v.imageId || v.avatarImageId || ''),
-        bindToCharRef: false,
-        activeOutfitId: outfits[0].id,
-        outfits,
-      });
-      existingCharNames.add(cName.toLowerCase());
-      legacyCharCount++;
-    }
-  }
+  // 7. 尝试导入旧版角色预设（统一复用 importLegacyCharacters：空服装默认不锁定，有服装才锁定）
+  const legacyCharCount = importLegacyCharacters(legacy, cfg);
   if (legacyCharCount > 0) {
-    cfg.characters.enabled = true;
     summary.push(`${legacyCharCount} 个角色预设`);
   }
 
