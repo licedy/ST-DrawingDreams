@@ -6,6 +6,7 @@
 import {
   getConfig,
   saveConfig,
+  onConfigChange,
   createDefaultNaiProfile,
   getActiveNaiProfile,
   getActiveStylePreset,
@@ -58,6 +59,7 @@ import { saveConfigImage, getConfigImage, deleteConfigImage, ensureVibeStore } f
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { openImageViewerModal } from './imageViewerModal.js';
+import { openPresetAuditModal } from './presetAuditModal.js';
 import { shieldOverlayElement } from './overlayShield.js';
 import { renderHelpBtn } from './helpTip.js';
 import { bindCollapsibleSections } from './collapsible.js';
@@ -683,26 +685,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     if (isDocked) {
       const dockW = clampSyncWidth(cfg.general.panelSyncWidth);
       document.documentElement.style.setProperty('--hm-dock-w', `${dockW}px`);
-
-      // 探测酒馆聊天主列 (#sheld) 与顶部设置栏 (#top-settings-holder) 的定位模式
-      const sheldEl = document.getElementById('sheld');
-      let isFlowSheld = false;
-      if (sheldEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        const pos = window.getComputedStyle(sheldEl).position;
-        isFlowSheld = pos !== 'fixed' && pos !== 'absolute';
-      }
-      const topBarEl = document.getElementById('top-settings-holder');
-      let isTopBarFixed = false;
-      if (topBarEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-        const pos = window.getComputedStyle(topBarEl).position;
-        isTopBarFixed = pos === 'fixed' || pos === 'absolute';
-      }
-
       document.body.classList.add('hm-sync-mode-open');
       document.body.classList.toggle('hm-sync-side-left', side === 'left');
       document.body.classList.toggle('hm-sync-side-right', side === 'right');
-      document.body.classList.toggle('hm-sync-sheld-flow', isFlowSheld);
-      document.body.classList.toggle('hm-sync-topbar-fixed', isTopBarFixed);
     } else {
       clearSyncBodyClasses();
     }
@@ -889,31 +874,127 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     modal.className = 'hm-modal-backdrop';
 
     let modalGroupFilter = STYLE_ALL_GROUP;
+    let searchKeyword = '';
+    let prevStatusFilter = 'all'; // 'all' | 'missing' | 'auto' | 'manual'
+    let thumbObserver = null;
+
+    const COL_OPTIONS = [
+      { value: 0, label: '自动' },
+      { value: 3, label: '3列' },
+      { value: 4, label: '4列' },
+      { value: 5, label: '5列' },
+      { value: 6, label: '6列' },
+      { value: 8, label: '8列' },
+      { value: 10, label: '10列' },
+    ];
+
+    const disconnectThumbObserver = () => {
+      if (thumbObserver) {
+        try { thumbObserver.disconnect(); } catch {}
+        thumbObserver = null;
+      }
+    };
+
+    const applyGridCols = (gridEl, colsVal) => {
+      if (!gridEl) return;
+      const n = Number(colsVal) || 0;
+      if (n > 0) {
+        gridEl.classList.add('is-fixed-cols');
+        gridEl.style.setProperty('--hm-so-cols', String(n));
+      } else {
+        gridEl.classList.remove('is-fixed-cols');
+        gridEl.style.removeProperty('--hm-so-cols');
+      }
+    };
+
+    const hydrateThumbBox = (box) => {
+      if (!box || box.dataset.loaded === '1') return;
+      const imgId = box.dataset.sprev;
+      if (!imgId) return;
+      box.dataset.loaded = '1';
+      const badgesHtml = Array.from(box.querySelectorAll('.hm-style-active-badge, .hm-style-auto-badge'))
+        .map((el) => el.outerHTML)
+        .join('');
+      getConfigImage(imgId)
+        .then((url) => {
+          if (!box.isConnected) return;
+          if (url) {
+            box.innerHTML = `${badgesHtml}<img src="${escapeHtml(url)}" alt="画风预览" loading="lazy" />`;
+            box.style.cursor = 'zoom-in';
+            box.onclick = () => {
+              openLightbox({ src: url, rawTag: box.closest('.hm-style-card')?.dataset.sname || '' });
+            };
+          } else {
+            box.innerHTML = `${badgesHtml}<span>图已丢失</span>`;
+          }
+        })
+        .catch(() => {
+          if (box.isConnected) box.innerHTML = `${badgesHtml}<span>读取失败</span>`;
+        });
+    };
 
     const renderModalInner = () => {
+      disconnectThumbObserver();
       const { groups: styleGroups } = ensureStyleGroups(cfg);
       const presets = cfg.styles.presets || {};
       const allNames = Object.keys(presets);
-      const names = getStylePresetNamesByGroup(modalGroupFilter, cfg);
+      const groupNames = getStylePresetNamesByGroup(modalGroupFilter, cfg);
+      const kw = searchKeyword.trim().toLowerCase();
+      const names = groupNames.filter((name) => {
+        if (kw && !name.toLowerCase().includes(kw)) return false;
+        const p = presets[name] || {};
+        const hasPrev = Boolean(p.previewImageId);
+        const isAuto = hasPrev && p.previewSource === 'auto';
+        if (prevStatusFilter === 'missing') return !hasPrev;
+        if (prevStatusFilter === 'auto') return isAuto;
+        if (prevStatusFilter === 'manual') return hasPrev && !isAuto;
+        return true;
+      });
       const activeName = cfg.styles.activePresetId;
+      const savedCols = Number(cfg.styles.organizerCols) || 0;
+
+      const missingCnt = groupNames.filter((n) => !presets[n]?.previewImageId).length;
+      const autoCnt = groupNames.filter((n) => presets[n]?.previewImageId && presets[n]?.previewSource === 'auto').length;
+      const manualCnt = groupNames.length - missingCnt - autoCnt;
 
       modal.innerHTML = `
-        <div class="hm-modal-card" style="max-width:680px;" role="dialog" aria-modal="true" aria-label="整理全部画风预览图">
+        <div class="hm-modal-card hm-modal-card-wide" role="dialog" aria-modal="true" aria-label="整理全部画风预览图">
           <div class="hm-modal-head">
             <h3 class="hm-modal-title">
               整理全部画风预览图（${names.length}/${allNames.length}）
               ${renderHelpBtn(
-                '这里可以按分组浏览、上传、更换或清除每一套画风预设的预览图。\n你也可以在图库或聊天里单击任意生成的图，点「设为画风预览」直接绑定过来。',
+                '这里可以按分组、状态与关键词快速浏览全部画风预设，并自由调整每排显示张数。\n未手动设图的画风在开启自动预览后会随最新出图自动更新（左上/右上标“自动”）；点“锁定”、上传新图或从看图器“设为画风预览”后即永久固定，不再被覆盖。',
                 '画风预览整理说明'
               )}
             </h3>
-            <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-audit">AI 体检整理</button>
+              <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
+            </div>
           </div>
-          <div class="hm-modal-body" data-hm-scroll-key="style_organizer:${escapeHtml(modalGroupFilter)}">
+          <div class="hm-so-toolbar">
+            <div class="hm-so-toolbar-left">
+              <input type="text" class="hm-input hm-so-search" id="hm-so-search" value="${escapeHtml(searchKeyword)}" placeholder="搜索画风名称..." />
+              <div class="hm-so-filter-chips" id="hm-so-status">
+                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'all' ? ' is-active' : ''}" data-pf="all">全部(${groupNames.length})</button>
+                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'missing' ? ' is-active' : ''}" data-pf="missing">无预览(${missingCnt})</button>
+                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'auto' ? ' is-active' : ''}" data-pf="auto">自动(${autoCnt})</button>
+                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'manual' ? ' is-active' : ''}" data-pf="manual">已锁定(${manualCnt})</button>
+              </div>
+            </div>
+            <div class="hm-so-cols-bar" id="hm-so-cols" title="切换每排显示的画风卡片数量">
+              <span class="hm-so-cols-lbl">每排</span>
+              ${COL_OPTIONS.map(
+                (opt) =>
+                  `<button type="button" class="hm-so-col-btn${savedCols === opt.value ? ' is-active' : ''}" data-cols="${opt.value}">${opt.label}</button>`
+              ).join('')}
+            </div>
+          </div>
+          <div class="hm-modal-body" id="hm-so-body" data-hm-scroll-key="style_organizer:${escapeHtml(modalGroupFilter)}">
             ${
               styleGroups.length > 1
                 ? `<div class="hm-style-group-pills" id="hm-so-groups">
-                     <button type="button" class="hm-style-group-pill${modalGroupFilter === STYLE_ALL_GROUP ? ' is-active' : ''}" data-sg="${STYLE_ALL_GROUP}">全部（${allNames.length}）</button>
+                     <button type="button" class="hm-style-group-pill${modalGroupFilter === STYLE_ALL_GROUP ? ' is-active' : ''}" data-sg="${STYLE_ALL_GROUP}">全部分组（${allNames.length}）</button>
                      ${styleGroups
                        .map((g) => {
                          const cnt = getStylePresetNamesByGroup(g, cfg).length;
@@ -923,24 +1004,27 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                    </div>`
                 : ''
             }
-            <div class="hm-style-grid" id="hm-so-grid">
+            <div class="hm-style-grid${savedCols > 0 ? ' is-fixed-cols' : ''}" id="hm-so-grid"${savedCols > 0 ? ` style="--hm-so-cols:${savedCols};"` : ''}>
               ${
                 names.length === 0
-                  ? `<div class="hm-notice" style="grid-column:1/-1;">该分组暂无画风预设。</div>`
+                  ? `<div class="hm-notice" style="grid-column:1/-1;">当前筛选条件下暂无画风预设。</div>`
                   : names
                       .map((name) => {
                         const p = presets[name] || {};
                         const isActive = name === activeName;
                         const hasPrev = Boolean(p.previewImageId);
+                        const isAuto = hasPrev && p.previewSource === 'auto';
                         return `
                           <div class="hm-style-card${isActive ? ' is-active' : ''}" data-sname="${escapeHtml(name)}">
                             <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}">
                               ${isActive ? `<span class="hm-style-active-badge">使用中</span>` : ''}
+                              ${isAuto ? `<span class="hm-style-auto-badge" title="自动跟随最新出图，点锁定或传图后不再覆盖">自动</span>` : ''}
                               <span>${hasPrev ? '加载中...' : '未设预览图'}</span>
                             </div>
                             <div class="hm-style-card-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
                             <div class="hm-style-card-actions">
                               ${isActive ? '' : `<button type="button" class="hm-btn hm-btn-xs hm-so-use">使用</button>`}
+                              ${isAuto ? `<button type="button" class="hm-btn hm-btn-xs hm-so-lock" title="锁定当前自动预览图，不再随新出图更新">锁定</button>` : ''}
                               <button type="button" class="hm-btn hm-btn-xs hm-so-upload">${hasPrev ? '换图' : '传图'}</button>
                               ${hasPrev ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-so-clear">清除</button>` : ''}
                             </div>
@@ -959,6 +1043,64 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       let pendingUploadStyleName = '';
       const fileInput = modal.querySelector('#hm-so-file');
+      const bodyEl = modal.querySelector('#hm-so-body');
+      const gridEl = modal.querySelector('#hm-so-grid');
+      const searchInput = modal.querySelector('#hm-so-search');
+
+      modal.querySelector('#hm-so-open-audit')?.addEventListener('click', () => {
+        disconnectThumbObserver();
+        closeActiveDropdown();
+        modal.remove();
+        openPresetAuditModal({
+          focusStyleName: cfg.styles.activePresetId,
+          onAppliedToDraft: () => {
+            if (activeTab === 'studio') renderStudioPage();
+          },
+          onSwitchStyle: () => {
+            if (activeTab === 'studio') renderStudioPage();
+          },
+          onDataChanged: () => {
+            if (activeTab === 'studio') renderStudioPage();
+          },
+        });
+      });
+
+      // 列数切换：直接原地改 CSS Grid 列数，零重绘零闪图！
+      modal.querySelectorAll('#hm-so-cols .hm-so-col-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const colsVal = Number(btn.dataset.cols) || 0;
+          cfg.styles.organizerCols = colsVal;
+          saveConfig('styles', false);
+          applyGridCols(gridEl, colsVal);
+          modal.querySelectorAll('#hm-so-cols .hm-so-col-btn').forEach((b) => {
+            b.classList.toggle('is-active', Number(b.dataset.cols) === colsVal);
+          });
+        });
+      });
+
+      // 搜索过滤（轻量防抖，保留输入框焦点与光标）
+      let searchTimer = null;
+      searchInput?.addEventListener('input', (e) => {
+        searchKeyword = e.target.value;
+        const caret = e.target.selectionStart ?? searchKeyword.length;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+          renderModalInner();
+          const nextInput = modal.querySelector('#hm-so-search');
+          if (nextInput) {
+            nextInput.focus();
+            try { nextInput.setSelectionRange(caret, caret); } catch {}
+          }
+        }, 120);
+      });
+
+      // 预览状态筛选
+      modal.querySelectorAll('#hm-so-status .hm-style-group-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          prevStatusFilter = btn.dataset.pf || 'all';
+          renderModalInner();
+        });
+      });
 
       modal.querySelectorAll('#hm-so-groups .hm-style-group-pill').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -967,26 +1109,24 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         });
       });
 
-      modal.querySelectorAll('[data-sprev]').forEach((box) => {
-        const imgId = box.dataset.sprev;
-        if (!imgId) return;
-        const badgeHtml = box.querySelector('.hm-style-active-badge')?.outerHTML || '';
-        getConfigImage(imgId)
-          .then((url) => {
-            if (url) {
-              box.innerHTML = `${badgeHtml}<img src="${escapeHtml(url)}" alt="画风预览" />`;
-              box.style.cursor = 'zoom-in';
-              box.addEventListener('click', () => {
-                openLightbox({ src: url, rawTag: box.closest('.hm-style-card')?.dataset.sname || '' });
-              });
-            } else {
-              box.innerHTML = `${badgeHtml}<span>图已丢失</span>`;
+      // IntersectionObserver 缩略图视口懒加载（160+ 套预设秒开不卡顿）
+      const thumbBoxes = Array.from(modal.querySelectorAll('[data-sprev]')).filter((b) => b.dataset.sprev);
+      if (typeof IntersectionObserver !== 'undefined' && bodyEl && thumbBoxes.length > 0) {
+        thumbObserver = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const box = entry.target;
+              thumbObserver?.unobserve(box);
+              hydrateThumbBox(box);
             }
-          })
-          .catch(() => {
-            box.innerHTML = `${badgeHtml}<span>读取失败</span>`;
-          });
-      });
+          },
+          { root: bodyEl, rootMargin: '400px 0px' }
+        );
+        thumbBoxes.forEach((b) => thumbObserver.observe(b));
+      } else {
+        thumbBoxes.forEach((b) => hydrateThumbBox(b));
+      }
 
       modal.querySelectorAll('.hm-style-card').forEach((card) => {
         const sName = card.dataset.sname;
@@ -997,6 +1137,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           if (activeTab === 'studio') renderStudioPage();
           showToast(`已切换画风为「${sName}」`, 'success');
         });
+        card.querySelector('.hm-so-lock')?.addEventListener('click', () => {
+          const p = cfg.styles.presets[sName];
+          if (!p?.previewImageId) return;
+          p.previewSource = 'manual';
+          syncPresetAssetFieldToBaseline('style', sName, 'previewSource', 'manual', cfg);
+          saveConfig('styles', true);
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          showToast(`已锁定「${sName}」的预览图，后续出图不再覆盖`, 'success');
+        });
         card.querySelector('.hm-so-upload')?.addEventListener('click', () => {
           pendingUploadStyleName = sName;
           fileInput.click();
@@ -1006,7 +1156,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           if (p?.previewImageId) {
             await deleteConfigImage(p.previewImageId);
             p.previewImageId = '';
+            p.previewSource = '';
             syncPresetAssetFieldToBaseline('style', sName, 'previewImageId', '', cfg);
+            syncPresetAssetFieldToBaseline('style', sName, 'previewSource', '', cfg);
             saveConfig('styles', true);
             renderModalInner();
             if (activeTab === 'studio') renderStudioPage();
@@ -1024,11 +1176,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           const thumbUrl = await compressPreviewFile(file, 1600);
           const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
           targetPreset.previewImageId = id;
+          targetPreset.previewSource = 'manual';
           syncPresetAssetFieldToBaseline('style', pendingUploadStyleName, 'previewImageId', id, cfg);
+          syncPresetAssetFieldToBaseline('style', pendingUploadStyleName, 'previewSource', 'manual', cfg);
           saveConfig('styles', true);
           renderModalInner();
           if (activeTab === 'studio') renderStudioPage();
-          showToast(`已更新「${pendingUploadStyleName}」的预览图`, 'success');
+          showToast(`已更新并锁定「${pendingUploadStyleName}」的预览图`, 'success');
         } catch (err) {
           showToast(err?.message || '上传预览图失败', 'error');
         } finally {
@@ -1042,6 +1196,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     modal.addEventListener('click', (e) => {
       if (e.target === modal || e.target.closest('[data-act="close"]')) {
+        disconnectThumbObserver();
         closeActiveDropdown();
         modal.remove();
       }
@@ -1745,7 +1900,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               '画风预设与分组说明'
             )}
           </h3>
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">整理预览</button>
+          <div class="hm-btn-group">
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-audit">AI 体检整理</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">整理预览</button>
+          </div>
         </div>
 
         <!-- 画风分组筛选栏 -->
@@ -1819,6 +1977,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         <!-- 当前画风预览图与所属分组条 -->
         <div class="hm-style-preview-row">
           <div class="hm-style-preview-box${stylePreset.previewImageId ? ' has-img' : ''}" id="hm-style-preview-box">
+            ${stylePreset.previewImageId && stylePreset.previewSource === 'auto' ? `<span class="hm-style-auto-badge" title="自动跟随最新出图">自动</span>` : ''}
             <span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>
           </div>
           <div class="hm-style-preview-ops">
@@ -1836,10 +1995,19 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </div>
             <div class="hm-btn-group">
               <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '更换预览图' : '上传预览图'}</button>
+              ${stylePreset.previewImageId && stylePreset.previewSource === 'auto' ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-s-lock-style-prev" title="锁定当前自动预览图，以后新出图不再覆盖">锁定</button>` : ''}
               ${stylePreset.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-clear-style-prev">清除</button>` : ''}
               <input type="file" id="hm-s-style-prev-file" accept="image/*" style="display:none;" />
             </div>
-            <div class="hm-hint" style="margin-top:2px;">${stylePreset.previewImageId ? '点击左侧高清预览图可放大查看' : '传图后按原图清晰度保存，不糊脸'}</div>
+            <div class="hm-hint" id="hm-style-preview-hint" style="margin-top:2px;">${
+              stylePreset.previewImageId
+                ? stylePreset.previewSource === 'auto'
+                  ? '自动跟随最新出图 · 点「锁定」或上传/推送后不再覆盖'
+                  : '已手动锁定预览图 · 点击左侧高清图可放大查看'
+                : cfg.styles.autoPreviewFromGen !== false
+                  ? '暂无预览 · 使用本画风出图将自动设为预览，传图后锁定'
+                  : '传图后按原图清晰度保存，不糊脸'
+            }</div>
           </div>
         </div>
 
@@ -1848,6 +2016,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           title: '每次出图随机抽画风',
           help: '有 2 套以上画风预设时，每张图随机抽一套画风预设。',
           checked: cfg.styles.randomEnabled,
+        })}
+
+        ${renderToggleHtml({
+          id: 'hm-s-autoPreviewFromGen',
+          title: '无预览图时自动用最新出图作为预览',
+          help: '仅对未手动设置预览图的画风生效：每次出图完成后在后台自动压成轻量缩略图作为预览并跟随最新出图更新；一旦你手动上传、从看图器推送或点击锁定，就会固定不再覆盖。原地覆写不堆积废图，几乎零性能消耗。',
+          checked: cfg.styles.autoPreviewFromGen !== false,
         })}
 
         <div class="hm-field" style="margin-top:8px;">
@@ -2373,22 +2548,33 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     const stylePrevBox = contentEl.querySelector('#hm-style-preview-box');
     if (stylePrevBox && stylePreset.previewImageId) {
+      const autoBadge = stylePreset.previewSource === 'auto' ? `<span class="hm-style-auto-badge" title="自动跟随最新出图">自动</span>` : '';
       getConfigImage(stylePreset.previewImageId)
         .then((url) => {
+          if (!stylePrevBox.isConnected) return;
           if (url) {
-            stylePrevBox.innerHTML = `<img src="${escapeHtml(url)}" alt="画风预览" />`;
+            stylePrevBox.innerHTML = `${autoBadge}<img src="${escapeHtml(url)}" alt="画风预览" />`;
             stylePrevBox.style.cursor = 'zoom-in';
-            stylePrevBox.addEventListener('click', () => {
+            stylePrevBox.onclick = () => {
               openLightbox({ src: url, rawTag: styleId });
-            });
+            };
           } else {
-            stylePrevBox.innerHTML = `<span>图已丢失</span>`;
+            stylePrevBox.innerHTML = `${autoBadge}<span>图已丢失</span>`;
           }
         })
         .catch(() => {
-          stylePrevBox.innerHTML = `<span>读取失败</span>`;
+          if (stylePrevBox.isConnected) stylePrevBox.innerHTML = `${autoBadge}<span>读取失败</span>`;
         });
     }
+
+    contentEl.querySelector('#hm-s-open-style-audit')?.addEventListener('click', () => {
+      openPresetAuditModal({
+        focusStyleName: styleId,
+        onAppliedToDraft: () => renderStudioPage(),
+        onSwitchStyle: () => renderStudioPage(),
+        onDataChanged: () => renderStudioPage(),
+      });
+    });
 
     contentEl.querySelector('#hm-s-open-style-org')?.addEventListener('click', () => {
       openStylePreviewOrganizerModal();
@@ -2403,10 +2589,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const thumbUrl = await compressPreviewFile(file, 1600);
         const imgId = await saveConfigImage(thumbUrl, stylePreset.previewImageId || '');
         stylePreset.previewImageId = imgId;
+        stylePreset.previewSource = 'manual';
         syncPresetAssetFieldToBaseline('style', styleId, 'previewImageId', imgId, cfg);
+        syncPresetAssetFieldToBaseline('style', styleId, 'previewSource', 'manual', cfg);
         saveConfig('styles', true);
         renderStudioPage();
-        showToast(`已更新画风「${styleId}」的预览图`, 'success');
+        showToast(`已更新并锁定画风「${styleId}」的预览图`, 'success');
       } catch (err) {
         showToast(err?.message || '上传预览图失败', 'error');
       } finally {
@@ -2414,11 +2602,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
+    contentEl.querySelector('#hm-s-lock-style-prev')?.addEventListener('click', () => {
+      if (!stylePreset.previewImageId) return;
+      stylePreset.previewSource = 'manual';
+      syncPresetAssetFieldToBaseline('style', styleId, 'previewSource', 'manual', cfg);
+      saveConfig('styles', true);
+      renderStudioPage();
+      showToast(`已锁定画风「${styleId}」的预览图，后续出图不再覆盖`, 'success');
+    });
+
     contentEl.querySelector('#hm-s-clear-style-prev')?.addEventListener('click', async () => {
       if (stylePreset.previewImageId) {
         await deleteConfigImage(stylePreset.previewImageId);
         stylePreset.previewImageId = '';
+        stylePreset.previewSource = '';
         syncPresetAssetFieldToBaseline('style', styleId, 'previewImageId', '', cfg);
+        syncPresetAssetFieldToBaseline('style', styleId, 'previewSource', '', cfg);
         saveConfig('styles', true);
         renderStudioPage();
         showToast(`已清除画风「${styleId}」的预览图`);
@@ -2601,6 +2800,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-randomStyle').addEventListener('change', (e) => {
       cfg.styles.randomEnabled = e.target.checked;
       saveConfig('styles');
+    });
+    contentEl.querySelector('#hm-s-autoPreviewFromGen')?.addEventListener('change', (e) => {
+      cfg.styles.autoPreviewFromGen = e.target.checked;
+      saveConfig('styles');
+      const hintEl = contentEl.querySelector('#hm-style-preview-hint');
+      if (hintEl && !stylePreset.previewImageId) {
+        hintEl.textContent = e.target.checked
+          ? '暂无预览 · 使用本画风出图将自动设为预览，传图后锁定'
+          : '传图后按原图清晰度保存，不糊脸';
+      }
     });
     const syncFixedPre = (e) => {
       stylePreset.fixedPrompt = e.target.value;
@@ -3796,6 +4005,35 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       openPanel();
     }
   }
+
+  // 同步分屏模式下，若后台自动更新了当前画风的预览图，仅原地无感刷新预览盒，不打断草稿输入焦点
+  onConfigChange((nextCfg, reason) => {
+    if (reason !== 'styles-autopreview') return;
+    if (!backdrop.classList.contains('is-open') && !embedded) return;
+    if (activeTab !== 'studio') return;
+    const prevBox = contentEl.querySelector('#hm-style-preview-box');
+    if (!prevBox) return;
+    const curStyleId = nextCfg?.styles?.activePresetId;
+    const curPreset = curStyleId ? nextCfg?.styles?.presets?.[curStyleId] : null;
+    if (!curPreset?.previewImageId) return;
+    const badgeHtml =
+      curPreset.previewSource === 'auto'
+        ? `<span class="hm-style-auto-badge" title="自动跟随最新出图">自动</span>`
+        : '';
+    getConfigImage(curPreset.previewImageId)
+      .then((url) => {
+        if (!url || !prevBox.isConnected) return;
+        prevBox.classList.add('has-img');
+        prevBox.innerHTML = `${badgeHtml}<img src="${escapeHtml(url)}" alt="画风预览" />`;
+        prevBox.style.cursor = 'zoom-in';
+        prevBox.onclick = () => openLightbox({ src: url, rawTag: curStyleId });
+        const hintEl = contentEl.querySelector('#hm-style-preview-hint');
+        if (hintEl && curPreset.previewSource === 'auto') {
+          hintEl.textContent = '自动跟随最新出图 · 点「锁定」或上传/推送后不再覆盖';
+        }
+      })
+      .catch(() => {});
+  });
 
   renderNav();
   if (embedded) {

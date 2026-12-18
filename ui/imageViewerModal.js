@@ -352,7 +352,9 @@ export async function openImageViewerModal({
         if (!thumbUrl) throw new Error('无法读取该图片数据以生成预览');
         const imgId = await saveConfigImage(thumbUrl, presets[targetName].previewImageId || '');
         presets[targetName].previewImageId = imgId;
+        presets[targetName].previewSource = 'manual';
         syncPresetAssetFieldToBaseline('style', targetName, 'previewImageId', imgId, cfg);
+        syncPresetAssetFieldToBaseline('style', targetName, 'previewSource', 'manual', cfg);
         saveConfig('styles', true);
         stylePickerOpen = false;
         renderStylePicker();

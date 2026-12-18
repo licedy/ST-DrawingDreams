@@ -758,7 +758,7 @@ async function callOpenAICompat(messages, cfg, { maxTokens = 1024 } = {}) {
 /**
  * 统一调用当前配置的副 AI（自动按 provider 路由：复用酒馆 / Google AI Studio / OpenAI 兼容）
  */
-async function callAssistantChat(messages, cfg = getConfig(), options = {}) {
+export async function callAssistantChat(messages, cfg = getConfig(), options = {}) {
   const maxTokens = options.maxTokens ?? Number(cfg.assistant?.maxTokens || 1024);
   const provider = getAssistantProvider(cfg);
   if (provider === 'st_current') {

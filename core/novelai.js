@@ -12,6 +12,7 @@ import {
   pickEffectiveStylePreset,
   appendGenLog,
   saveConfig,
+  syncPresetAssetFieldToBaseline,
 } from './config.js';
 import { extractImageBase64FromResponse } from './zip.js';
 import { saveImageToCache, normalizeTagForKey } from './storage.js';
@@ -22,6 +23,7 @@ import {
   resolveDirectorRefPayloadForModel,
   getActiveVibeList,
   isVibeActiveForStyle,
+  saveConfigImage,
 } from './references.js';
 
 export const NAI_MODELS = [
@@ -934,6 +936,11 @@ export function generateImageWithNovelAI(
         notes: runtimeNotes.join(' | '),
       });
 
+      // 非阻塞后台更新画风自动预览图（仅针对未设预览图或处于自动跟随态的预设，手动上传/推送过的永不覆盖）
+      maybeAutoUpdateStylePreview(req.styleName, dataUrl, cfg).catch((err) => {
+        console.warn('[绘梦] 自动更新画风预览图失败（已忽略）:', err);
+      });
+
       return {
         ...saved,
         durationSec,
@@ -1189,3 +1196,88 @@ export function inpaintImageWithNovelAI({
   serialChain = serialChain.catch(() => {});
   return taskPromise;
 }
+
+/**
+ * 将刚生成的图片在浏览器内存中压缩为轻量画风预览图（maxSide=768px，约 40~90KB）
+ */
+function makeLightweightStyleThumb(dataUrl, maxSide = 768) {
+  if (!dataUrl || typeof document === 'undefined' || typeof Image === 'undefined') {
+    return Promise.resolve(dataUrl || '');
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width || 1;
+        const h = img.naturalHeight || img.height || 1;
+        const scale = Math.min(1, maxSide / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, tw, th);
+        ctx.drawImage(img, 0, 0, tw, th);
+        let out = '';
+        try {
+          out = canvas.toDataURL('image/webp', 0.88);
+          if (!out || !out.startsWith('data:image/webp')) out = '';
+        } catch {
+          out = '';
+        }
+        if (!out) {
+          out = canvas.toDataURL('image/jpeg', 0.88);
+        }
+        resolve(out || dataUrl);
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * 生图成功后自动将该画风的最新出图设为预览图：
+ * - 仅在开启 `cfg.styles.autoPreviewFromGen` 且该画风未设预览图（或当前预览图本来就是自动跟随生成的）时触发；
+ * - 凡是用户手动上传或从看图器推送过的预览图（`previewSource === 'manual'` 或旧版已有 `previewImageId`），均自动锁定绝不覆盖；
+ * - 复用并原地覆写同一个 `previewImageId`，不堆积废图文件，且只同步资源字段基线不泄漏未保存草稿。
+ */
+export async function maybeAutoUpdateStylePreview(styleName, dataUrl, cfg = getConfig()) {
+  if (!styleName || !dataUrl) return false;
+  if (cfg?.styles?.autoPreviewFromGen === false) return false;
+  const preset = cfg?.styles?.presets?.[styleName];
+  if (!preset) return false;
+
+  // 若已有预览图且并非自动生成（含用户手动上传/推送或升级前已存在的预览图），严格锁定跳过
+  if (preset.previewImageId && preset.previewSource !== 'auto') {
+    return false;
+  }
+
+  const thumbUrl = await makeLightweightStyleThumb(dataUrl, 768);
+  if (!thumbUrl) return false;
+
+  const imgId = await saveConfigImage(thumbUrl, preset.previewImageId || '');
+  if (!imgId) return false;
+
+  // 异步压缩/上传期间再次校验：若用户刚好手动换了图则不覆盖
+  const latestPreset = cfg?.styles?.presets?.[styleName];
+  if (!latestPreset || (latestPreset.previewImageId && latestPreset.previewSource !== 'auto' && latestPreset.previewImageId !== imgId)) {
+    return false;
+  }
+
+  latestPreset.previewImageId = imgId;
+  latestPreset.previewSource = 'auto';
+  syncPresetAssetFieldToBaseline('style', styleName, 'previewImageId', imgId, cfg);
+  syncPresetAssetFieldToBaseline('style', styleName, 'previewSource', 'auto', cfg);
+  saveConfig('styles-autopreview', false);
+  return true;
+}
+

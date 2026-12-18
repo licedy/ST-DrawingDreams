@@ -3229,6 +3229,7 @@ body.hm-sync-mode-open.hm-sync-side-right:not(.hm-viewer-open) > .hm-toast-stack
 }
 
 .hm-style-preview-box {
+  position: relative;
   width: 132px;
   height: 176px;
   border-radius: 10px;
@@ -3322,8 +3323,19 @@ body.hm-sync-mode-open.hm-sync-side-right:not(.hm-viewer-open) > .hm-toast-stack
 
 .hm-style-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.hm-style-grid.is-fixed-cols {
+  grid-template-columns: repeat(var(--hm-so-cols, 5), minmax(0, 1fr));
+}
+
+@media (max-width: 560px) {
+  .hm-style-grid.is-fixed-cols {
+    grid-template-columns: repeat(min(var(--hm-so-cols, 3), 4), minmax(0, 1fr));
+    gap: 6px;
+  }
 }
 
 .hm-style-card {
@@ -3787,52 +3799,7 @@ body.hm-sync-mode-open.hm-sync-side-right:not(.hm-viewer-open) > .hm-toast-stack
   background: var(--hm-accent);
 }
 
-/* 同步分屏开启时，将酒馆聊天列 (#sheld) 与顶部栏 (#top-settings-holder) 平滑推入剩余视野区域 */
-body.hm-sync-mode-open.hm-sync-side-left:not(.hm-sync-sheld-flow) #sheld {
-  left: var(--hm-dock-w, 440px) !important;
-  right: 0 !important;
-  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
-  margin-left: auto !important;
-  margin-right: auto !important;
-  transform: none !important;
-}
-
-body.hm-sync-mode-open.hm-sync-side-right:not(.hm-sync-sheld-flow) #sheld {
-  left: 0 !important;
-  right: var(--hm-dock-w, 440px) !important;
-  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
-  margin-left: auto !important;
-  margin-right: auto !important;
-  transform: none !important;
-}
-
-body.hm-sync-mode-open.hm-sync-side-left.hm-sync-topbar-fixed #top-settings-holder {
-  left: var(--hm-dock-w, 440px) !important;
-  right: 0 !important;
-  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
-  margin-left: auto !important;
-  margin-right: auto !important;
-}
-
-body.hm-sync-mode-open.hm-sync-side-right.hm-sync-topbar-fixed #top-settings-holder {
-  left: 0 !important;
-  right: var(--hm-dock-w, 440px) !important;
-  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
-  margin-left: auto !important;
-  margin-right: auto !important;
-}
-
-body.hm-sync-mode-open.hm-sync-side-left.hm-sync-sheld-flow #sheld {
-  margin-left: var(--hm-dock-w, 440px) !important;
-  width: calc(100% - var(--hm-dock-w, 440px)) !important;
-  max-width: calc(100% - var(--hm-dock-w, 440px)) !important;
-}
-
-body.hm-sync-mode-open.hm-sync-side-right.hm-sync-sheld-flow #sheld {
-  margin-right: var(--hm-dock-w, 440px) !important;
-  width: calc(100% - var(--hm-dock-w, 440px)) !important;
-  max-width: calc(100% - var(--hm-dock-w, 440px)) !important;
-}
+/* 同步分屏模式纯悬浮贴边于页面之上，绝不改动酒馆 #sheld 或顶部栏自身排版 */
 
 body.hm-sync-resizing,
 body.hm-sync-resizing * {
@@ -3893,5 +3860,394 @@ body.hm-sync-resizing * {
   border: 1px solid var(--hm-accent-border);
   vertical-align: middle;
 }
+
+/* ==================== 宽屏画风预览整理器 & 自动预览角标 ==================== */
+.hm-modal-card-wide {
+  width: min(94vw, 1520px);
+  max-width: min(94vw, 1520px);
+  max-height: 90vh;
+}
+
+.hm-modal-card-audit {
+  width: min(92vw, 880px);
+  max-width: min(92vw, 880px);
+  max-height: 88vh;
+}
+
+@media (max-width: 640px) {
+  .hm-modal-card-wide,
+  .hm-modal-card-audit {
+    width: 96vw;
+    max-width: 96vw;
+    max-height: 92vh;
+  }
+}
+
+.hm-so-toolbar {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hm-so-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 220px;
+}
+
+.hm-so-search {
+  width: 180px;
+  min-width: 130px;
+  max-width: 240px;
+  min-height: 30px;
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.hm-so-filter-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.hm-so-cols-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 5px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+  flex-wrap: wrap;
+}
+
+.hm-so-cols-lbl {
+  font-size: 11px;
+  color: var(--hm-text-muted);
+  padding: 0 4px;
+  white-space: nowrap;
+}
+
+.hm-so-col-btn {
+  min-height: 24px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--hm-text-soft);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.hm-so-col-btn:hover {
+  background: var(--hm-surface-hover);
+  color: var(--hm-text);
+}
+
+.hm-so-col-btn.is-active {
+  background: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-weight: 600;
+}
+
+.hm-style-auto-badge {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  z-index: 2;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(20, 22, 28, 0.72);
+  color: #f3f5f8;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.25;
+  backdrop-filter: blur(4px);
+}
+
+/* ==================== 画风预设体检与 AI 整理助手弹窗 ==================== */
+.hm-audit-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-audit-tab {
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+  color: var(--hm-text-soft);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.hm-audit-tab.is-active {
+  background: var(--hm-accent);
+  border-color: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-weight: 600;
+}
+
+.hm-audit-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 600px) {
+  .hm-audit-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.hm-audit-stat {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.hm-audit-stat.is-warn {
+  border-color: var(--hm-accent-border);
+  background: var(--hm-accent-soft);
+}
+
+.hm-audit-stat-num {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--hm-text);
+}
+
+.hm-audit-stat-lbl {
+  font-size: 11px;
+  color: var(--hm-text-muted);
+}
+
+.hm-audit-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.hm-audit-section {
+  margin-bottom: 12px;
+}
+
+.hm-audit-sec-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hm-text);
+  margin-bottom: 7px;
+}
+
+.hm-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.hm-audit-item {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-audit-item-compact {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+}
+
+.hm-audit-item-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.hm-audit-item-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hm-text);
+  word-break: break-word;
+}
+
+.hm-audit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.hm-audit-badge.is-err {
+  background: var(--hm-danger-soft);
+  color: var(--hm-danger);
+  border: 1px solid var(--hm-danger-border);
+}
+
+.hm-audit-badge.is-warn {
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  border: 1px solid var(--hm-accent-border);
+}
+
+.hm-audit-badge.is-info {
+  background: var(--hm-surface);
+  color: var(--hm-text-soft);
+  border: 1px solid var(--hm-border);
+}
+
+.hm-audit-issue-ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--hm-text-soft);
+}
+
+.hm-audit-issue-ul li.is-error {
+  color: var(--hm-danger);
+}
+
+.hm-audit-chip-ops {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hm-audit-dup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--hm-surface);
+  border: 1px solid var(--hm-border);
+}
+
+.hm-audit-dup-name {
+  font-size: 12px;
+  color: var(--hm-text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hm-audit-diff-line {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--hm-text-muted);
+  word-break: break-word;
+}
+
+.hm-audit-ai-card {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-audit-ai-summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--hm-text);
+  line-height: 1.5;
+}
+
+.hm-audit-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+@media (max-width: 640px) {
+  .hm-audit-diff-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hm-audit-diff-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hm-text-muted);
+  margin-bottom: 4px;
+}
+
+.hm-audit-code {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-input-bg);
+  color: var(--hm-text-soft);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.hm-audit-code.is-new {
+  border-color: var(--hm-accent-border);
+  color: var(--hm-text);
+}
+
+.hm-audit-ai-reply {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  color: var(--hm-text);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
 
 
