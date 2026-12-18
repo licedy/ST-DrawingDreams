@@ -13,8 +13,14 @@ import {
   getStorageCompressionMode,
   normalizeStyleVibeOverride,
   STYLE_ALL_GROUP,
+  STYLE_FAV_GROUP,
   ensureStyleGroups,
   getStylePresetNamesByGroup,
+  getFavoriteStylePresetNames,
+  toggleStyleFavorite,
+  renameObjectKeyInPlace,
+  renameStyleGroupInConfig,
+  renameStylePresetInConfig,
   exportConfigJson,
   exportFullConfigBundleJson,
   importConfigJson,
@@ -456,13 +462,8 @@ function compressPreviewFile(file, maxSide = 2048) {
   });
 }
 
-function renameObjectKeyInPlace(obj, oldKey, newKey) {
-  if (!obj || typeof obj !== 'object' || oldKey === newKey || !(oldKey in obj)) return;
-  const entries = Object.entries(obj);
-  for (const k of Object.keys(obj)) delete obj[k];
-  for (const [k, v] of entries) {
-    obj[k === oldKey ? newKey : k] = v;
-  }
+function renderStarSvg(filled = false) {
+  return `<svg class="hm-star-svg${filled ? ' is-filled' : ''}" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 2.4l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.29l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.4z"/></svg>`;
 }
 
 function getGalleryItemKey(item) {
@@ -474,7 +475,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   let activeTab = 'general';
   let keyVisible = false;
   let connState = null; // { ok, text }
-  let inlineMode = null; // null | 'new-profile' | 'new-style' | 'confirm-prune' | 'confirm-batch-delete' | 'confirm-clear-logs'
+  let inlineMode = null; // null | 'new-profile' | 'ren-profile' | 'new-sgroup' | 'ren-sgroup' | 'new-style' | 'ren-style' | 'confirm-prune' | 'confirm-batch-delete' | 'confirm-clear-logs'
+  let sgroupRenameTarget = '';
   let pendingPruneDays = null;
   let galleryItems = [];
   let galleryStats = { totalCount: 0, dbCount: 0, serverCount: 0, legacyServerCount: 0, totalBytes: 0 };
@@ -877,6 +879,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     let modalGroupFilter = STYLE_ALL_GROUP;
     let searchKeyword = '';
     let prevStatusFilter = 'all'; // 'all' | 'missing' | 'auto' | 'manual'
+    let modalGroupEditor = ''; // '' | 'new' | 'rename'
+    let modalRenameGroupTarget = '';
+    let renamingCardName = '';
     let thumbObserver = null;
 
     const COL_OPTIONS = [
@@ -937,8 +942,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     const renderModalInner = () => {
       disconnectThumbObserver();
       const { groups: styleGroups } = ensureStyleGroups(cfg);
+      if (
+        modalGroupFilter !== STYLE_ALL_GROUP &&
+        modalGroupFilter !== STYLE_FAV_GROUP &&
+        !styleGroups.includes(modalGroupFilter)
+      ) {
+        modalGroupFilter = STYLE_ALL_GROUP;
+      }
       const presets = cfg.styles.presets || {};
       const allNames = Object.keys(presets);
+      const favNames = getFavoriteStylePresetNames(cfg);
       const groupNames = getStylePresetNamesByGroup(modalGroupFilter, cfg);
       const kw = searchKeyword.trim().toLowerCase();
       const names = groupNames.filter((name) => {
@@ -953,6 +966,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
       const activeName = cfg.styles.activePresetId;
       const savedCols = Number(cfg.styles.organizerCols) || 0;
+      const isModalRealGroup = modalGroupFilter !== STYLE_ALL_GROUP && modalGroupFilter !== STYLE_FAV_GROUP;
+      if (!modalRenameGroupTarget || !styleGroups.includes(modalRenameGroupTarget)) {
+        modalRenameGroupTarget = isModalRealGroup ? modalGroupFilter : styleGroups[0] || '';
+      }
 
       const missingCnt = groupNames.filter((n) => !presets[n]?.previewImageId).length;
       const autoCnt = groupNames.filter((n) => presets[n]?.previewImageId && presets[n]?.previewSource === 'auto').length;
@@ -964,7 +981,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <h3 class="hm-modal-title">
               整理全部画风预览图（${names.length}/${allNames.length}）
               ${renderHelpBtn(
-                '这里可以按分组、状态与关键词快速浏览全部画风预设，并自由调整每排显示张数。\n未手动设图的画风在开启自动预览后会随最新出图自动更新（左上/右上标“自动”）；点“锁定”、上传新图或从看图器“设为画风预览”后即永久固定，不再被覆盖。',
+                '这里可以按分组、收藏、状态与关键词快速浏览全部画风预设，并随时点亮星星收藏、给分组或画风改名。\n收藏是虚拟筛选，不影响画风原本所属的分组（例如某画风可同时属于「Q版」分组与「收藏」）。\n未手动设图的画风在开启自动预览后会随最新出图自动更新（标“自动”）；点“锁定”、上传新图或从看图器“设为画风预览”后即永久固定，不再被覆盖。',
                 '画风预览整理说明'
               )}
             </h3>
@@ -994,29 +1011,57 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </div>
           </div>
           <div class="hm-modal-body" id="hm-so-body" data-hm-scroll-key="style_organizer:${escapeHtml(modalGroupFilter)}">
+            <div class="hm-style-group-pills" id="hm-so-groups">
+              <button type="button" class="hm-style-group-pill${modalGroupFilter === STYLE_ALL_GROUP ? ' is-active' : ''}" data-sg="${STYLE_ALL_GROUP}">全部分组（${allNames.length}）</button>
+              <button type="button" class="hm-style-group-pill is-fav-pill${modalGroupFilter === STYLE_FAV_GROUP ? ' is-active' : ''}" data-sg="${STYLE_FAV_GROUP}">★ 收藏（${favNames.length}）</button>
+              ${styleGroups
+                .map((g) => {
+                  const cnt = getStylePresetNamesByGroup(g, cfg).length;
+                  return `<button type="button" class="hm-style-group-pill${modalGroupFilter === g ? ' is-active' : ''}" data-sg="${escapeHtml(g)}">${escapeHtml(g)}（${cnt}）</button>`;
+                })
+                .join('')}
+              <span class="hm-so-group-ops">
+                <button type="button" class="hm-btn hm-btn-xs" id="hm-so-new-group">+ 建组</button>
+                <button type="button" class="hm-btn hm-btn-xs" id="hm-so-ren-group">改名</button>
+              </span>
+            </div>
             ${
-              styleGroups.length > 1
-                ? `<div class="hm-style-group-pills" id="hm-so-groups">
-                     <button type="button" class="hm-style-group-pill${modalGroupFilter === STYLE_ALL_GROUP ? ' is-active' : ''}" data-sg="${STYLE_ALL_GROUP}">全部分组（${allNames.length}）</button>
-                     ${styleGroups
-                       .map((g) => {
-                         const cnt = getStylePresetNamesByGroup(g, cfg).length;
-                         return `<button type="button" class="hm-style-group-pill${modalGroupFilter === g ? ' is-active' : ''}" data-sg="${escapeHtml(g)}">${escapeHtml(g)}（${cnt}）</button>`;
-                       })
-                       .join('')}
+              modalGroupEditor === 'new' || modalGroupEditor === 'rename'
+                ? `<div class="hm-inline-bar" id="hm-so-group-bar" style="margin-bottom:10px;">
+                     ${
+                       modalGroupEditor === 'rename' && !isModalRealGroup
+                         ? `<select class="hm-select hm-inline-target-sel" id="hm-so-group-target" aria-label="选择要改名的分组">
+                              ${styleGroups
+                                .map(
+                                  (g) =>
+                                    `<option value="${escapeHtml(g)}"${g === modalRenameGroupTarget ? ' selected' : ''}>${escapeHtml(g)}</option>`
+                                )
+                                .join('')}
+                            </select>`
+                         : ''
+                     }
+                     <input class="hm-input" id="hm-so-group-input" value="${modalGroupEditor === 'rename' ? escapeHtml(isModalRealGroup ? modalGroupFilter : modalRenameGroupTarget) : ''}" placeholder="${modalGroupEditor === 'rename' ? '输入新分组名（回车保存）' : '输入分组名，如：Q版 / 厚涂'}" />
+                     <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-so-group-ok">保存</button>
+                     <button type="button" class="hm-btn hm-btn-sm" id="hm-so-group-cancel">取消</button>
                    </div>`
                 : ''
             }
             <div class="hm-style-grid${savedCols > 0 ? ' is-fixed-cols' : ''}" id="hm-so-grid"${savedCols > 0 ? ` style="--hm-so-cols:${savedCols};"` : ''}>
               ${
                 names.length === 0
-                  ? `<div class="hm-notice" style="grid-column:1/-1;">当前筛选条件下暂无画风预设。</div>`
+                  ? `<div class="hm-notice" style="grid-column:1/-1;">${
+                      modalGroupFilter === STYLE_FAV_GROUP && !kw && prevStatusFilter === 'all'
+                        ? '还没有收藏的画风预设。切换到「全部分组」或任意分组，点亮画风卡片右上方的星星即可加入收藏（不影响原本分组）。'
+                        : '当前筛选条件下暂无画风预设。'
+                    }</div>`
                   : names
                       .map((name) => {
                         const p = presets[name] || {};
                         const isActive = name === activeName;
+                        const isFav = Boolean(p.favorite);
                         const hasPrev = Boolean(p.previewImageId);
                         const isAuto = hasPrev && p.previewSource === 'auto';
+                        const isRenamingCard = renamingCardName === name;
                         return `
                           <div class="hm-style-card${isActive ? ' is-active' : ''}" data-sname="${escapeHtml(name)}">
                             <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}">
@@ -1024,9 +1069,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                               ${isAuto ? `<span class="hm-style-auto-badge" title="自动跟随最新出图，点锁定或传图后不再覆盖">自动</span>` : ''}
                               <span>${hasPrev ? '加载中...' : '未设预览图'}</span>
                             </div>
-                            <div class="hm-style-card-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+                            <div class="hm-style-card-head">
+                              <button type="button" class="hm-star-btn hm-star-btn-xs hm-so-fav${isFav ? ' is-fav' : ''}" title="${isFav ? '取消收藏' : '加入收藏'}" aria-label="${isFav ? '取消收藏' : '加入收藏'}">${renderStarSvg(isFav)}</button>
+                              <div class="hm-style-card-name" title="${escapeHtml(name)}">${escapeHtml(name)}</div>
+                            </div>
+                            ${
+                              isRenamingCard
+                                ? `<div class="hm-style-card-rename">
+                                     <input class="hm-input hm-so-ren-input" value="${escapeHtml(name)}" placeholder="输入新名称" />
+                                     <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-so-ren-ok">存</button>
+                                     <button type="button" class="hm-btn hm-btn-xs hm-so-ren-no">× </button>
+                                   </div>`
+                                : ''
+                            }
                             <div class="hm-style-card-actions">
                               ${isActive ? '' : `<button type="button" class="hm-btn hm-btn-xs hm-so-use">使用</button>`}
+                              <button type="button" class="hm-btn hm-btn-xs hm-so-rename">改名</button>
                               ${isAuto ? `<button type="button" class="hm-btn hm-btn-xs hm-so-lock" title="锁定当前自动预览图，不再随新出图更新">锁定</button>` : ''}
                               <button type="button" class="hm-btn hm-btn-xs hm-so-upload">${hasPrev ? '换图' : '传图'}</button>
                               ${hasPrev ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-so-clear">清除</button>` : ''}
@@ -1115,8 +1173,86 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       modal.querySelectorAll('#hm-so-groups .hm-style-group-pill').forEach((btn) => {
         btn.addEventListener('click', () => {
           modalGroupFilter = btn.dataset.sg || STYLE_ALL_GROUP;
+          if (modalGroupFilter !== STYLE_ALL_GROUP && modalGroupFilter !== STYLE_FAV_GROUP) {
+            modalRenameGroupTarget = modalGroupFilter;
+          }
+          modalGroupEditor = '';
           renderModalInner();
         });
+      });
+
+      // 整理器内直接建组 / 改分组名
+      modal.querySelector('#hm-so-new-group')?.addEventListener('click', () => {
+        modalGroupEditor = modalGroupEditor === 'new' ? '' : 'new';
+        renamingCardName = '';
+        renderModalInner();
+        modal.querySelector('#hm-so-group-input')?.focus();
+      });
+      modal.querySelector('#hm-so-ren-group')?.addEventListener('click', () => {
+        if (modalGroupEditor === 'rename') {
+          modalGroupEditor = '';
+        } else {
+          modalGroupEditor = 'rename';
+          modalRenameGroupTarget = isModalRealGroup ? modalGroupFilter : styleGroups[0] || '';
+        }
+        renamingCardName = '';
+        renderModalInner();
+        const inp = modal.querySelector('#hm-so-group-input');
+        inp?.focus();
+        inp?.select();
+      });
+      modal.querySelector('#hm-so-group-target')?.addEventListener('change', (e) => {
+        modalRenameGroupTarget = e.target.value;
+        const inp = modal.querySelector('#hm-so-group-input');
+        if (inp) {
+          inp.value = modalRenameGroupTarget;
+          inp.focus();
+          inp.select();
+        }
+      });
+      const submitModalGroupEdit = () => {
+        const name = (modal.querySelector('#hm-so-group-input')?.value || '').trim().slice(0, 20);
+        if (modalGroupEditor === 'new') {
+          if (!name || name === STYLE_ALL_GROUP || name === STYLE_FAV_GROUP || name === '全部分组' || name === '收藏') {
+            return showToast('请输入有效的分组名称', 'error');
+          }
+          if (cfg.styles.groups.includes(name)) return showToast('已有同名分组', 'error');
+          cfg.styles.groups.push(name);
+          modalGroupFilter = name;
+          modalRenameGroupTarget = name;
+          modalGroupEditor = '';
+          saveConfig('styles', true);
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          showToast(`已新建画风分组「${name}」`, 'success');
+        } else if (modalGroupEditor === 'rename') {
+          const oldName = isModalRealGroup
+            ? modalGroupFilter
+            : modal.querySelector('#hm-so-group-target')?.value || modalRenameGroupTarget;
+          const res = renameStyleGroupInConfig(oldName, name, cfg);
+          if (!res.ok) return showToast(res.error, 'error');
+          if (modalGroupFilter === oldName) modalGroupFilter = res.name;
+          modalRenameGroupTarget = res.name;
+          modalGroupEditor = '';
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          if (!res.unchanged) showToast(`分组已改名为「${res.name}」`, 'success');
+        }
+      };
+      modal.querySelector('#hm-so-group-ok')?.addEventListener('click', submitModalGroupEdit);
+      modal.querySelector('#hm-so-group-cancel')?.addEventListener('click', () => {
+        modalGroupEditor = '';
+        renderModalInner();
+      });
+      modal.querySelector('#hm-so-group-input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitModalGroupEdit();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          modalGroupEditor = '';
+          renderModalInner();
+        }
       });
 
       // IntersectionObserver 缩略图视口懒加载（160+ 套预设秒开不卡顿）
@@ -1140,12 +1276,56 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       modal.querySelectorAll('.hm-style-card').forEach((card) => {
         const sName = card.dataset.sname;
+        card.querySelector('.hm-so-fav')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const nowFav = toggleStyleFavorite(sName, cfg);
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          showToast(nowFav ? `已收藏画风「${sName}」` : `已取消收藏「${sName}」`, nowFav ? 'success' : 'info');
+        });
         card.querySelector('.hm-so-use')?.addEventListener('click', () => {
           cfg.styles.activePresetId = sName;
           saveConfig('styles', true);
           renderModalInner();
           if (activeTab === 'studio') renderStudioPage();
           showToast(`已切换画风为「${sName}」`, 'success');
+        });
+        card.querySelector('.hm-so-rename')?.addEventListener('click', () => {
+          renamingCardName = renamingCardName === sName ? '' : sName;
+          modalGroupEditor = '';
+          renderModalInner();
+          const safeName =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(sName)
+              : String(sName).replace(/["\\]/g, '\\$&');
+          const inp = modal.querySelector(`.hm-style-card[data-sname="${safeName}"] .hm-so-ren-input`);
+          inp?.focus();
+          inp?.select();
+        });
+        const submitCardRename = () => {
+          const inp = card.querySelector('.hm-so-ren-input');
+          const nextName = (inp?.value || '').trim();
+          const res = renameStylePresetInConfig(sName, nextName, cfg);
+          if (!res.ok) return showToast(res.error, 'error');
+          renamingCardName = '';
+          renderModalInner();
+          if (activeTab === 'studio') renderStudioPage();
+          if (!res.unchanged) showToast(`画风已改名为「${res.name}」`, 'success');
+        };
+        card.querySelector('.hm-so-ren-ok')?.addEventListener('click', submitCardRename);
+        card.querySelector('.hm-so-ren-no')?.addEventListener('click', () => {
+          renamingCardName = '';
+          renderModalInner();
+        });
+        card.querySelector('.hm-so-ren-input')?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitCardRename();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            renamingCardName = '';
+            renderModalInner();
+          }
         });
         card.querySelector('.hm-so-lock')?.addEventListener('click', () => {
           const p = cfg.styles.presets[sName];
@@ -1607,10 +1787,20 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     const profileNames = Object.keys(cfg.novelai.profiles);
     const allStyleNames = Object.keys(cfg.styles.presets);
+    const favStyleNames = getFavoriteStylePresetNames(cfg);
     const filteredStyleNames = getStylePresetNamesByGroup(styleActiveGroup, cfg);
     const visibleStyleNames = filteredStyleNames.includes(styleId)
       ? filteredStyleNames
       : [styleId, ...filteredStyleNames];
+    const isRealActiveGroup = styleActiveGroup !== STYLE_ALL_GROUP && styleActiveGroup !== STYLE_FAV_GROUP;
+    const defaultStyleGroup = styleGroups[0] || '默认分组';
+    if (!sgroupRenameTarget || !styleGroups.includes(sgroupRenameTarget)) {
+      sgroupRenameTarget = isRealActiveGroup
+        ? styleActiveGroup
+        : styleGroups.includes(stylePreset.group)
+          ? stylePreset.group
+          : defaultStyleGroup;
+    }
 
     const modelShort =
       NAI_MODELS.find((m) => m.id === modelId)?.label?.split('（')[0] || modelId;
@@ -1917,6 +2107,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <div class="hm-input-row">
             <select class="hm-select" id="hm-s-style-group">
               <option value="${STYLE_ALL_GROUP}"${styleActiveGroup === STYLE_ALL_GROUP ? ' selected' : ''}>全部分组（${allStyleNames.length}）</option>
+              <option value="${STYLE_FAV_GROUP}"${styleActiveGroup === STYLE_FAV_GROUP ? ' selected' : ''}>★ 收藏（${favStyleNames.length}）</option>
               ${styleGroups
                 .map((g) => {
                   const cnt = getStylePresetNamesByGroup(g, cfg).length;
@@ -1925,17 +2116,29 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                 .join('')}
             </select>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-s-new-sgroup">建组</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-ren-sgroup">改名</button>
             ${
-              styleActiveGroup !== STYLE_ALL_GROUP && styleActiveGroup !== '默认分组'
-                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-s-ren-sgroup">改名</button>
-                   <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-del-sgroup">删组</button>`
+              isRealActiveGroup && styleGroups.length > 1
+                ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-del-sgroup">删组</button>`
                 : ''
             }
           </div>
           ${
             inlineMode === 'new-sgroup' || inlineMode === 'ren-sgroup'
               ? `<div class="hm-inline-bar">
-                   <input class="hm-input" id="hm-s-sgroup-input" value="${inlineMode === 'ren-sgroup' ? escapeHtml(styleActiveGroup) : ''}" placeholder="${inlineMode === 'ren-sgroup' ? '输入新分组名' : '输入分组名，如：韩漫 / 厚涂'}" />
+                   ${
+                     inlineMode === 'ren-sgroup' && !isRealActiveGroup
+                       ? `<select class="hm-select hm-inline-target-sel" id="hm-s-sgroup-target" aria-label="选择要改名的分组">
+                            ${styleGroups
+                              .map(
+                                (g) =>
+                                  `<option value="${escapeHtml(g)}"${g === sgroupRenameTarget ? ' selected' : ''}>${escapeHtml(g)}</option>`
+                              )
+                              .join('')}
+                          </select>`
+                       : ''
+                   }
+                   <input class="hm-input" id="hm-s-sgroup-input" value="${inlineMode === 'ren-sgroup' ? escapeHtml(isRealActiveGroup ? styleActiveGroup : sgroupRenameTarget) : ''}" placeholder="${inlineMode === 'ren-sgroup' ? '输入新分组名（回车保存）' : '输入分组名，如：Q版 / 厚涂'}" />
                    <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-sgroup-ok">保存</button>
                    <button type="button" class="hm-btn hm-btn-sm" id="hm-s-inline-cancel">取消</button>
                  </div>`
@@ -1955,10 +2158,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <div class="hm-input-row">
             <select class="hm-select" id="hm-s-style">
               ${visibleStyleNames
-                .map(
-                  (name) =>
-                    `<option value="${escapeHtml(name)}"${name === styleId ? ' selected' : ''}>${escapeHtml(name)}</option>`
-                )
+                .map((name) => {
+                  const isFavOpt = Boolean(cfg.styles.presets[name]?.favorite);
+                  return `<option value="${escapeHtml(name)}"${name === styleId ? ' selected' : ''}>${isFavOpt ? '★ ' : ''}${escapeHtml(name)}</option>`;
+                })
                 .join('')}
             </select>
             <button type="button" class="hm-btn hm-btn-sm" id="hm-s-new-style">新建</button>
@@ -1970,9 +2173,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             }
           </div>
           ${
+            styleActiveGroup === STYLE_FAV_GROUP && favStyleNames.length === 0
+              ? `<div class="hm-hint" style="margin-top:4px;">当前尚未收藏画风，点亮下方画风名称前的星星即可加入收藏（不影响原本分组）。</div>`
+              : ''
+          }
+          ${
             inlineMode === 'new-style' || inlineMode === 'ren-style'
               ? `<div class="hm-inline-bar">
-                   <input class="hm-input" id="hm-s-style-input" value="${inlineMode === 'ren-style' ? escapeHtml(styleId) : ''}" placeholder="${inlineMode === 'ren-style' ? '输入新的画风名称' : '输入画风名，如：厚涂油画'}" />
+                   <input class="hm-input" id="hm-s-style-input" value="${inlineMode === 'ren-style' ? escapeHtml(styleId) : ''}" placeholder="${inlineMode === 'ren-style' ? '输入新的画风名称（回车保存）' : '输入画风名，如：厚涂油画'}" />
                    <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-s-style-ok">保存</button>
                    <button type="button" class="hm-btn hm-btn-sm" id="hm-s-inline-cancel">取消</button>
                  </div>`
@@ -1987,14 +2195,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>
           </div>
           <div class="hm-style-preview-ops">
-            <div class="hm-style-preview-name" title="${escapeHtml(styleId)}">${escapeHtml(styleId)}</div>
+            <div class="hm-style-preview-name-row">
+              <button type="button" class="hm-star-btn${stylePreset.favorite ? ' is-fav' : ''}" id="hm-s-fav-style" title="${stylePreset.favorite ? '已收藏（点击取消收藏，不影响原分组）' : '点击收藏该画风（不影响原分组）'}" aria-label="${stylePreset.favorite ? '取消收藏' : '加入收藏'}">${renderStarSvg(Boolean(stylePreset.favorite))}</button>
+              <div class="hm-style-preview-name" title="${escapeHtml(styleId)}">${escapeHtml(styleId)}</div>
+            </div>
             <div class="hm-input-row">
               <span class="hm-hint" style="white-space:nowrap;">所属分组</span>
               <select class="hm-select" id="hm-s-style-assign-group" style="min-height:30px;font-size:12px;padding:2px 8px;">
                 ${styleGroups
                   .map(
                     (g) =>
-                      `<option value="${escapeHtml(g)}"${(stylePreset.group || '默认分组') === g ? ' selected' : ''}>${escapeHtml(g)}</option>`
+                      `<option value="${escapeHtml(g)}"${(stylePreset.group || defaultStyleGroup) === g ? ' selected' : ''}>${escapeHtml(g)}</option>`
                   )
                   .join('')}
               </select>
@@ -2014,15 +2225,44 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                   ? '暂无预览 · 使用本画风出图将自动设为预览，传图后锁定'
                   : '传图后按原图清晰度保存，不糊脸'
             }</div>
+            ${(() => {
+              const curIdx = Math.max(0, visibleStyleNames.indexOf(styleId));
+              const canStep = visibleStyleNames.length > 1;
+              return `
+                <div class="hm-style-preview-pager">
+                  <button type="button" class="hm-btn hm-btn-xs hm-style-pager-btn" id="hm-s-prev-style"${canStep ? '' : ' disabled'} title="切换到上一个画风预设">‹ 上一个</button>
+                  <span class="hm-style-pager-pos">${curIdx + 1} / ${visibleStyleNames.length}</span>
+                  <button type="button" class="hm-btn hm-btn-xs hm-style-pager-btn" id="hm-s-next-style"${canStep ? '' : ' disabled'} title="切换到下一个画风预设">下一个 ›</button>
+                </div>
+              `;
+            })()}
           </div>
         </div>
 
         ${renderToggleHtml({
           id: 'hm-s-randomStyle',
           title: '每次出图随机抽画风',
-          help: '有 2 套以上画风预设时，每张图随机抽一套画风预设。',
+          help: '开启后每张图自动随机抽取一套画风预设，可进一步限定「仅在收藏画风中随机」。',
           checked: cfg.styles.randomEnabled,
         })}
+
+        ${
+          cfg.styles.randomEnabled
+            ? `<div class="hm-sub-toggle">
+                ${renderToggleHtml({
+                  id: 'hm-s-randomFavOnly',
+                  title: '仅在收藏画风中随机',
+                  desc:
+                    favStyleNames.length >= 2
+                      ? `当前已收藏 ${favStyleNames.length} 套画风，将在收藏内随机轮换`
+                      : favStyleNames.length === 1
+                        ? '当前仅收藏 1 套画风（再点亮 1 颗星即可随机轮换）'
+                        : '尚未收藏任何画风（暂无收藏时将暂用当前画风）',
+                  checked: Boolean(cfg.styles.randomFavoritesOnly),
+                })}
+              </div>`
+            : ''
+        }
 
         ${renderToggleHtml({
           id: 'hm-s-autoPreviewFromGen',
@@ -2309,7 +2549,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       inp?.focus();
       inp?.select();
     });
-    contentEl.querySelector('#hm-s-profile-ok')?.addEventListener('click', () => {
+    const submitProfileInline = () => {
       const name = (contentEl.querySelector('#hm-s-profile-input')?.value || '').trim();
       if (!name) return showToast('请先输入档案名称', 'error');
       if (inlineMode === 'ren-profile') {
@@ -2340,6 +2580,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         saveConfig('novelai-profile', true);
         renderStudioPage();
         showToast(`已新建档案「${name}」`, 'success');
+      }
+    };
+    contentEl.querySelector('#hm-s-profile-ok')?.addEventListener('click', submitProfileInline);
+    contentEl.querySelector('#hm-s-profile-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitProfileInline();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        inlineMode = null;
+        renderStudioPage();
       }
     });
     contentEl.querySelector('#hm-s-del-profile')?.addEventListener('click', () => {
@@ -2592,6 +2843,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       if (inGroup.length > 0 && !inGroup.includes(cfg.styles.activePresetId)) {
         cfg.styles.activePresetId = inGroup[0];
       }
+      if (cfg.styles.activeGroup !== STYLE_ALL_GROUP && cfg.styles.activeGroup !== STYLE_FAV_GROUP) {
+        sgroupRenameTarget = cfg.styles.activeGroup;
+      }
       inlineMode = null;
       saveConfig('styles');
       renderStudioPage();
@@ -2604,61 +2858,88 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
 
     contentEl.querySelector('#hm-s-ren-sgroup')?.addEventListener('click', () => {
-      if (styleActiveGroup === STYLE_ALL_GROUP || styleActiveGroup === '默认分组') return;
-      inlineMode = inlineMode === 'ren-sgroup' ? null : 'ren-sgroup';
+      if (inlineMode === 'ren-sgroup') {
+        inlineMode = null;
+      } else {
+        inlineMode = 'ren-sgroup';
+        sgroupRenameTarget = isRealActiveGroup
+          ? styleActiveGroup
+          : styleGroups.includes(stylePreset.group)
+            ? stylePreset.group
+            : defaultStyleGroup;
+      }
       renderStudioPage();
-      contentEl.querySelector('#hm-s-sgroup-input')?.focus();
+      const inp = contentEl.querySelector('#hm-s-sgroup-input');
+      inp?.focus();
+      inp?.select();
     });
 
-    contentEl.querySelector('#hm-s-sgroup-ok')?.addEventListener('click', () => {
+    contentEl.querySelector('#hm-s-sgroup-target')?.addEventListener('change', (e) => {
+      sgroupRenameTarget = e.target.value;
+      const inp = contentEl.querySelector('#hm-s-sgroup-input');
+      if (inp) {
+        inp.value = sgroupRenameTarget;
+        inp.focus();
+        inp.select();
+      }
+    });
+
+    const submitSgroupInline = () => {
       const name = (contentEl.querySelector('#hm-s-sgroup-input')?.value || '').trim().slice(0, 20);
-      if (!name || name === STYLE_ALL_GROUP) return showToast('请输入有效的分组名称', 'error');
       if (inlineMode === 'new-sgroup') {
+        if (!name || name === STYLE_ALL_GROUP || name === STYLE_FAV_GROUP || name === '全部分组' || name === '收藏') {
+          return showToast('请输入有效的分组名称（不可与内置视图重名）', 'error');
+        }
         if (cfg.styles.groups.includes(name)) return showToast('已有同名分组', 'error');
         cfg.styles.groups.push(name);
         cfg.styles.activeGroup = name;
+        sgroupRenameTarget = name;
         inlineMode = null;
         saveConfig('styles', true);
         renderStudioPage();
         showToast(`已新建画风分组「${name}」`, 'success');
       } else if (inlineMode === 'ren-sgroup') {
-        const oldName = styleActiveGroup;
-        if (name === oldName) {
-          inlineMode = null;
-          renderStudioPage();
-          return;
-        }
-        if (cfg.styles.groups.includes(name)) return showToast('目标分组名已存在', 'error');
-        cfg.styles.groups = cfg.styles.groups.map((g) => (g === oldName ? name : g));
-        Object.values(cfg.styles.presets).forEach((p) => {
-          if (p && p.group === oldName) p.group = name;
-        });
-        syncStyleGroupRenameToBaseline(oldName, name, cfg);
-        cfg.styles.activeGroup = name;
+        const oldName = isRealActiveGroup
+          ? styleActiveGroup
+          : contentEl.querySelector('#hm-s-sgroup-target')?.value || sgroupRenameTarget;
+        const res = renameStyleGroupInConfig(oldName, name, cfg);
+        if (!res.ok) return showToast(res.error, 'error');
+        sgroupRenameTarget = res.name;
         inlineMode = null;
-        saveConfig('styles', true);
         renderStudioPage();
-        showToast(`分组已改名为「${name}」`, 'success');
+        if (!res.unchanged) showToast(`分组已改名为「${res.name}」`, 'success');
+      }
+    };
+    contentEl.querySelector('#hm-s-sgroup-ok')?.addEventListener('click', submitSgroupInline);
+    contentEl.querySelector('#hm-s-sgroup-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitSgroupInline();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        inlineMode = null;
+        renderStudioPage();
       }
     });
 
     contentEl.querySelector('#hm-s-del-sgroup')?.addEventListener('click', () => {
       const oldName = styleActiveGroup;
-      if (oldName === STYLE_ALL_GROUP || oldName === '默认分组') return;
+      if (!isRealActiveGroup || cfg.styles.groups.length <= 1) return;
       cfg.styles.groups = cfg.styles.groups.filter((g) => g !== oldName);
+      const nextFallback = cfg.styles.groups[0] || '默认分组';
       Object.values(cfg.styles.presets).forEach((p) => {
-        if (p && p.group === oldName) p.group = '默认分组';
+        if (p && p.group === oldName) p.group = nextFallback;
       });
-      syncStyleGroupRenameToBaseline(oldName, '默认分组', cfg);
+      syncStyleGroupRenameToBaseline(oldName, nextFallback, cfg);
       cfg.styles.activeGroup = STYLE_ALL_GROUP;
       inlineMode = null;
       saveConfig('styles', true);
       renderStudioPage();
-      showToast(`已删除分组「${oldName}」（预设已归入默认分组）`);
+      showToast(`已删除分组「${oldName}」（预设已归入「${nextFallback}」）`);
     });
 
     contentEl.querySelector('#hm-s-style-assign-group')?.addEventListener('change', (e) => {
-      stylePreset.group = e.target.value || '默认分组';
+      stylePreset.group = e.target.value || defaultStyleGroup;
       syncPresetAssetFieldToBaseline('style', styleId, 'group', stylePreset.group, cfg);
       saveConfig('styles', true);
       renderStudioPage();
@@ -2670,6 +2951,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       saveConfig('styles');
       renderStudioPage();
     });
+    contentEl.querySelector('#hm-s-fav-style')?.addEventListener('click', () => {
+      const nowFav = toggleStyleFavorite(styleId, cfg);
+      renderStudioPage();
+      showToast(nowFav ? `已收藏画风「${styleId}」` : `已取消收藏「${styleId}」`, nowFav ? 'success' : 'info');
+    });
+    const stepVisibleStyle = (delta) => {
+      if (visibleStyleNames.length <= 1) return;
+      const curIdx = Math.max(0, visibleStyleNames.indexOf(styleId));
+      const nextIdx = (curIdx + delta + visibleStyleNames.length) % visibleStyleNames.length;
+      cfg.styles.activePresetId = visibleStyleNames[nextIdx];
+      inlineMode = null;
+      saveConfig('styles');
+      renderStudioPage();
+    };
+    contentEl.querySelector('#hm-s-prev-style')?.addEventListener('click', () => stepVisibleStyle(-1));
+    contentEl.querySelector('#hm-s-next-style')?.addEventListener('click', () => stepVisibleStyle(1));
     contentEl.querySelector('#hm-s-new-style').addEventListener('click', () => {
       inlineMode = inlineMode === 'new-style' ? null : 'new-style';
       renderStudioPage();
@@ -2682,58 +2979,48 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       inp?.focus();
       inp?.select();
     });
-    contentEl.querySelector('#hm-s-style-ok')?.addEventListener('click', () => {
+    const submitStyleInline = () => {
       const name = (contentEl.querySelector('#hm-s-style-input')?.value || '').trim();
       if (!name) return showToast('请先输入画风名称', 'error');
       if (inlineMode === 'ren-style') {
-        const oldName = styleId;
-        if (name === oldName) {
-          inlineMode = null;
-          renderStudioPage();
-          return;
-        }
-        if (Object.prototype.hasOwnProperty.call(cfg.styles.presets, name)) {
-          return showToast('已有同名画风，请换个名字', 'error');
-        }
-        renameObjectKeyInPlace(cfg.styles.presets, oldName, name);
-        renamePresetBaseline('style', oldName, name, cfg);
-        cfg.styles.activePresetId = name;
-        // 同步更新场景触发器中引用该画风的规则（rule.action === 'switch_style' 的目标画风存于 rule.value）
-        if (Array.isArray(cfg.triggers?.rules)) {
-          cfg.triggers.rules.forEach((rule) => {
-            if (!rule) return;
-            if ((rule.action === 'switch_style' || !rule.action) && rule.value === oldName) {
-              rule.value = name;
-            }
-            if (rule.stylePresetId === oldName) {
-              rule.value = name;
-              delete rule.stylePresetId;
-            }
-          });
-        }
+        const res = renameStylePresetInConfig(styleId, name, cfg);
+        if (!res.ok) return showToast(res.error, 'error');
         inlineMode = null;
-        saveConfig('styles', true);
         renderStudioPage();
-        showToast(`画风已改名为「${name}」`, 'success');
+        if (!res.unchanged) showToast(`画风已改名为「${res.name}」`, 'success');
       } else {
         if (Object.prototype.hasOwnProperty.call(cfg.styles.presets, name)) {
           return showToast('已有同名画风，请换个名字', 'error');
         }
-        const targetGroup =
-          styleActiveGroup && styleActiveGroup !== STYLE_ALL_GROUP ? styleActiveGroup : '默认分组';
+        const targetGroup = isRealActiveGroup ? styleActiveGroup : defaultStyleGroup;
         cfg.styles.presets[name] = {
           fixedPrompt: '',
           fixedPromptEnd: '',
           negativePrompt: '',
           previewImageId: '',
           group: targetGroup,
+          favorite: styleActiveGroup === STYLE_FAV_GROUP,
         };
         syncPresetBaselineOnly('style', name, cfg);
         cfg.styles.activePresetId = name;
         inlineMode = null;
         saveConfig('styles', true);
         renderStudioPage();
-        showToast(`已新建画风「${name}」`, 'success');
+        showToast(
+          styleActiveGroup === STYLE_FAV_GROUP ? `已新建并收藏画风「${name}」` : `已新建画风「${name}」`,
+          'success'
+        );
+      }
+    };
+    contentEl.querySelector('#hm-s-style-ok')?.addEventListener('click', submitStyleInline);
+    contentEl.querySelector('#hm-s-style-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitStyleInline();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        inlineMode = null;
+        renderStudioPage();
       }
     });
     contentEl.querySelector('#hm-s-del-style')?.addEventListener('click', async () => {
@@ -2760,7 +3047,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
     contentEl.querySelector('#hm-s-randomStyle').addEventListener('change', (e) => {
       cfg.styles.randomEnabled = e.target.checked;
-      saveConfig('styles');
+      saveConfig('styles', true);
+      renderStudioPage();
+    });
+    contentEl.querySelector('#hm-s-randomFavOnly')?.addEventListener('change', (e) => {
+      cfg.styles.randomFavoritesOnly = e.target.checked;
+      saveConfig('styles', true);
+      renderStudioPage();
     });
     contentEl.querySelector('#hm-s-autoPreviewFromGen')?.addEventListener('change', (e) => {
       cfg.styles.autoPreviewFromGen = e.target.checked;
@@ -2956,7 +3249,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     // 渲染场景自动换画风（触发器）与画风参考（Vibe）
     const extrasBox = contentEl.querySelector('#hm-studio-extras');
     if (extrasBox) {
-      renderStudioExtras(extrasBox, { showToast });
+      renderStudioExtras(extrasBox, {
+        showToast,
+        onVibeMutated: () => {
+          if (activeTab === 'studio') renderStudioPage();
+        },
+      });
     }
 
     bindCollapsibleSections(contentEl);

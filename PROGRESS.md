@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.14`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.15`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,9 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.15` 画风收藏星星 + 虚拟收藏分组 + 仅收藏随机 + 预览卡左右翻页 + 全插件改名排查统一**：
+  - `core/config.js` 新增 `STYLE_FAV_GROUP`、`preset.favorite`、`styles.randomFavoritesOnly`、`getFavoriteStylePresetNames`、`toggleStyleFavorite` 及统一改名工具 `renameObjectKeyInPlace` / `renameStyleGroupInConfig` / `renameStylePresetInConfig`（解除「默认分组」改名限制），并在 `pickEffectiveStylePreset` 支持仅在收藏画风中随机抽取。
+  - `ui/panel.js`、`ui/tabs/studioExtras.js`、`ui/presetAuditModal.js` 与 `style.css` 完成全插件可命名项排查：画风分组与 Vibe 分组常驻「改名」按钮（虚拟视图下弹出目标选择器）、Vibe 单条模式支持直接改名、预览整理器支持卡片星星收藏/改名与弹窗内建组/改名、画室预览卡名称前新增金/灰实心星收藏与底部「‹ 上一个 / 下一个 ›」翻页器、全插件内联改名统一支持回车保存与 Esc 取消。
 - **`v0.4.14` 画风对比与调优工作台闭环升级 + 本地清洗引擎真修复（语法/权重/SD 转 NAI/负权防误报）**：
   - `core/presetAuditor.js` 升级 `splitPromptTokensPreserveWeights`、`extractTagAtoms`（区分正面负权抑制块消除 `[正反冲突]` 误报）并新增 `repairNaiWeightSyntaxAndClamp`，使 `localCleanStylePreset` 可自动修复奇数/残缺 `::`、相邻块缺逗号、SD `(tag:1.4)` 转 `1.4::tag::` 与 `|w| ≥ 3` 极端权重收敛；同时新增 `looksLikeApiErrorText` 识别代理 503 报错、`generateAuditTestScenesWithAI`（走副 AI）与多组带图 `followUpStyleDiagnosisWithAI`。
   - `ui/presetAuditModal.js` 与 `style.css` 新增「任意两套 PK 对比」、双方案并排实时编辑/清洗/恢复/保存（每次出图永远跟随最新编辑状态）、3 模式多维度具体测试词工作台（全维度随机 0 消耗 / 手动输入多行 / 中文生成队列）+ 每组图下测试词与中文对照、同会话累计多轮对比图与每组胜负打分、多选附带多组图追问副 AI，以及全场景 AI 输出「重新生成 / 重试」按钮。

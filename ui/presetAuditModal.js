@@ -10,6 +10,8 @@ import {
   saveConfig,
   deletePresetBaseline,
   commitPresetSnapshot,
+  toggleStyleFavorite,
+  renameStylePresetInConfig,
 } from '../core/config.js';
 import { deleteConfigImage } from '../core/references.js';
 import {
@@ -364,6 +366,7 @@ export function openPresetAuditModal({
   let aiAskError = '';
   let pendingDeleteName = '';
   let pendingPairDeleteKey = ''; // `${pairKey}::${targetName}`
+  let renamingAiStyle = false;
 
   // 对比试画台状态（支持 3 种测试词模式：本地随机具体词 / 手动输入 / 中文生成队列）
   let testPromptMode =
@@ -1684,18 +1687,29 @@ export function openPresetAuditModal({
           <div class="hm-field">
             <label class="hm-label" for="hm-pa-ai-style">当前诊断画风（复用模型：${escapeHtml(providerLabel)} · <code>${escapeHtml(activeModel)}</code>）</label>
             <div class="hm-input-row">
+              <button type="button" class="hm-star-btn${targetPreset?.favorite ? ' is-fav' : ''}" id="hm-pa-ai-fav" title="${targetPreset?.favorite ? '已收藏（点击取消收藏，不影响原分组）' : '点击收藏该画风（不影响原分组）'}" aria-label="${targetPreset?.favorite ? '取消收藏' : '加入收藏'}"><svg class="hm-star-svg${targetPreset?.favorite ? ' is-filled' : ''}" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M12 2.4l2.92 5.91 6.53.95-4.72 4.6 1.11 6.5L12 17.29l-5.84 3.07 1.11-6.5-4.72-4.6 6.53-.95L12 2.4z"/></svg></button>
               <select class="hm-select" id="hm-pa-ai-style">
                 ${allNames
-                  .map(
-                    (n) =>
-                      `<option value="${escapeHtml(n)}"${n === selectedAiStyle ? ' selected' : ''}>${escapeHtml(n)}</option>`
-                  )
+                  .map((n) => {
+                    const isFavOpt = Boolean(curCfg.styles.presets[n]?.favorite);
+                    return `<option value="${escapeHtml(n)}"${n === selectedAiStyle ? ' selected' : ''}>${isFavOpt ? '★ ' : ''}${escapeHtml(n)}</option>`;
+                  })
                   .join('')}
               </select>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-pa-ai-rename">改名</button>
               <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-pa-ai-run" ${aiSingleLoading ? 'disabled' : ''}>
                 ${aiSingleLoading ? 'AI 诊断中...' : '让 AI 诊断并整理'}
               </button>
             </div>
+            ${
+              renamingAiStyle
+                ? `<div class="hm-inline-bar" style="margin-top:6px;">
+                     <input class="hm-input" id="hm-pa-ai-rename-input" value="${escapeHtml(selectedAiStyle)}" placeholder="输入新的画风名称（回车保存）" />
+                     <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-pa-ai-rename-ok">保存</button>
+                     <button type="button" class="hm-btn hm-btn-sm" id="hm-pa-ai-rename-no">取消</button>
+                   </div>`
+                : ''
+            }
           </div>
 
           ${
@@ -3172,8 +3186,70 @@ export function openPresetAuditModal({
     // ---------- 预设诊断 Tab 控件 ----------
     modal.querySelector('#hm-pa-ai-style')?.addEventListener('change', (e) => {
       selectedAiStyle = e.target.value;
+      renamingAiStyle = false;
       aiSingleError = '';
       renderInner();
+    });
+    modal.querySelector('#hm-pa-ai-fav')?.addEventListener('click', () => {
+      if (!selectedAiStyle) return;
+      const nowFav = toggleStyleFavorite(selectedAiStyle, curCfg);
+      if (typeof onDataChanged === 'function') onDataChanged();
+      renderInner();
+      showToast(nowFav ? `已收藏画风「${selectedAiStyle}」` : `已取消收藏「${selectedAiStyle}」`, nowFav ? 'success' : 'info');
+    });
+    modal.querySelector('#hm-pa-ai-rename')?.addEventListener('click', () => {
+      renamingAiStyle = !renamingAiStyle;
+      renderInner();
+      const inp = modal.querySelector('#hm-pa-ai-rename-input');
+      inp?.focus();
+      inp?.select();
+    });
+    const submitAiStyleRename = () => {
+      const oldName = selectedAiStyle;
+      const nextName = (modal.querySelector('#hm-pa-ai-rename-input')?.value || '').trim();
+      const res = renameStylePresetInConfig(oldName, nextName, curCfg);
+      if (!res.ok) return showToast(res.error, 'error');
+      if (!res.unchanged) {
+        if (diagnoseDraftMap.has(oldName)) {
+          diagnoseDraftMap.set(res.name, diagnoseDraftMap.get(oldName));
+          diagnoseDraftMap.delete(oldName);
+        }
+        if (aiResultCache.has(oldName)) {
+          aiResultCache.set(res.name, aiResultCache.get(oldName));
+          aiResultCache.delete(oldName);
+        }
+        const oldKey = `ai::${oldName}`;
+        const newKey = `ai::${res.name}`;
+        if (pairCompareMap.has(oldKey)) {
+          pairCompareMap.set(newKey, pairCompareMap.get(oldKey));
+          pairCompareMap.delete(oldKey);
+        }
+        if (followUpChatMap.has(oldKey)) {
+          followUpChatMap.set(newKey, followUpChatMap.get(oldKey));
+          followUpChatMap.delete(oldKey);
+        }
+        selectedAiStyle = res.name;
+        report = auditAllStylePresets(curCfg);
+        if (typeof onDataChanged === 'function') onDataChanged();
+        showToast(`画风已改名为「${res.name}」`, 'success');
+      }
+      renamingAiStyle = false;
+      renderInner();
+    };
+    modal.querySelector('#hm-pa-ai-rename-ok')?.addEventListener('click', submitAiStyleRename);
+    modal.querySelector('#hm-pa-ai-rename-no')?.addEventListener('click', () => {
+      renamingAiStyle = false;
+      renderInner();
+    });
+    modal.querySelector('#hm-pa-ai-rename-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitAiStyleRename();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        renamingAiStyle = false;
+        renderInner();
+      }
     });
 
     modal.querySelector('#hm-pa-inc-log')?.addEventListener('change', (e) => {

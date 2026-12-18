@@ -19,6 +19,7 @@ import {
   deletePresetBaseline,
   refreshAllPresetBaselines,
   syncStyleVibeGroupRefToBaseline,
+  renameObjectKeyInPlace,
 } from '../../core/config.js';
 import { createTriggerRule } from '../../core/triggers.js';
 import {
@@ -118,14 +119,24 @@ function countLegacyVibes(legacy) {
 
 let vibeSubTab = 'groups'; // 'groups' | 'library'
 let groupEditorMode = ''; // '' | 'create' | 'rename' | 'delete'
+let groupRenameTarget = '';
 let groupPickerOpen = false;
 let confirmDeleteFilterId = '';
 let renamingFilterId = '';
+let renamingSingleVibe = false;
 let pendingThumbFilterId = '';
 let vibeRenderToken = 0;
 
-export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
+export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMutated = null } = {}) {
   const renderToken = ++vibeRenderToken;
+  const rerender = () => renderStudioExtras(containerEl, { showToast, onVibeMutated });
+  const notifyVibeMutated = () => {
+    if (typeof onVibeMutated === 'function') {
+      onVibeMutated();
+    } else {
+      rerender();
+    }
+  };
   const cfg = getConfig();
   const trigCfg = cfg.triggers || (cfg.triggers = { enabled: false, rules: [] });
   const { library, groups: vibeGroups, activeGroupId, activeGroup, libMap } = ensureVibeStore(cfg);
@@ -133,6 +144,9 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   const isGroupMode = Boolean(refCfg.vibeGroupEnabled);
   const isAllMode = activeGroupId === VIBE_ALL_GROUP_ID;
   const groupNames = Object.keys(vibeGroups);
+  if (!groupRenameTarget || !vibeGroups[groupRenameTarget]) {
+    groupRenameTarget = !isAllMode && vibeGroups[activeGroupId] ? activeGroupId : groupNames[0] || '';
+  }
   const groupEntries = resolveGroupVibeEntries(activeGroupId, cfg);
   const activeGroupIdsSet = new Set(activeGroup?.items ? activeGroup.items.map((it) => it.vibeId) : []);
   const allEnabledCount = library.filter((f) => f && f.allEnabled !== false).length;
@@ -216,18 +230,30 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-vg-save-bar">保存强度</button>
           </div>
         </div>
-        <select class="hm-select" id="hm-vibe-single-select" style="min-height:32px;">
-          ${library
-            .map((f) => {
-              const av =
-                Array.isArray(f.availableModels) && f.availableModels.length > 0
-                  ? f.availableModels
-                  : Object.keys(f.encodings || {});
-              const ml = av.map(formatVibeEncodingKeyLabel).filter(Boolean).join('/');
-              return `<option value="${escapeHtml(f.id)}"${f.id === chosen.id ? ' selected' : ''}>${escapeHtml(f.name || '画风滤镜')}${ml ? `（${escapeHtml(ml)}）` : ''}</option>`;
-            })
-            .join('')}
-        </select>
+        <div class="hm-input-row">
+          <select class="hm-select" id="hm-vibe-single-select" style="min-height:32px;">
+            ${library
+              .map((f) => {
+                const av =
+                  Array.isArray(f.availableModels) && f.availableModels.length > 0
+                    ? f.availableModels
+                    : Object.keys(f.encodings || {});
+                const ml = av.map(formatVibeEncodingKeyLabel).filter(Boolean).join('/');
+                return `<option value="${escapeHtml(f.id)}"${f.id === chosen.id ? ' selected' : ''}>${escapeHtml(f.name || '画风滤镜')}${ml ? `（${escapeHtml(ml)}）` : ''}</option>`;
+              })
+              .join('')}
+          </select>
+          <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-single-rename">改名</button>
+        </div>
+        ${
+          renamingSingleVibe
+            ? `<div class="hm-inline-confirm" style="margin-top:7px;">
+                 <input class="hm-input" id="hm-vibe-single-rename-input" style="flex:1;min-height:30px;" value="${escapeHtml(chosen.name || '')}" placeholder="输入新的滤镜名称（回车保存）" />
+                 <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-vibe-single-rename-ok">保存</button>
+                 <button type="button" class="hm-btn hm-btn-sm" id="hm-vibe-single-rename-no">取消</button>
+               </div>`
+            : ''
+        }
       </div>
 
       <div class="hm-ref-card" style="margin-top:8px;" data-single-vibe-id="${escapeHtml(chosen.id)}">
@@ -279,10 +305,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             .join('')}
         </select>
         <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-create">新建</button>
+        <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-rename"${groupNames.length === 0 ? ' disabled' : ''}>改名</button>
         ${
           !isAllMode
             ? `
-          <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-rename">改名</button>
           ${
             groupEntries.length > 0
               ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-vg-export">导出组</button>`
@@ -295,10 +321,22 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       </div>
 
       ${
-        groupEditorMode === 'create' || (!isAllMode && groupEditorMode === 'rename')
+        groupEditorMode === 'create' || (groupEditorMode === 'rename' && groupNames.length > 0)
           ? `
         <div class="hm-inline-confirm" style="margin-top:7px;">
-          <input class="hm-input" id="hm-vg-name-input" style="flex:1;min-height:30px;" value="${groupEditorMode === 'rename' ? escapeHtml(activeGroupId) : ''}" placeholder="${groupEditorMode === 'rename' ? '输入新分组名' : '输入新方案名称，如：日系水彩'}" />
+          ${
+            groupEditorMode === 'rename' && isAllMode
+              ? `<select class="hm-select hm-inline-target-sel" id="hm-vg-rename-target" aria-label="选择要改名的分组" style="min-height:30px;">
+                   ${groupNames
+                     .map(
+                       (gName) =>
+                         `<option value="${escapeHtml(gName)}"${gName === groupRenameTarget ? ' selected' : ''}>${escapeHtml(gName)}</option>`
+                     )
+                     .join('')}
+                 </select>`
+              : ''
+          }
+          <input class="hm-input" id="hm-vg-name-input" style="flex:1;min-height:30px;" value="${groupEditorMode === 'rename' ? escapeHtml(isAllMode ? groupRenameTarget : activeGroupId) : ''}" placeholder="${groupEditorMode === 'rename' ? '输入新分组名（回车保存）' : '输入新方案名称，如：日系水彩'}" />
           <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-vg-confirm">确定</button>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-vg-cancel">取消</button>
         </div>`
@@ -926,13 +964,49 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     containerEl.querySelector('#hm-vibe-single-select')?.addEventListener('change', (e) => {
       const nextId = e.target.value;
       refCfg.activeSingleVibeId = nextId;
+      renamingSingleVibe = false;
       const picked = libMap.get(nextId);
       if (picked) {
         refCfg.singleVibeStrength = picked.defaultStrength ?? 0.6;
       }
       syncPresetBaselineOnly('vibeSingle', '', cfg);
       saveConfig('references', true);
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
+    });
+
+    containerEl.querySelector('#hm-vibe-single-rename')?.addEventListener('click', () => {
+      renamingSingleVibe = !renamingSingleVibe;
+      rerender();
+      const inp = containerEl.querySelector('#hm-vibe-single-rename-input');
+      inp?.focus();
+      inp?.select?.();
+    });
+    const submitSingleRename = () => {
+      const targetFilter = singleFilter || library[0] || null;
+      if (!targetFilter) return;
+      const inp = containerEl.querySelector('#hm-vibe-single-rename-input');
+      const nextName = (inp?.value || '').trim().slice(0, 28);
+      if (!nextName) return showToast('名称不能为空', 'error');
+      targetFilter.name = nextName;
+      renamingSingleVibe = false;
+      saveConfig('references', true);
+      notifyVibeMutated();
+      showToast(`已改名为「${nextName}」`, 'success');
+    };
+    containerEl.querySelector('#hm-vibe-single-rename-ok')?.addEventListener('click', submitSingleRename);
+    containerEl.querySelector('#hm-vibe-single-rename-no')?.addEventListener('click', () => {
+      renamingSingleVibe = false;
+      rerender();
+    });
+    containerEl.querySelector('#hm-vibe-single-rename-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitSingleRename();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        renamingSingleVibe = false;
+        rerender();
+      }
     });
 
     const singleSliderEl = containerEl.querySelector('#hm-vibe-single-str');
@@ -954,32 +1028,56 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
   } else if (vibeSubTab === 'groups') {
     containerEl.querySelector('#hm-vibe-group-select')?.addEventListener('change', (e) => {
       refCfg.activeVibeGroupId = e.target.value;
+      if (e.target.value !== VIBE_ALL_GROUP_ID) {
+        groupRenameTarget = e.target.value;
+      }
       groupEditorMode = '';
       if (e.target.value === VIBE_ALL_GROUP_ID) groupPickerOpen = false;
       saveConfig('references', true);
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
 
     containerEl.querySelector('#hm-vg-create')?.addEventListener('click', () => {
       groupEditorMode = groupEditorMode === 'create' ? '' : 'create';
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
+      containerEl.querySelector('#hm-vg-name-input')?.focus();
     });
     containerEl.querySelector('#hm-vg-rename')?.addEventListener('click', () => {
-      if (isAllMode) return;
-      groupEditorMode = groupEditorMode === 'rename' ? '' : 'rename';
-      renderStudioExtras(containerEl, { showToast });
+      if (groupNames.length === 0) {
+        showToast('暂无自定义分组可改名，请先点击「新建」', 'info');
+        return;
+      }
+      if (groupEditorMode === 'rename') {
+        groupEditorMode = '';
+      } else {
+        groupEditorMode = 'rename';
+        groupRenameTarget = !isAllMode && vibeGroups[activeGroupId] ? activeGroupId : groupNames[0] || '';
+      }
+      rerender();
+      const inp = containerEl.querySelector('#hm-vg-name-input');
+      inp?.focus();
+      inp?.select?.();
+    });
+    containerEl.querySelector('#hm-vg-rename-target')?.addEventListener('change', (e) => {
+      groupRenameTarget = e.target.value;
+      const inp = containerEl.querySelector('#hm-vg-name-input');
+      if (inp) {
+        inp.value = groupRenameTarget;
+        inp.focus();
+        inp.select?.();
+      }
     });
     containerEl.querySelector('#hm-vg-del')?.addEventListener('click', () => {
       if (isAllMode || groupNames.length <= 1) return;
       groupEditorMode = groupEditorMode === 'delete' ? '' : 'delete';
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
     containerEl.querySelector('#hm-vg-cancel')?.addEventListener('click', () => {
       groupEditorMode = '';
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
 
-    containerEl.querySelector('#hm-vg-confirm')?.addEventListener('click', () => {
+    const submitVibeGroupEditor = () => {
       const inputEl = containerEl.querySelector('#hm-vg-name-input');
       const newName = (inputEl?.value || '').trim().slice(0, 24);
       if (!newName || newName === VIBE_ALL_GROUP_ID || newName === '全部滤镜') {
@@ -994,39 +1092,59 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         vibeGroups[newName] = { name: newName, items: [] };
         syncPresetBaselineOnly('vibeGroup', newName, cfg);
         refCfg.activeVibeGroupId = newName;
+        groupRenameTarget = newName;
         groupEditorMode = '';
         groupPickerOpen = library.length > 0;
         saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
+        notifyVibeMutated();
         showToast(`已新建分组「${newName}」`, 'success');
-      } else if (groupEditorMode === 'rename' && !isAllMode && activeGroup) {
-        if (newName === activeGroupId) {
+      } else if (groupEditorMode === 'rename') {
+        const oldName = isAllMode
+          ? containerEl.querySelector('#hm-vg-rename-target')?.value || groupRenameTarget
+          : activeGroupId;
+        const targetGrp = vibeGroups[oldName];
+        if (!oldName || !targetGrp) return;
+        if (newName === oldName) {
           groupEditorMode = '';
-          renderStudioExtras(containerEl, { showToast });
+          rerender();
           return;
         }
         if (vibeGroups[newName]) {
           showToast('目标分组名已存在', 'error');
           return;
         }
-        vibeGroups[newName] = { name: newName, items: activeGroup.items };
-        delete vibeGroups[activeGroupId];
-        renamePresetBaseline('vibeGroup', activeGroupId, newName, cfg);
-        refCfg.activeVibeGroupId = newName;
+        targetGrp.name = newName;
+        renameObjectKeyInPlace(vibeGroups, oldName, newName);
+        renamePresetBaseline('vibeGroup', oldName, newName, cfg);
+        if (refCfg.activeVibeGroupId === oldName) {
+          refCfg.activeVibeGroupId = newName;
+        }
+        groupRenameTarget = newName;
         let stylesTouched = false;
         for (const preset of Object.values(cfg.styles?.presets || {})) {
-          if (preset?.vibeOverride?.groupId === activeGroupId) {
+          if (preset?.vibeOverride?.groupId === oldName) {
             preset.vibeOverride.groupId = newName;
             stylesTouched = true;
           }
         }
         if (stylesTouched) {
-          syncStyleVibeGroupRefToBaseline(activeGroupId, newName, cfg);
+          syncStyleVibeGroupRefToBaseline(oldName, newName, cfg);
         }
         groupEditorMode = '';
         saveConfig(stylesTouched ? 'styles-and-references' : 'references', true);
-        renderStudioExtras(containerEl, { showToast });
+        notifyVibeMutated();
         showToast(`分组已改名为「${newName}」`, 'success');
+      }
+    };
+    containerEl.querySelector('#hm-vg-confirm')?.addEventListener('click', submitVibeGroupEditor);
+    containerEl.querySelector('#hm-vg-name-input')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitVibeGroupEditor();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        groupEditorMode = '';
+        rerender();
       }
     });
 
@@ -1047,9 +1165,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         syncStyleVibeGroupRefToBaseline(oldName, fallbackGroup, cfg);
       }
       refCfg.activeVibeGroupId = VIBE_ALL_GROUP_ID;
+      groupRenameTarget = fallbackGroup;
       groupEditorMode = '';
       saveConfig(stylesTouched ? 'styles-and-references' : 'references', true);
-      renderStudioExtras(containerEl, { showToast });
+      notifyVibeMutated();
       showToast(`已删除分组「${oldName}」（滤镜库未受影响）`);
     });
 
@@ -1268,7 +1387,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       card.querySelector('.hm-lib-rename')?.addEventListener('click', () => {
         renamingFilterId = renamingFilterId === vibeId ? '' : vibeId;
         confirmDeleteFilterId = '';
-        renderStudioExtras(containerEl, { showToast });
+        rerender();
         const safeId =
           typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
             ? CSS.escape(vibeId)
@@ -1280,18 +1399,29 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
 
       card.querySelector('.hm-lib-rename-no')?.addEventListener('click', () => {
         renamingFilterId = '';
-        renderStudioExtras(containerEl, { showToast });
+        rerender();
       });
 
-      card.querySelector('.hm-lib-rename-ok')?.addEventListener('click', () => {
+      const submitLibRename = () => {
         const inp = card.querySelector('.hm-lib-rename-input');
         const nextName = (inp?.value || '').trim().slice(0, 28);
         if (!nextName) return showToast('名称不能为空', 'error');
         filter.name = nextName;
         renamingFilterId = '';
         saveConfig('references', true);
-        renderStudioExtras(containerEl, { showToast });
+        notifyVibeMutated();
         showToast(`已改名为「${nextName}」`, 'success');
+      };
+      card.querySelector('.hm-lib-rename-ok')?.addEventListener('click', submitLibRename);
+      card.querySelector('.hm-lib-rename-input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitLibRename();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          renamingFilterId = '';
+          rerender();
+        }
       });
 
       card.querySelector('.hm-lib-thumb')?.addEventListener('click', () => {

@@ -100,9 +100,10 @@ export function createDefaultConfig() {
     },
     styles: {
       activePresetId: '默认',
-      activeGroup: '__ALL__', // '__ALL__' = 全部分组，或具体分组名
+      activeGroup: '__ALL__', // '__ALL__' = 全部分组，'__FAV__' = 收藏（虚拟筛选），或具体分组名
       groups: ['默认分组'],
       randomEnabled: false,
+      randomFavoritesOnly: false, // 开启随机抽画风时，仅在已收藏画风内随机抽取
       autoPreviewFromGen: true, // 未手动设置预览图的画风，自动用最新出图作为预览（上传/推送后自动锁定不覆盖）
       organizerCols: 0, // 整理画风预览弹窗每排张数：0=自动，或 2/3/4/5/6/8/10
       auditTestPrompt: '1girl, 1boy, upper body, indoor, soft sunlight, detailed face', // 体检对比试画自定义测试词
@@ -114,6 +115,7 @@ export function createDefaultConfig() {
           previewImageId: '',
           previewSource: '', // '' | 'auto' | 'manual'
           group: '默认分组',
+          favorite: false,
         },
         '日系赛璐璐': {
           fixedPrompt: 'anime coloring, crisp lineart, vibrant lighting',
@@ -122,6 +124,7 @@ export function createDefaultConfig() {
           previewImageId: '',
           previewSource: '',
           group: '默认分组',
+          favorite: false,
         },
       },
       replacements: [
@@ -299,6 +302,7 @@ function canonicalizeStylePreset(raw) {
             ? 'manual'
             : '',
     group: String(s.group || '').trim() || '默认分组',
+    favorite: Boolean(s.favorite),
     vibeOverride: normOv,
   };
 }
@@ -921,25 +925,49 @@ export function getActiveNaiProfile(cfg = getConfig()) {
 }
 
 export const STYLE_ALL_GROUP = '__ALL__';
+export const STYLE_FAV_GROUP = '__FAV__';
+
+export function renameObjectKeyInPlace(obj, oldKey, newKey) {
+  if (!obj || typeof obj !== 'object' || oldKey === newKey || !(oldKey in obj)) return;
+  const entries = Object.entries(obj);
+  for (const k of Object.keys(obj)) delete obj[k];
+  for (const [k, v] of entries) {
+    obj[k === oldKey ? newKey : k] = v;
+  }
+}
 
 export function ensureStyleGroups(cfg = getConfig()) {
   if (!cfg.styles || typeof cfg.styles !== 'object') {
     cfg.styles = createDefaultConfig().styles;
   }
   if (!cfg.styles.presets || typeof cfg.styles.presets !== 'object') {
-    cfg.styles.presets = { 默认: { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '', group: '默认分组' } };
+    cfg.styles.presets = {
+      默认: { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '', group: '默认分组', favorite: false },
+    };
   }
   if (!Array.isArray(cfg.styles.groups)) {
     cfg.styles.groups = ['默认分组'];
   }
-  if (!cfg.styles.groups.includes('默认分组')) {
-    cfg.styles.groups.unshift('默认分组');
+  // 清洗空白与重复分组名，保留用户顺序；仅在完全为空时兜底「默认分组」，不再强行把改过名的默认分组重新塞回
+  const cleanedGroups = [];
+  for (const rawG of cfg.styles.groups) {
+    const g = String(rawG || '').trim();
+    if (!g || g === STYLE_ALL_GROUP || g === STYLE_FAV_GROUP) continue;
+    if (!cleanedGroups.includes(g)) cleanedGroups.push(g);
   }
+  if (cleanedGroups.length === 0) {
+    cleanedGroups.push('默认分组');
+  }
+  cfg.styles.groups = cleanedGroups;
+  const fallbackGroup = cfg.styles.groups[0] || '默认分组';
 
   for (const preset of Object.values(cfg.styles.presets)) {
     if (!preset || typeof preset !== 'object') continue;
-    const g = String(preset.group || '').trim() || '默认分组';
+    const rawGroup = String(preset.group || '').trim();
+    const g = rawGroup && rawGroup !== STYLE_ALL_GROUP && rawGroup !== STYLE_FAV_GROUP ? rawGroup : fallbackGroup;
     preset.group = g;
+    if (preset.favorite === undefined) preset.favorite = false;
+    else preset.favorite = Boolean(preset.favorite);
     if (!cfg.styles.groups.includes(g)) {
       cfg.styles.groups.push(g);
     }
@@ -947,7 +975,9 @@ export function ensureStyleGroups(cfg = getConfig()) {
 
   if (
     !cfg.styles.activeGroup ||
-    (cfg.styles.activeGroup !== STYLE_ALL_GROUP && !cfg.styles.groups.includes(cfg.styles.activeGroup))
+    (cfg.styles.activeGroup !== STYLE_ALL_GROUP &&
+      cfg.styles.activeGroup !== STYLE_FAV_GROUP &&
+      !cfg.styles.groups.includes(cfg.styles.activeGroup))
   ) {
     cfg.styles.activeGroup = STYLE_ALL_GROUP;
   }
@@ -959,20 +989,101 @@ export function ensureStyleGroups(cfg = getConfig()) {
 }
 
 export function getStylePresetNamesByGroup(groupFilter = STYLE_ALL_GROUP, cfg = getConfig()) {
-  ensureStyleGroups(cfg);
+  const { groups } = ensureStyleGroups(cfg);
+  const fallbackGroup = groups[0] || '默认分组';
   const presets = cfg.styles.presets || {};
   const allNames = Object.keys(presets);
   if (!groupFilter || groupFilter === STYLE_ALL_GROUP) return allNames;
-  return allNames.filter((name) => (presets[name]?.group || '默认分组') === groupFilter);
+  if (groupFilter === STYLE_FAV_GROUP) {
+    return allNames.filter((name) => Boolean(presets[name]?.favorite));
+  }
+  return allNames.filter((name) => (presets[name]?.group || fallbackGroup) === groupFilter);
+}
+
+export function getFavoriteStylePresetNames(cfg = getConfig()) {
+  return getStylePresetNamesByGroup(STYLE_FAV_GROUP, cfg);
+}
+
+export function toggleStyleFavorite(styleName, cfg = getConfig()) {
+  const preset = cfg?.styles?.presets?.[styleName];
+  if (!preset) return false;
+  const next = !Boolean(preset.favorite);
+  preset.favorite = next;
+  syncPresetAssetFieldToBaseline('style', styleName, 'favorite', next, cfg);
+  saveConfig('styles', true);
+  return next;
+}
+
+export function renameStyleGroupInConfig(oldName, newName, cfg = getConfig()) {
+  ensureStyleGroups(cfg);
+  const cleanOld = String(oldName || '').trim();
+  const cleanNew = String(newName || '').trim().slice(0, 20);
+  if (!cleanNew || cleanNew === STYLE_ALL_GROUP || cleanNew === STYLE_FAV_GROUP || cleanNew === '全部分组' || cleanNew === '收藏') {
+    return { ok: false, error: '请输入有效的分组名称（不可与内置视图重名）' };
+  }
+  if (!cleanOld || !cfg.styles.groups.includes(cleanOld)) {
+    return { ok: false, error: '未找到要改名的分组' };
+  }
+  if (cleanNew === cleanOld) {
+    return { ok: true, unchanged: true, name: cleanOld };
+  }
+  if (cfg.styles.groups.includes(cleanNew)) {
+    return { ok: false, error: '目标分组名已存在，请换个名字' };
+  }
+  cfg.styles.groups = cfg.styles.groups.map((g) => (g === cleanOld ? cleanNew : g));
+  Object.values(cfg.styles.presets).forEach((p) => {
+    if (p && p.group === cleanOld) p.group = cleanNew;
+  });
+  syncStyleGroupRenameToBaseline(cleanOld, cleanNew, cfg);
+  if (cfg.styles.activeGroup === cleanOld) {
+    cfg.styles.activeGroup = cleanNew;
+  }
+  saveConfig('styles', true);
+  return { ok: true, name: cleanNew };
+}
+
+export function renameStylePresetInConfig(oldName, newName, cfg = getConfig()) {
+  const cleanOld = String(oldName || '').trim();
+  const cleanNew = String(newName || '').trim();
+  if (!cleanNew) return { ok: false, error: '请先输入画风名称' };
+  if (!cleanOld || !Object.prototype.hasOwnProperty.call(cfg?.styles?.presets || {}, cleanOld)) {
+    return { ok: false, error: '未找到要改名的画风预设' };
+  }
+  if (cleanNew === cleanOld) {
+    return { ok: true, unchanged: true, name: cleanOld };
+  }
+  if (Object.prototype.hasOwnProperty.call(cfg.styles.presets, cleanNew)) {
+    return { ok: false, error: '已有同名画风，请换个名字' };
+  }
+  renameObjectKeyInPlace(cfg.styles.presets, cleanOld, cleanNew);
+  renamePresetBaseline('style', cleanOld, cleanNew, cfg);
+  if (cfg.styles.activePresetId === cleanOld) {
+    cfg.styles.activePresetId = cleanNew;
+  }
+  if (Array.isArray(cfg.triggers?.rules)) {
+    cfg.triggers.rules.forEach((rule) => {
+      if (!rule) return;
+      if ((rule.action === 'switch_style' || !rule.action) && rule.value === cleanOld) {
+        rule.value = cleanNew;
+      }
+      if (rule.stylePresetId === cleanOld) {
+        rule.value = cleanNew;
+        delete rule.stylePresetId;
+      }
+    });
+  }
+  saveConfig('styles', true);
+  return { ok: true, name: cleanNew };
 }
 
 export function getActiveStylePreset(cfg = getConfig()) {
-  ensureStyleGroups(cfg);
+  const { groups } = ensureStyleGroups(cfg);
+  const fallbackGroup = groups[0] || '默认分组';
   const id = cfg.styles.activePresetId;
   if (!cfg.styles.presets[id]) {
     const first = Object.keys(cfg.styles.presets)[0] || '默认';
     if (!cfg.styles.presets[first]) {
-      cfg.styles.presets[first] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '', group: '默认分组' };
+      cfg.styles.presets[first] = { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '', previewImageId: '', group: fallbackGroup, favorite: false };
     }
     cfg.styles.activePresetId = first;
   }
@@ -983,7 +1094,8 @@ export function getActiveStylePreset(cfg = getConfig()) {
 }
 
 export function pickEffectiveStylePreset(cfg = getConfig()) {
-  const keys = Object.keys(cfg.styles.presets || {});
+  const presets = cfg.styles.presets || {};
+  const keys = Object.keys(presets);
   if (keys.length === 0) {
     return {
       id: '默认',
@@ -991,13 +1103,31 @@ export function pickEffectiveStylePreset(cfg = getConfig()) {
       preset: { fixedPrompt: '', fixedPromptEnd: '', negativePrompt: '' },
     };
   }
-  if (cfg.styles.randomEnabled && keys.length > 1) {
-    const pickedId = keys[Math.floor(Math.random() * keys.length)];
-    return {
-      id: pickedId,
-      isRandom: true,
-      preset: cfg.styles.presets[pickedId],
-    };
+  if (cfg.styles.randomEnabled) {
+    if (cfg.styles.randomFavoritesOnly) {
+      const favKeys = keys.filter((k) => Boolean(presets[k]?.favorite));
+      if (favKeys.length > 0) {
+        const pickedId =
+          favKeys.length > 1 ? favKeys[Math.floor(Math.random() * favKeys.length)] : favKeys[0];
+        return {
+          id: pickedId,
+          isRandom: true,
+          isFavoriteRandom: true,
+          preset: presets[pickedId],
+        };
+      }
+      // 暂无收藏时稳妥回退当前选中的画风，不误抽未收藏画风
+      const active = getActiveStylePreset(cfg);
+      return { id: active.id, isRandom: false, preset: active.preset };
+    }
+    if (keys.length > 1) {
+      const pickedId = keys[Math.floor(Math.random() * keys.length)];
+      return {
+        id: pickedId,
+        isRandom: true,
+        preset: presets[pickedId],
+      };
+    }
   }
   const active = getActiveStylePreset(cfg);
   return { id: active.id, isRandom: false, preset: active.preset };
