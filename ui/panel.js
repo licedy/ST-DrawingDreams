@@ -969,7 +969,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               )}
             </h3>
             <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-audit">AI 体检整理</button>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-scan">体检</button>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-diagnose">诊断</button>
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-organize">整理</button>
               <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
             </div>
           </div>
@@ -1048,12 +1050,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       const gridEl = modal.querySelector('#hm-so-grid');
       const searchInput = modal.querySelector('#hm-so-search');
 
-      modal.querySelector('#hm-so-open-audit')?.addEventListener('click', () => {
+      const openAuditFromOrganizer = (initialTab) => {
         disconnectThumbObserver();
         closeActiveDropdown();
         modal.remove();
         openPresetAuditModal({
           focusStyleName: cfg.styles.activePresetId,
+          initialTab,
           showToast,
           openLightbox,
           onAppliedToDraft: () => {
@@ -1066,7 +1069,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             if (activeTab === 'studio') renderStudioPage();
           },
         });
-      });
+      };
+
+      modal.querySelector('#hm-so-open-scan')?.addEventListener('click', () => openAuditFromOrganizer('scan'));
+      modal.querySelector('#hm-so-open-diagnose')?.addEventListener('click', () => openAuditFromOrganizer('diagnose'));
+      modal.querySelector('#hm-so-open-organize')?.addEventListener('click', () => openAuditFromOrganizer('organize'));
 
       // 列数切换：直接原地改 CSS Grid 列数，零重绘零闪图！
       modal.querySelectorAll('#hm-so-cols .hm-so-col-btn').forEach((btn) => {
@@ -1892,13 +1899,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <h3 class="hm-section-title">
             画风预设
             ${renderHelpBtn(
-              '保存多套常用画师串、前置词、后置词与负面词，支持按分组整理与随机抽取。\n每套画风都可以上传专属预览图，也可以点「整理预览」统一查看管理，或在图库/聊天点开任意生成的图，点「设为画风预览」直接绑定。\n点数消耗：0 点数（纯提示词组合）。',
+              '保存多套常用画师串、前置词、后置词与负面词，支持按分组整理与随机抽取。\n可点击右上角「体检 / 诊断 / 整理 / 预览」分别进入快速体检、单套预设诊断与对比试画、全库整理助手或画风预览管理。\n点数消耗：0 点数（纯提示词组合）。',
               '画风预设与分组说明'
             )}
           </h3>
-          <div class="hm-btn-group">
-            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-audit">AI 体检整理</button>
-            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">整理预览</button>
+          <div class="hm-btn-group hm-style-head-ops">
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-scan">体检</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-diagnose">诊断</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-organize">整理</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-s-open-style-org">预览</button>
           </div>
         </div>
 
@@ -2512,16 +2521,21 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         });
     }
 
-    contentEl.querySelector('#hm-s-open-style-audit')?.addEventListener('click', () => {
+    const openStyleAuditTab = (initialTab) => {
       openPresetAuditModal({
         focusStyleName: styleId,
+        initialTab,
         showToast,
         openLightbox,
         onAppliedToDraft: () => renderStudioPage(),
         onSwitchStyle: () => renderStudioPage(),
         onDataChanged: () => renderStudioPage(),
       });
-    });
+    };
+
+    contentEl.querySelector('#hm-s-open-style-scan')?.addEventListener('click', () => openStyleAuditTab('scan'));
+    contentEl.querySelector('#hm-s-open-style-diagnose')?.addEventListener('click', () => openStyleAuditTab('diagnose'));
+    contentEl.querySelector('#hm-s-open-style-organize')?.addEventListener('click', () => openStyleAuditTab('organize'));
 
     contentEl.querySelector('#hm-s-open-style-org')?.addEventListener('click', () => {
       openStylePreviewOrganizerModal();

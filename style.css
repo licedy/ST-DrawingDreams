@@ -4850,6 +4850,109 @@ body.hm-sync-resizing * {
   min-width: 0;
 }
 
+/* ==================== v0.4.12 画风四入口按钮、多图连测与预设诊断常驻区 ==================== */
+.hm-style-head-ops {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.hm-style-head-ops .hm-btn-sm {
+  padding: 0 9px;
+  min-width: 0;
+}
+
+.hm-pa-testbar-ctrl {
+  flex: 0 0 auto;
+}
+
+.hm-pa-mini-sel {
+  min-width: 112px;
+  width: auto;
+  min-height: 34px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.hm-ab-batch-status {
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.hm-ab-pairs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hm-ab-pair-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-ab-pair-row + .hm-ab-pair-row {
+  padding-top: 10px;
+  border-top: 1px dashed var(--hm-border);
+}
+
+.hm-ab-pair-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hm-ab-pair-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--hm-accent-soft);
+  border: 1px solid var(--hm-accent-border);
+  color: var(--hm-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.hm-fu-pair-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.hm-audit-local-hint {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border-strong);
+  background: var(--hm-surface-alt);
+}
+
+.hm-audit-local-hint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--hm-text);
+}
+
+.hm-audit-ai-report {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-surface);
+}
+
 
 
 
