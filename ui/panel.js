@@ -20,6 +20,14 @@ import {
   getLegacyChatu8Settings,
   importFromLegacyChatu8,
   clearGenLogs,
+  isPresetDirty,
+  commitPresetSnapshot,
+  syncPresetBaselineOnly,
+  revertPresetDraft,
+  renamePresetBaseline,
+  deletePresetBaseline,
+  syncPresetAssetFieldToBaseline,
+  syncStyleGroupRenameToBaseline,
 } from '../core/config.js';
 import {
   NAI_MODELS,
@@ -998,6 +1006,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           if (p?.previewImageId) {
             await deleteConfigImage(p.previewImageId);
             p.previewImageId = '';
+            syncPresetAssetFieldToBaseline('style', sName, 'previewImageId', '', cfg);
             saveConfig('styles', true);
             renderModalInner();
             if (activeTab === 'studio') renderStudioPage();
@@ -1015,6 +1024,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           const thumbUrl = await compressPreviewFile(file, 1600);
           const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
           targetPreset.previewImageId = id;
+          syncPresetAssetFieldToBaseline('style', pendingUploadStyleName, 'previewImageId', id, cfg);
           saveConfig('styles', true);
           renderModalInner();
           if (activeTab === 'studio') renderStudioPage();
@@ -1439,6 +1449,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     const modelShort =
       NAI_MODELS.find((m) => m.id === modelId)?.label?.split('（')[0] || modelId;
+    const activeProfileId = cfg.novelai.activeProfileId;
+    const profileDirty = isPresetDirty('profile', activeProfileId, cfg);
+    const styleDirty = isPresetDirty('style', styleId, cfg);
 
     contentEl.innerHTML = `
       <div class="hm-page-head">
@@ -1518,7 +1531,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
 
         <div class="hm-field">
-          <label class="hm-label" for="hm-s-profile">参数档案</label>
+          <div class="hm-field-head">
+            <label class="hm-label" for="hm-s-profile" style="margin:0;">参数档案</label>
+            <div class="hm-preset-head-ops">
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-profile" ${profileDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
+              <button type="button" class="hm-btn hm-btn-xs${profileDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-profile" title="将当前参数档案修改正式写入保存">${profileDirty ? '保存*' : '保存'}</button>
+            </div>
+          </div>
           <div class="hm-input-row">
             <select class="hm-select" id="hm-s-profile">
               ${profileNames
@@ -1707,6 +1726,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             checked: profile.addFurryDataset,
           })}
         </div>
+
+        <div class="hm-draft-bar${profileDirty ? ' is-dirty' : ''}" id="hm-s-profile-draft-bar">
+          <span class="hm-draft-status" id="hm-s-profile-draft-text">${profileDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '参数档案已保存，修改后可直接试画再决定是否保存'}</span>
+          <div class="hm-btn-group">
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-profile-bar" ${profileDirty ? '' : 'disabled'}>还原</button>
+            <button type="button" class="hm-btn hm-btn-xs${profileDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-profile-bar">${profileDirty ? '保存档案*' : '保存档案'}</button>
+          </div>
+        </div>
       </section>
 
       <section class="hm-section" data-sec-id="studio_styles" data-sec-summary="${escapeHtml(styleId)}">
@@ -1754,7 +1781,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
 
         <div class="hm-field">
-          <label class="hm-label" for="hm-s-style">当前画风</label>
+          <div class="hm-field-head">
+            <label class="hm-label" for="hm-s-style" style="margin:0;">当前画风</label>
+            <div class="hm-preset-head-ops">
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-style" ${styleDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
+              <button type="button" class="hm-btn hm-btn-xs${styleDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-style" title="将当前画风预设修改正式写入保存">${styleDirty ? '保存*' : '保存'}</button>
+            </div>
+          </div>
           <div class="hm-input-row">
             <select class="hm-select" id="hm-s-style">
               ${visibleStyleNames
@@ -1966,6 +1999,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </div>
           `;
         })()}
+
+        <div class="hm-draft-bar${styleDirty ? ' is-dirty' : ''}" id="hm-s-style-draft-bar">
+          <span class="hm-draft-status" id="hm-s-style-draft-text">${styleDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '画风预设已保存，修改后可直接试画再决定是否保存'}</span>
+          <div class="hm-btn-group">
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-style-bar" ${styleDirty ? '' : 'disabled'}>还原</button>
+            <button type="button" class="hm-btn hm-btn-xs${styleDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-style-bar">${styleDirty ? '保存画风*' : '保存画风'}</button>
+          </div>
+        </div>
       </section>
 
       <section class="hm-section" data-sec-id="studio_replacements" data-sec-summary="${cfg.styles.replacements.length} 条">
@@ -2051,7 +2092,55 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
-    // 参数档案
+    // 参数档案：手动保存 / 还原（修改先实时作用于试画出图，点击「保存」才持久化）
+    const updateProfileDraftUi = () => {
+      const dirty = isPresetDirty('profile', activeProfileId, cfg);
+      const topSave = contentEl.querySelector('#hm-s-save-profile');
+      const topRev = contentEl.querySelector('#hm-s-revert-profile');
+      const bar = contentEl.querySelector('#hm-s-profile-draft-bar');
+      const barText = contentEl.querySelector('#hm-s-profile-draft-text');
+      const barSave = contentEl.querySelector('#hm-s-save-profile-bar');
+      const barRev = contentEl.querySelector('#hm-s-revert-profile-bar');
+      if (topSave) {
+        topSave.classList.toggle('hm-btn-primary', dirty);
+        topSave.textContent = dirty ? '保存*' : '保存';
+      }
+      if (topRev) topRev.disabled = !dirty;
+      if (bar) bar.classList.toggle('is-dirty', dirty);
+      if (barText) {
+        barText.textContent = dirty
+          ? '试画草稿中（出图已实时生效，点保存才正式保存）'
+          : '参数档案已保存，修改后可直接试画再决定是否保存';
+      }
+      if (barSave) {
+        barSave.classList.toggle('hm-btn-primary', dirty);
+        barSave.textContent = dirty ? '保存档案*' : '保存档案';
+      }
+      if (barRev) barRev.disabled = !dirty;
+    };
+
+    const handleSaveProfile = () => {
+      const wasDirty = isPresetDirty('profile', activeProfileId, cfg);
+      commitPresetSnapshot('profile', activeProfileId, cfg);
+      updateProfileDraftUi();
+      showToast(
+        wasDirty ? `已保存参数档案「${activeProfileId}」` : `参数档案「${activeProfileId}」已是最新保存状态`,
+        'success'
+      );
+    };
+
+    const handleRevertProfile = () => {
+      if (!isPresetDirty('profile', activeProfileId, cfg)) return;
+      revertPresetDraft('profile', activeProfileId, cfg);
+      renderStudioPage();
+      showToast(`已还原参数档案「${activeProfileId}」到上次保存状态`);
+    };
+
+    contentEl.querySelector('#hm-s-save-profile')?.addEventListener('click', handleSaveProfile);
+    contentEl.querySelector('#hm-s-save-profile-bar')?.addEventListener('click', handleSaveProfile);
+    contentEl.querySelector('#hm-s-revert-profile')?.addEventListener('click', handleRevertProfile);
+    contentEl.querySelector('#hm-s-revert-profile-bar')?.addEventListener('click', handleRevertProfile);
+
     contentEl.querySelector('#hm-s-profile').addEventListener('change', (e) => {
       cfg.novelai.activeProfileId = e.target.value;
       saveConfig('novelai-profile');
@@ -2083,6 +2172,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           return showToast('已有同名档案，请换个名字', 'error');
         }
         renameObjectKeyInPlace(cfg.novelai.profiles, oldName, name);
+        renamePresetBaseline('profile', oldName, name, cfg);
         cfg.novelai.activeProfileId = name;
         inlineMode = null;
         saveConfig('novelai-profile', true);
@@ -2093,6 +2183,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           return showToast('已有同名档案，请换个名字', 'error');
         }
         cfg.novelai.profiles[name] = { ...createDefaultNaiProfile(), ...profile };
+        syncPresetBaselineOnly('profile', name, cfg);
         cfg.novelai.activeProfileId = name;
         inlineMode = null;
         saveConfig('novelai-profile', true);
@@ -2105,6 +2196,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       if (keys.length <= 1) return;
       const cur = cfg.novelai.activeProfileId;
       delete cfg.novelai.profiles[cur];
+      deletePresetBaseline('profile', cur, cfg);
       cfg.novelai.activeProfileId = Object.keys(cfg.novelai.profiles)[0];
       saveConfig('novelai-profile', true);
       renderStudioPage();
@@ -2115,16 +2207,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       renderStudioPage();
     });
 
-    // 模型与参数
+    // 模型与参数（实时生效于内存试画，不自动覆盖持久化，点「保存」后写入）
     contentEl.querySelector('#hm-s-model').addEventListener('change', (e) => {
       profile.model = e.target.value;
-      saveConfig('novelai-params');
       renderStudioPage();
     });
     contentEl.querySelectorAll('#hm-s-v5effort .hm-seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         profile.v5Effort = btn.dataset.val;
-        saveConfig('novelai-params');
         renderStudioPage();
       });
     });
@@ -2132,57 +2222,95 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       btn.addEventListener('click', () => {
         profile.width = Number(btn.dataset.w);
         profile.height = Number(btn.dataset.h);
-        saveConfig('novelai-params');
         renderStudioPage();
       });
     });
     contentEl.querySelector('#hm-s-width').addEventListener('change', (e) => {
       profile.width = Math.min(2048, Math.max(64, Math.round((Number(e.target.value) || 832) / 64) * 64));
-      saveConfig('novelai-params');
       renderStudioPage();
     });
     contentEl.querySelector('#hm-s-height').addEventListener('change', (e) => {
       profile.height = Math.min(2048, Math.max(64, Math.round((Number(e.target.value) || 1216) / 64) * 64));
-      saveConfig('novelai-params');
       renderStudioPage();
     });
-    contentEl.querySelector('#hm-s-steps').addEventListener('change', (e) => {
-      profile.steps = Math.min(50, Math.max(1, parseInt(e.target.value, 10) || 28));
-      saveConfig('novelai-params');
+    const stepsInput = contentEl.querySelector('#hm-s-steps');
+    stepsInput.addEventListener('input', (e) => {
+      const v = parseInt(e.target.value, 10);
+      if (Number.isFinite(v) && v >= 1 && v <= 50) {
+        profile.steps = v;
+        updateProfileDraftUi();
+      }
     });
-    contentEl.querySelector('#hm-s-scale').addEventListener('change', (e) => {
+    stepsInput.addEventListener('change', (e) => {
+      profile.steps = Math.min(50, Math.max(1, parseInt(e.target.value, 10) || 28));
+      e.target.value = String(profile.steps);
+      updateProfileDraftUi();
+    });
+
+    const scaleInput = contentEl.querySelector('#hm-s-scale');
+    scaleInput.addEventListener('input', (e) => {
+      const raw = String(e.target.value ?? '').trim();
+      const parsed = raw === '' ? NaN : Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 20) {
+        profile.scale = parsed;
+        updateProfileDraftUi();
+      }
+    });
+    scaleInput.addEventListener('change', (e) => {
       const raw = String(e.target.value ?? '').trim();
       const parsed = raw === '' ? NaN : Number(raw);
       profile.scale = Number.isFinite(parsed) ? Math.min(20, Math.max(0, parsed)) : 5;
       e.target.value = String(profile.scale);
-      saveConfig('novelai-params');
+      updateProfileDraftUi();
     });
-    contentEl.querySelector('#hm-s-rescale').addEventListener('change', (e) => {
+
+    const rescaleInput = contentEl.querySelector('#hm-s-rescale');
+    rescaleInput.addEventListener('input', (e) => {
+      const raw = String(e.target.value ?? '').trim();
+      const parsed = raw === '' ? NaN : Number(raw);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+        profile.cfgRescale = parsed;
+        updateProfileDraftUi();
+      }
+    });
+    rescaleInput.addEventListener('change', (e) => {
       profile.cfgRescale = Math.min(1, Math.max(0, Number(e.target.value) || 0));
-      saveConfig('novelai-params');
+      e.target.value = String(profile.cfgRescale);
+      updateProfileDraftUi();
     });
-    contentEl.querySelector('#hm-s-seed').addEventListener('change', (e) => {
+
+    const seedInput = contentEl.querySelector('#hm-s-seed');
+    seedInput.addEventListener('input', (e) => {
+      const v = parseInt(e.target.value, 10);
+      if (Number.isFinite(v) && v >= 0) {
+        profile.seed = v;
+        updateProfileDraftUi();
+      }
+    });
+    seedInput.addEventListener('change', (e) => {
       profile.seed = Math.max(0, parseInt(e.target.value, 10) || 0);
-      saveConfig('novelai-params');
+      e.target.value = String(profile.seed);
+      updateProfileDraftUi();
     });
+
     contentEl.querySelector('#hm-s-sampler').addEventListener('change', (e) => {
       profile.sampler = e.target.value;
-      saveConfig('novelai-params');
+      updateProfileDraftUi();
     });
     contentEl.querySelector('#hm-s-schedule').addEventListener('change', (e) => {
       if (isV5) profile.v5Schedule = e.target.value;
       else profile.noiseSchedule = e.target.value;
-      saveConfig('novelai-params');
+      updateProfileDraftUi();
     });
     contentEl.querySelector('#hm-s-ucp').addEventListener('change', (e) => {
       profile.ucpPreset = e.target.value;
-      saveConfig('novelai-params');
+      updateProfileDraftUi();
     });
 
     const bindCheck = (sel, key) => {
       contentEl.querySelector(sel)?.addEventListener('change', (e) => {
         profile[key] = e.target.checked;
-        saveConfig('novelai-params');
+        updateProfileDraftUi();
       });
     };
     bindCheck('#hm-s-aqt', 'aqtEnabled');
@@ -2194,7 +2322,55 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     bindCheck('#hm-s-straightAlpha', 'straightAlpha');
     bindCheck('#hm-s-furry', 'addFurryDataset');
 
-    // 画风预设
+    // 画风预设：手动保存 / 还原（修改先实时作用于试画出图，点击「保存」才持久化）
+    const updateStyleDraftUi = () => {
+      const dirty = isPresetDirty('style', styleId, cfg);
+      const topSave = contentEl.querySelector('#hm-s-save-style');
+      const topRev = contentEl.querySelector('#hm-s-revert-style');
+      const bar = contentEl.querySelector('#hm-s-style-draft-bar');
+      const barText = contentEl.querySelector('#hm-s-style-draft-text');
+      const barSave = contentEl.querySelector('#hm-s-save-style-bar');
+      const barRev = contentEl.querySelector('#hm-s-revert-style-bar');
+      if (topSave) {
+        topSave.classList.toggle('hm-btn-primary', dirty);
+        topSave.textContent = dirty ? '保存*' : '保存';
+      }
+      if (topRev) topRev.disabled = !dirty;
+      if (bar) bar.classList.toggle('is-dirty', dirty);
+      if (barText) {
+        barText.textContent = dirty
+          ? '试画草稿中（出图已实时生效，点保存才正式保存）'
+          : '画风预设已保存，修改后可直接试画再决定是否保存';
+      }
+      if (barSave) {
+        barSave.classList.toggle('hm-btn-primary', dirty);
+        barSave.textContent = dirty ? '保存画风*' : '保存画风';
+      }
+      if (barRev) barRev.disabled = !dirty;
+    };
+
+    const handleSaveStyle = () => {
+      const wasDirty = isPresetDirty('style', styleId, cfg);
+      commitPresetSnapshot('style', styleId, cfg);
+      updateStyleDraftUi();
+      showToast(
+        wasDirty ? `已保存画风预设「${styleId}」` : `画风预设「${styleId}」已是最新保存状态`,
+        'success'
+      );
+    };
+
+    const handleRevertStyle = () => {
+      if (!isPresetDirty('style', styleId, cfg)) return;
+      revertPresetDraft('style', styleId, cfg);
+      renderStudioPage();
+      showToast(`已还原画风预设「${styleId}」到上次保存状态`);
+    };
+
+    contentEl.querySelector('#hm-s-save-style')?.addEventListener('click', handleSaveStyle);
+    contentEl.querySelector('#hm-s-save-style-bar')?.addEventListener('click', handleSaveStyle);
+    contentEl.querySelector('#hm-s-revert-style')?.addEventListener('click', handleRevertStyle);
+    contentEl.querySelector('#hm-s-revert-style-bar')?.addEventListener('click', handleRevertStyle);
+
     const stylePrevBox = contentEl.querySelector('#hm-style-preview-box');
     if (stylePrevBox && stylePreset.previewImageId) {
       getConfigImage(stylePreset.previewImageId)
@@ -2227,6 +2403,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const thumbUrl = await compressPreviewFile(file, 1600);
         const imgId = await saveConfigImage(thumbUrl, stylePreset.previewImageId || '');
         stylePreset.previewImageId = imgId;
+        syncPresetAssetFieldToBaseline('style', styleId, 'previewImageId', imgId, cfg);
         saveConfig('styles', true);
         renderStudioPage();
         showToast(`已更新画风「${styleId}」的预览图`, 'success');
@@ -2241,6 +2418,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       if (stylePreset.previewImageId) {
         await deleteConfigImage(stylePreset.previewImageId);
         stylePreset.previewImageId = '';
+        syncPresetAssetFieldToBaseline('style', styleId, 'previewImageId', '', cfg);
         saveConfig('styles', true);
         renderStudioPage();
         showToast(`已清除画风「${styleId}」的预览图`);
@@ -2295,6 +2473,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         Object.values(cfg.styles.presets).forEach((p) => {
           if (p && p.group === oldName) p.group = name;
         });
+        syncStyleGroupRenameToBaseline(oldName, name, cfg);
         cfg.styles.activeGroup = name;
         inlineMode = null;
         saveConfig('styles', true);
@@ -2310,6 +2489,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       Object.values(cfg.styles.presets).forEach((p) => {
         if (p && p.group === oldName) p.group = '默认分组';
       });
+      syncStyleGroupRenameToBaseline(oldName, '默认分组', cfg);
       cfg.styles.activeGroup = STYLE_ALL_GROUP;
       inlineMode = null;
       saveConfig('styles', true);
@@ -2319,6 +2499,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     contentEl.querySelector('#hm-s-style-assign-group')?.addEventListener('change', (e) => {
       stylePreset.group = e.target.value || '默认分组';
+      syncPresetAssetFieldToBaseline('style', styleId, 'group', stylePreset.group, cfg);
       saveConfig('styles', true);
       renderStudioPage();
       showToast(`已将「${styleId}」移入分组「${stylePreset.group}」`, 'success');
@@ -2355,6 +2536,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           return showToast('已有同名画风，请换个名字', 'error');
         }
         renameObjectKeyInPlace(cfg.styles.presets, oldName, name);
+        renamePresetBaseline('style', oldName, name, cfg);
         cfg.styles.activePresetId = name;
         // 同步更新场景触发器中引用该画风的规则（rule.action === 'switch_style' 的目标画风存于 rule.value）
         if (Array.isArray(cfg.triggers?.rules)) {
@@ -2386,6 +2568,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           previewImageId: '',
           group: targetGroup,
         };
+        syncPresetBaselineOnly('style', name, cfg);
         cfg.styles.activePresetId = name;
         inlineMode = null;
         saveConfig('styles', true);
@@ -2401,6 +2584,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         await deleteConfigImage(cfg.styles.presets[cur].previewImageId);
       }
       delete cfg.styles.presets[cur];
+      deletePresetBaseline('style', cur, cfg);
       const fallbackStyle = Object.keys(cfg.styles.presets)[0];
       cfg.styles.activePresetId = fallbackStyle;
       if (Array.isArray(cfg.triggers?.rules)) {
@@ -2420,26 +2604,26 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
     const syncFixedPre = (e) => {
       stylePreset.fixedPrompt = e.target.value;
-      saveConfig('styles');
+      updateStyleDraftUi();
     };
     contentEl.querySelector('#hm-s-fixedPre').addEventListener('input', syncFixedPre);
     contentEl.querySelector('#hm-s-fixedPre').addEventListener('change', syncFixedPre);
 
     const syncFixedEnd = (e) => {
       stylePreset.fixedPromptEnd = e.target.value;
-      saveConfig('styles');
+      updateStyleDraftUi();
     };
     contentEl.querySelector('#hm-s-fixedEnd').addEventListener('input', syncFixedEnd);
     contentEl.querySelector('#hm-s-fixedEnd').addEventListener('change', syncFixedEnd);
 
     const syncFixedNeg = (e) => {
       stylePreset.negativePrompt = e.target.value;
-      saveConfig('styles');
+      updateStyleDraftUi();
     };
     contentEl.querySelector('#hm-s-fixedNeg').addEventListener('input', syncFixedNeg);
     contentEl.querySelector('#hm-s-fixedNeg').addEventListener('change', syncFixedNeg);
 
-    // 画风预设专属 Vibe 覆写事件（默认不勾选，仅在勾选后展开配置）
+    // 画风预设专属 Vibe 覆写事件（默认不勾选，仅在勾选后展开配置；所有改动先作用于试画草稿，点「保存」才落盘）
     // 注意：必须就地复用同一个 stylePreset.vibeOverride 对象与 items 数组，严禁每次调用克隆覆盖，否则会令前面各行绑定的闭包引用脱节导致强度改动丢失！
     const ensureStyleVibeObj = () => {
       if (
@@ -2467,7 +2651,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-style-vibe-en')?.addEventListener('change', (e) => {
       const ov = ensureStyleVibeObj();
       ov.enabled = e.target.checked;
-      saveConfig('styles', true);
       renderStudioPage();
     });
 
@@ -2475,7 +2658,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       btn.addEventListener('click', () => {
         const ov = ensureStyleVibeObj();
         ov.mode = btn.dataset.val;
-        saveConfig('styles', true);
         renderStudioPage();
       });
     });
@@ -2483,14 +2665,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-svibe-group')?.addEventListener('change', (e) => {
       const ov = ensureStyleVibeObj();
       ov.groupId = e.target.value;
-      saveConfig('styles', true);
       renderStudioPage();
     });
 
     contentEl.querySelector('#hm-s-svibe-norm')?.addEventListener('change', (e) => {
       const ov = ensureStyleVibeObj();
       ov.normalizeStrength = e.target.checked;
-      saveConfig('styles', true);
+      updateStyleDraftUi();
     });
 
     contentEl.querySelector('#hm-s-svibe-add-btn')?.addEventListener('click', () => {
@@ -2511,7 +2692,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         enabled: true,
         strength: Math.min(1, Math.max(0.05, Number.isFinite(defStr) && defStr > 0 ? defStr : 0.6)),
       });
-      saveConfig('styles', true);
       renderStudioPage();
     });
 
@@ -2531,7 +2711,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const target = resolveRowItem();
         if (target) {
           target.enabled = e.target.checked;
-          saveConfig('styles', true);
+          updateStyleDraftUi();
         }
       });
 
@@ -2547,7 +2727,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const target = resolveRowItem();
         if (target) {
           target.strength = v;
-          saveConfig('styles');
+          updateStyleDraftUi();
         }
       });
 
@@ -2557,7 +2737,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const target = resolveRowItem();
         if (target) {
           target.strength = v;
-          saveConfig('styles', true);
+          updateStyleDraftUi();
         }
       });
 
@@ -2566,7 +2746,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const delIdx = vibeId ? ov.items.findIndex((it) => it && it.vibeId === vibeId) : idx;
         if (delIdx >= 0 && delIdx < ov.items.length) {
           ov.items.splice(delIdx, 1);
-          saveConfig('styles', true);
           renderStudioPage();
         }
       });

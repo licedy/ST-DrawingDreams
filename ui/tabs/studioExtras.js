@@ -6,7 +6,20 @@
  * - 所有说明与点数（Anlas）消耗统一收纳进标题旁「?」问号弹窗，不占额外横幅空间
  */
 
-import { getConfig, saveConfig, getActiveNaiProfile, getLegacyChatu8Settings } from '../../core/config.js';
+import {
+  getConfig,
+  saveConfig,
+  getActiveNaiProfile,
+  getLegacyChatu8Settings,
+  isPresetDirty,
+  commitPresetSnapshot,
+  syncPresetBaselineOnly,
+  revertPresetDraft,
+  renamePresetBaseline,
+  deletePresetBaseline,
+  refreshAllPresetBaselines,
+  syncStyleVibeGroupRefToBaseline,
+} from '../../core/config.js';
 import { createTriggerRule } from '../../core/triggers.js';
 import {
   saveConfigImage,
@@ -138,6 +151,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       : [];
   const enabledVibeCount = enabledEntries.length;
   const showPicker = isGroupMode && !isAllMode && groupPickerOpen;
+  const vibeDraftScope = !isGroupMode ? 'vibeSingle' : isAllMode ? 'vibeAll' : 'vibeGroup';
+  const vibeDraftId = vibeDraftScope === 'vibeGroup' ? activeGroupId : '';
+  const vibeDirty = isPresetDirty(vibeDraftScope, vibeDraftId, cfg);
+  const vibeDraftLabel =
+    vibeDraftScope === 'vibeSingle' ? '单条 Vibe' : vibeDraftScope === 'vibeAll' ? '全部滤镜' : `分组「${activeGroupId}」`;
 
   // 仅当真正无法生效时，给出轻量条件提醒
   const isTavernClient = cfg.novelai?.client === 'jiuguan';
@@ -192,6 +210,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
               '单条画风参考说明'
             )}
           </span>
+          <div class="hm-preset-head-ops">
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert" ${vibeDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
+            <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save" title="将当前强度修改正式写入保存">${vibeDirty ? '保存*' : '保存'}</button>
+          </div>
         </div>
         <select class="hm-select" id="hm-vibe-single-select" style="min-height:32px;">
           ${library
@@ -224,6 +246,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           </div>
         </div>
       </div>
+      <div class="hm-draft-bar${vibeDirty ? ' is-dirty' : ''}" id="hm-vg-draft-bar">
+        <span class="hm-draft-status" id="hm-vg-draft-text">${vibeDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '强度已保存，拖动后可直接试画再决定是否保存'}</span>
+        <div class="hm-btn-group">
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert-bar" ${vibeDirty ? '' : 'disabled'}>还原</button>
+          <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save-bar">${vibeDirty ? '保存强度*' : '保存强度'}</button>
+        </div>
+      </div>
     `;
   };
 
@@ -238,6 +267,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             '方案分组说明'
           )}
         </span>
+        <div class="hm-preset-head-ops">
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert" ${vibeDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
+          <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save" title="将当前方案的开关与强度修改正式写入保存">${vibeDirty ? '保存*' : '保存'}</button>
+        </div>
       </div>
       <div class="hm-vibe-group-row">
         <select class="hm-select" id="hm-vibe-group-select" style="flex:1;min-width:118px;min-height:31px;">
@@ -404,6 +437,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
               })
               .join('')
       }
+    </div>
+    <div class="hm-draft-bar${vibeDirty ? ' is-dirty' : ''}" id="hm-vg-draft-bar">
+      <span class="hm-draft-status" id="hm-vg-draft-text">${vibeDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '方案已保存，调整开关或强度后可直接试画再决定是否保存'}</span>
+      <div class="hm-btn-group">
+        <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert-bar" ${vibeDirty ? '' : 'disabled'}>还原</button>
+        <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save-bar">${vibeDirty ? '保存方案*' : '保存方案'}</button>
+      </div>
     </div>
   `;
 
@@ -843,6 +883,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       }
       if (totalVibes > 0) {
         await syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
+        refreshAllPresetBaselines(cfg);
         if (totalGroups > 0) {
           vibeSubTab = 'groups';
           refCfg.vibeEnabled = true;
@@ -865,6 +906,58 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     }
   });
 
+  // 共享 Vibe 方案手动保存 / 还原 UI 更新
+  const updateVibeDraftUi = () => {
+    const dirty = isPresetDirty(vibeDraftScope, vibeDraftId, cfg);
+    const topSave = containerEl.querySelector('#hm-vg-save');
+    const topRev = containerEl.querySelector('#hm-vg-revert');
+    const bar = containerEl.querySelector('#hm-vg-draft-bar');
+    const barText = containerEl.querySelector('#hm-vg-draft-text');
+    const barSave = containerEl.querySelector('#hm-vg-save-bar');
+    const barRev = containerEl.querySelector('#hm-vg-revert-bar');
+    if (topSave) {
+      topSave.classList.toggle('hm-btn-primary', dirty);
+      topSave.textContent = dirty ? '保存*' : '保存';
+    }
+    if (topRev) topRev.disabled = !dirty;
+    if (bar) bar.classList.toggle('is-dirty', dirty);
+    if (barText) {
+      barText.textContent = dirty
+        ? '试画草稿中（出图已实时生效，点保存才正式保存）'
+        : vibeDraftScope === 'vibeSingle'
+          ? '强度已保存，拖动后可直接试画再决定是否保存'
+          : '方案已保存，调整开关或强度后可直接试画再决定是否保存';
+    }
+    if (barSave) {
+      barSave.classList.toggle('hm-btn-primary', dirty);
+      const saveBase = vibeDraftScope === 'vibeSingle' ? '保存强度' : '保存方案';
+      barSave.textContent = dirty ? `${saveBase}*` : saveBase;
+    }
+    if (barRev) barRev.disabled = !dirty;
+  };
+
+  const handleSaveVibeDraft = () => {
+    const wasDirty = isPresetDirty(vibeDraftScope, vibeDraftId, cfg);
+    commitPresetSnapshot(vibeDraftScope, vibeDraftId, cfg);
+    updateVibeDraftUi();
+    showToast(
+      wasDirty ? `已保存 ${vibeDraftLabel}` : `${vibeDraftLabel} 已是最新保存状态`,
+      'success'
+    );
+  };
+
+  const handleRevertVibeDraft = () => {
+    if (!isPresetDirty(vibeDraftScope, vibeDraftId, cfg)) return;
+    revertPresetDraft(vibeDraftScope, vibeDraftId, cfg);
+    renderStudioExtras(containerEl, { showToast });
+    showToast(`已还原 ${vibeDraftLabel} 到上次保存状态`);
+  };
+
+  containerEl.querySelector('#hm-vg-save')?.addEventListener('click', handleSaveVibeDraft);
+  containerEl.querySelector('#hm-vg-save-bar')?.addEventListener('click', handleSaveVibeDraft);
+  containerEl.querySelector('#hm-vg-revert')?.addEventListener('click', handleRevertVibeDraft);
+  containerEl.querySelector('#hm-vg-revert-bar')?.addEventListener('click', handleRevertVibeDraft);
+
   // ---------- 页签 1：单条生效 / 画风组事件 ----------
   if (vibeSubTab === 'groups' && !isGroupMode) {
     containerEl.querySelector('#hm-vibe-single-select')?.addEventListener('change', (e) => {
@@ -874,12 +967,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       if (picked) {
         refCfg.singleVibeStrength = picked.defaultStrength ?? 0.6;
       }
+      syncPresetBaselineOnly('vibeSingle', '', cfg);
       saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
     });
 
     const singleSliderEl = containerEl.querySelector('#hm-vibe-single-str');
-    const applySingleVibeStrength = (rawVal, immediate = false) => {
+    const applySingleVibeStrength = (rawVal) => {
       const parsed = Number(rawVal);
       const val = Number.isFinite(parsed) ? Math.min(1, Math.max(0.05, Number(parsed.toFixed(2)))) : 0.6;
       const targetFilter = singleFilter || library[0] || null;
@@ -890,10 +984,10 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       if (targetFilter) targetFilter.defaultStrength = val;
       const valEl = containerEl.querySelector('#hm-vibe-single-str-val');
       if (valEl) valEl.textContent = val.toFixed(2);
-      saveConfig('references', immediate);
+      updateVibeDraftUi();
     };
-    singleSliderEl?.addEventListener('input', (e) => applySingleVibeStrength(e.target.value, false));
-    singleSliderEl?.addEventListener('change', (e) => applySingleVibeStrength(e.target.value, true));
+    singleSliderEl?.addEventListener('input', (e) => applySingleVibeStrength(e.target.value));
+    singleSliderEl?.addEventListener('change', (e) => applySingleVibeStrength(e.target.value));
   } else if (vibeSubTab === 'groups') {
     containerEl.querySelector('#hm-vibe-group-select')?.addEventListener('change', (e) => {
       refCfg.activeVibeGroupId = e.target.value;
@@ -935,6 +1029,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           return;
         }
         vibeGroups[newName] = { name: newName, items: [] };
+        syncPresetBaselineOnly('vibeGroup', newName, cfg);
         refCfg.activeVibeGroupId = newName;
         groupEditorMode = '';
         groupPickerOpen = library.length > 0;
@@ -953,6 +1048,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         }
         vibeGroups[newName] = { name: newName, items: activeGroup.items };
         delete vibeGroups[activeGroupId];
+        renamePresetBaseline('vibeGroup', activeGroupId, newName, cfg);
         refCfg.activeVibeGroupId = newName;
         let stylesTouched = false;
         for (const preset of Object.values(cfg.styles?.presets || {})) {
@@ -960,6 +1056,9 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             preset.vibeOverride.groupId = newName;
             stylesTouched = true;
           }
+        }
+        if (stylesTouched) {
+          syncStyleVibeGroupRefToBaseline(activeGroupId, newName, cfg);
         }
         groupEditorMode = '';
         saveConfig(stylesTouched ? 'styles-and-references' : 'references', true);
@@ -972,6 +1071,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       if (isAllMode || groupNames.length <= 1) return;
       const oldName = activeGroupId;
       delete vibeGroups[oldName];
+      deletePresetBaseline('vibeGroup', oldName, cfg);
       const fallbackGroup = Object.keys(vibeGroups)[0] || '';
       let stylesTouched = false;
       for (const preset of Object.values(cfg.styles?.presets || {})) {
@@ -979,6 +1079,9 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           preset.vibeOverride.groupId = fallbackGroup;
           stylesTouched = true;
         }
+      }
+      if (stylesTouched) {
+        syncStyleVibeGroupRefToBaseline(oldName, fallbackGroup, cfg);
       }
       refCfg.activeVibeGroupId = VIBE_ALL_GROUP_ID;
       groupEditorMode = '';
@@ -1026,9 +1129,8 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           if (it) it.enabled = true;
         });
       }
-      saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
-      showToast(isAllMode ? '已启用全部滤镜' : '已启用本组全部滤镜', 'success');
+      showToast(isAllMode ? '已临时启用全部滤镜（点保存后永久生效）' : '已临时启用本组全部滤镜（点保存后永久生效）');
     });
     containerEl.querySelector('#hm-vibe-all-off')?.addEventListener('click', () => {
       if (isAllMode) {
@@ -1040,12 +1142,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           if (it) it.enabled = false;
         });
       }
-      saveConfig('references', true);
       renderStudioExtras(containerEl, { showToast });
-      showToast(isAllMode ? '已停用全部滤镜' : '已停用本组全部滤镜');
+      showToast(isAllMode ? '已临时停用全部滤镜（点保存后永久生效）' : '已临时停用本组全部滤镜（点保存后永久生效）');
     });
 
-    // 从滤镜库挑入 / 移出（仅自定义分组）
+    // 从滤镜库挑入 / 移出（仅自定义分组，先作用于试画草稿，点「保存」落盘）
     if (!isAllMode) {
       containerEl.querySelectorAll('[data-pick-id]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -1057,13 +1158,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
             addVibeToGroup(activeGroupId, vibeId, cfg);
             refCfg.vibeEnabled = true;
           }
-          saveConfig('references', true);
           renderStudioExtras(containerEl, { showToast });
         });
       });
     }
 
-    // 卡片开关、强度与移出（同时兼容「全部滤镜」与自定义分组）
+    // 卡片开关、强度与移出（先作用于内存试画，点「保存」才持久化）
     containerEl.querySelectorAll('[data-gitem-id]').forEach((card) => {
       const vibeId = card.dataset.gitemId;
       const entry = groupEntries.find((e) => e.id === vibeId);
@@ -1075,12 +1175,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         } else if (entry._groupItem) {
           entry._groupItem.enabled = e.target.checked;
         }
-        saveConfig('references', true);
         renderStudioExtras(containerEl, { showToast });
       });
 
       const gvSliderEl = card.querySelector('.hm-gv-str');
-      const applyGroupVibeStrength = (rawVal, immediate = false) => {
+      const applyGroupVibeStrength = (rawVal) => {
         const parsed = Number(rawVal);
         const val = Number.isFinite(parsed) ? Math.min(1, Math.max(0.05, Number(parsed.toFixed(2)))) : 0.6;
         if (isAllMode) {
@@ -1090,17 +1189,16 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         }
         const valEl = card.querySelector('.hm-gv-str-val');
         if (valEl) valEl.textContent = val.toFixed(2);
-        saveConfig('references', immediate);
+        updateVibeDraftUi();
       };
-      gvSliderEl?.addEventListener('input', (e) => applyGroupVibeStrength(e.target.value, false));
-      gvSliderEl?.addEventListener('change', (e) => applyGroupVibeStrength(e.target.value, true));
+      gvSliderEl?.addEventListener('input', (e) => applyGroupVibeStrength(e.target.value));
+      gvSliderEl?.addEventListener('change', (e) => applyGroupVibeStrength(e.target.value));
 
       if (!isAllMode) {
         card.querySelector('.hm-gv-remove')?.addEventListener('click', () => {
           removeVibeFromGroup(activeGroupId, vibeId, cfg);
-          saveConfig('references', true);
           renderStudioExtras(containerEl, { showToast });
-          showToast(`已从「${activeGroupId}」移出（仍保留在滤镜库）`);
+          showToast(`已从「${activeGroupId}」暂移出（点保存后永久生效）`);
         });
       }
     });
@@ -1128,6 +1226,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           availableModels: [],
           source: 'image',
         });
+        syncPresetBaselineOnly('vibeAll', '', cfg);
         saveConfig('references', true);
         if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
         showToast('已加入滤镜库，点「编码」后即可在方案分组中选用', 'success');
@@ -1147,6 +1246,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
         await hydrateVibeGroupMetadata(nextLib).catch(() => {});
       }
       await syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
+      refreshAllPresetBaselines(cfg);
       saveConfig('references', true);
       if (res.groupCount > 0) vibeSubTab = 'groups';
       if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
@@ -1283,6 +1383,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
       card.querySelector('.hm-lib-del-yes')?.addEventListener('click', async () => {
         confirmDeleteFilterId = '';
         await deleteVibeFromLibrary(vibeId, cfg);
+        refreshAllPresetBaselines(cfg);
         saveConfig('references', true);
         if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
         showToast('已从滤镜库删除');

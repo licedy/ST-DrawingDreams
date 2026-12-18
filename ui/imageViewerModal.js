@@ -13,7 +13,7 @@ import {
   restoreDeletedImages,
   formatBytes,
 } from '../core/storage.js';
-import { getConfig, saveConfig } from '../core/config.js';
+import { getConfig, saveConfig, syncPresetAssetFieldToBaseline } from '../core/config.js';
 import { saveConfigImage } from '../core/references.js';
 import { extractPngGenParams } from '../core/pngMeta.js';
 import { refreshSlotByElement, scanAllMessages } from '../core/chatRunner.js';
@@ -352,6 +352,7 @@ export async function openImageViewerModal({
         if (!thumbUrl) throw new Error('无法读取该图片数据以生成预览');
         const imgId = await saveConfigImage(thumbUrl, presets[targetName].previewImageId || '');
         presets[targetName].previewImageId = imgId;
+        syncPresetAssetFieldToBaseline('style', targetName, 'previewImageId', imgId, cfg);
         saveConfig('styles', true);
         stylePickerOpen = false;
         renderStylePicker();

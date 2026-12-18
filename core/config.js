@@ -246,6 +246,450 @@ function emitConfigChange(reason = 'update') {
   });
 }
 
+/* ==================== 方案 / 画风 / Vibe / 角色手动保存快照与草稿管理 ==================== */
+const committedSnapshots = new WeakMap();
+
+function deepCloneSafe(val) {
+  if (val === null || val === undefined || typeof val !== 'object') return val;
+  try {
+    return JSON.parse(JSON.stringify(val));
+  } catch {
+    return val;
+  }
+}
+
+function canonicalizeProfile(raw) {
+  return { ...createDefaultNaiProfile(), ...(isPlainObject(raw) ? deepCloneSafe(raw) : {}) };
+}
+
+function canonicalizeStylePreset(raw) {
+  const s = isPlainObject(raw) ? raw : {};
+  const ov = normalizeStyleVibeOverride(s.vibeOverride);
+  // 若未启用画风专属 Vibe 且没有自定义项，规范化 groupId 避免默认空值误报脏状态
+  const normOv =
+    !ov.enabled && ov.items.length === 0 && ov.mode === 'group'
+      ? { enabled: false, mode: 'group', groupId: '', normalizeStrength: true, items: [] }
+      : {
+          enabled: Boolean(ov.enabled),
+          mode: ov.mode,
+          groupId: String(ov.groupId || ''),
+          normalizeStrength: ov.normalizeStrength !== false,
+          items: ov.items.map((it) => ({
+            vibeId: String(it.vibeId),
+            enabled: it.enabled !== false,
+            strength: Number((Number(it.strength) || 0.6).toFixed(2)),
+          })),
+        };
+  return {
+    fixedPrompt: String(s.fixedPrompt || ''),
+    fixedPromptEnd: String(s.fixedPromptEnd || ''),
+    negativePrompt: String(s.negativePrompt || ''),
+    previewImageId: String(s.previewImageId || ''),
+    group: String(s.group || '').trim() || '默认分组',
+    vibeOverride: normOv,
+  };
+}
+
+function canonicalizeVibeGroup(raw) {
+  const g = isPlainObject(raw) ? raw : {};
+  return {
+    name: String(g.name || ''),
+    items: Array.isArray(g.items)
+      ? g.items
+          .filter((it) => it && typeof it === 'object' && it.vibeId)
+          .map((it) => ({
+            vibeId: String(it.vibeId),
+            enabled: it.enabled !== false,
+            strength: Number((Number(it.strength) || 0.6).toFixed(2)),
+          }))
+      : [],
+  };
+}
+
+function canonicalizeCharacter(raw) {
+  const c = isPlainObject(raw) ? raw : {};
+  return {
+    id: String(c.id || ''),
+    name: String(c.name || ''),
+    aliases: String(c.aliases || ''),
+    enabled: c.enabled !== false,
+    appearance: String(c.appearance || ''),
+    negativePrompt: String(c.negativePrompt || ''),
+    refImageId: String(c.refImageId || ''),
+    bindToCharRef: Boolean(c.bindToCharRef),
+    activeOutfitId: String(c.activeOutfitId || ''),
+    outfits: Array.isArray(c.outfits)
+      ? c.outfits.map((o) => ({
+          id: String(o?.id || ''),
+          name: String(o?.name || ''),
+          prompt: String(o?.prompt || ''),
+        }))
+      : [],
+  };
+}
+
+function captureVibeSingleSnapshot(cfg) {
+  const ref = cfg?.references || {};
+  const defaultStrengths = {};
+  const allEnabledMap = {};
+  if (Array.isArray(ref.vibeLibrary)) {
+    for (const f of ref.vibeLibrary) {
+      if (!f || !f.id) continue;
+      const ds = Number(f.defaultStrength);
+      defaultStrengths[f.id] = Number.isFinite(ds) && ds > 0 ? Number(ds.toFixed(2)) : 0.6;
+      allEnabledMap[f.id] = f.allEnabled !== false;
+    }
+  }
+  const sv = Number(ref.singleVibeStrength);
+  return {
+    singleVibeStrength: Number.isFinite(sv) && sv > 0 ? Number(sv.toFixed(2)) : 0.6,
+    defaultStrengths,
+    allEnabledMap,
+  };
+}
+
+function buildSnapshotFromConfig(cfg) {
+  const snap = {
+    profiles: {},
+    styles: {},
+    vibeGroups: {},
+    vibeSingle: captureVibeSingleSnapshot(cfg),
+    characters: {},
+  };
+  if (isPlainObject(cfg?.novelai?.profiles)) {
+    for (const [id, p] of Object.entries(cfg.novelai.profiles)) {
+      snap.profiles[id] = deepCloneSafe(p);
+    }
+  }
+  if (isPlainObject(cfg?.styles?.presets)) {
+    for (const [id, p] of Object.entries(cfg.styles.presets)) {
+      snap.styles[id] = deepCloneSafe(p);
+    }
+  }
+  if (isPlainObject(cfg?.references?.vibeGroups)) {
+    for (const [id, g] of Object.entries(cfg.references.vibeGroups)) {
+      snap.vibeGroups[id] = deepCloneSafe(g);
+    }
+  }
+  if (Array.isArray(cfg?.characters?.items)) {
+    for (const ch of cfg.characters.items) {
+      if (ch && ch.id) {
+        snap.characters[ch.id] = deepCloneSafe(ch);
+      }
+    }
+  }
+  return snap;
+}
+
+function getOrInitSnapshot(cfg) {
+  if (!cfg || typeof cfg !== 'object') return null;
+  let snap = committedSnapshots.get(cfg);
+  if (!snap) {
+    snap = buildSnapshotFromConfig(cfg);
+    committedSnapshots.set(cfg, snap);
+  }
+  return snap;
+}
+
+function buildCommittedSerializableConfig(cfg) {
+  const out = {};
+  for (const key of Object.keys(cfg)) {
+    out[key] = deepCloneSafe(cfg[key]);
+  }
+  const snap = committedSnapshots.get(cfg);
+  if (!snap) return out;
+
+  if (isPlainObject(out.novelai?.profiles) && isPlainObject(snap.profiles)) {
+    for (const id of Object.keys(out.novelai.profiles)) {
+      if (Object.prototype.hasOwnProperty.call(snap.profiles, id)) {
+        out.novelai.profiles[id] = deepCloneSafe(snap.profiles[id]);
+      }
+    }
+  }
+
+  if (isPlainObject(out.styles?.presets) && isPlainObject(snap.styles)) {
+    for (const id of Object.keys(out.styles.presets)) {
+      if (Object.prototype.hasOwnProperty.call(snap.styles, id)) {
+        out.styles.presets[id] = deepCloneSafe(snap.styles[id]);
+      }
+    }
+  }
+
+  if (isPlainObject(out.references?.vibeGroups) && isPlainObject(snap.vibeGroups)) {
+    for (const id of Object.keys(out.references.vibeGroups)) {
+      if (Object.prototype.hasOwnProperty.call(snap.vibeGroups, id)) {
+        out.references.vibeGroups[id] = deepCloneSafe(snap.vibeGroups[id]);
+      }
+    }
+  }
+
+  if (isPlainObject(out.references) && isPlainObject(snap.vibeSingle)) {
+    if (snap.vibeSingle.singleVibeStrength !== undefined) {
+      out.references.singleVibeStrength = snap.vibeSingle.singleVibeStrength;
+    }
+    if (Array.isArray(out.references.vibeLibrary)) {
+      for (const f of out.references.vibeLibrary) {
+        if (!f || !f.id) continue;
+        if (Object.prototype.hasOwnProperty.call(snap.vibeSingle.defaultStrengths, f.id)) {
+          f.defaultStrength = snap.vibeSingle.defaultStrengths[f.id];
+        }
+        if (Object.prototype.hasOwnProperty.call(snap.vibeSingle.allEnabledMap, f.id)) {
+          f.allEnabled = snap.vibeSingle.allEnabledMap[f.id];
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(out.characters?.items) && isPlainObject(snap.characters)) {
+    out.characters.items = out.characters.items.map((item) =>
+      item?.id && Object.prototype.hasOwnProperty.call(snap.characters, item.id)
+        ? deepCloneSafe(snap.characters[item.id])
+        : item
+    );
+  }
+
+  return out;
+}
+
+function attachCommittedConfigSerializer(cfg) {
+  if (!cfg || typeof cfg !== 'object') return cfg;
+  committedSnapshots.set(cfg, buildSnapshotFromConfig(cfg));
+  Object.defineProperty(cfg, 'toJSON', {
+    value() {
+      return buildCommittedSerializableConfig(this);
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return cfg;
+}
+
+export function refreshAllPresetBaselines(cfg = getConfig()) {
+  if (!cfg || typeof cfg !== 'object') return;
+  committedSnapshots.set(cfg, buildSnapshotFromConfig(cfg));
+}
+
+export function isPresetDirty(scope, id = '', cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap) return false;
+
+  if (scope === 'profile') {
+    const live = cfg?.novelai?.profiles?.[id];
+    const base = snap.profiles?.[id];
+    if (!live || !base) return false;
+    return JSON.stringify(canonicalizeProfile(live)) !== JSON.stringify(canonicalizeProfile(base));
+  }
+  if (scope === 'style') {
+    const live = cfg?.styles?.presets?.[id];
+    const base = snap.styles?.[id];
+    if (!live || !base) return false;
+    return JSON.stringify(canonicalizeStylePreset(live)) !== JSON.stringify(canonicalizeStylePreset(base));
+  }
+  if (scope === 'vibeGroup') {
+    const live = cfg?.references?.vibeGroups?.[id];
+    const base = snap.vibeGroups?.[id];
+    if (!live || !base) return false;
+    return JSON.stringify(canonicalizeVibeGroup(live)) !== JSON.stringify(canonicalizeVibeGroup(base));
+  }
+  if (scope === 'vibeSingle') {
+    const ref = cfg?.references || {};
+    const curVal = Number((Number(ref.singleVibeStrength) || 0.6).toFixed(2));
+    const baseVal = Number((Number(snap.vibeSingle?.singleVibeStrength) || 0.6).toFixed(2));
+    return curVal !== baseVal;
+  }
+  if (scope === 'vibeAll') {
+    const lib = Array.isArray(cfg?.references?.vibeLibrary) ? cfg.references.vibeLibrary : [];
+    const baseMap = snap.vibeSingle || { defaultStrengths: {}, allEnabledMap: {} };
+    for (const f of lib) {
+      if (!f || !f.id) continue;
+      if (!Object.prototype.hasOwnProperty.call(baseMap.defaultStrengths, f.id)) continue;
+      const curStr = Number((Number(f.defaultStrength) || 0.6).toFixed(2));
+      const baseStr = Number((Number(baseMap.defaultStrengths[f.id]) || 0.6).toFixed(2));
+      if (curStr !== baseStr) return true;
+      const curEn = f.allEnabled !== false;
+      const baseEn = baseMap.allEnabledMap[f.id] !== false;
+      if (curEn !== baseEn) return true;
+    }
+    return false;
+  }
+  if (scope === 'character') {
+    const live = Array.isArray(cfg?.characters?.items) ? cfg.characters.items.find((c) => c && c.id === id) : null;
+    const base = snap.characters?.[id];
+    if (!live || !base) return false;
+    return JSON.stringify(canonicalizeCharacter(live)) !== JSON.stringify(canonicalizeCharacter(base));
+  }
+  return false;
+}
+
+export function syncPresetBaselineOnly(scope, id = '', cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap) return;
+
+  if (scope === 'profile') {
+    if (cfg?.novelai?.profiles?.[id]) {
+      snap.profiles[id] = deepCloneSafe(cfg.novelai.profiles[id]);
+    }
+  } else if (scope === 'style') {
+    if (cfg?.styles?.presets?.[id]) {
+      snap.styles[id] = deepCloneSafe(cfg.styles.presets[id]);
+    }
+  } else if (scope === 'vibeGroup') {
+    if (cfg?.references?.vibeGroups?.[id]) {
+      snap.vibeGroups[id] = deepCloneSafe(cfg.references.vibeGroups[id]);
+    }
+  } else if (scope === 'vibeSingle' || scope === 'vibeAll') {
+    snap.vibeSingle = captureVibeSingleSnapshot(cfg);
+  } else if (scope === 'character') {
+    const live = Array.isArray(cfg?.characters?.items) ? cfg.characters.items.find((c) => c && c.id === id) : null;
+    if (live) {
+      snap.characters[id] = deepCloneSafe(live);
+    }
+  }
+}
+
+export function commitPresetSnapshot(scope, id = '', cfg = getConfig()) {
+  syncPresetBaselineOnly(scope, id, cfg);
+  saveConfig(`${scope}-save`, true);
+}
+
+export function revertPresetDraft(scope, id = '', cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap) return false;
+
+  if (scope === 'profile') {
+    if (!Object.prototype.hasOwnProperty.call(snap.profiles, id)) return false;
+    cfg.novelai.profiles[id] = deepCloneSafe(snap.profiles[id]);
+    emitConfigChange('profile-revert');
+    return true;
+  }
+  if (scope === 'style') {
+    if (!Object.prototype.hasOwnProperty.call(snap.styles, id)) return false;
+    cfg.styles.presets[id] = deepCloneSafe(snap.styles[id]);
+    emitConfigChange('style-revert');
+    return true;
+  }
+  if (scope === 'vibeGroup') {
+    if (!Object.prototype.hasOwnProperty.call(snap.vibeGroups, id)) return false;
+    cfg.references.vibeGroups[id] = deepCloneSafe(snap.vibeGroups[id]);
+    emitConfigChange('vibe-group-revert');
+    return true;
+  }
+  if (scope === 'vibeSingle') {
+    const ref = cfg.references;
+    if (!ref || !snap.vibeSingle) return false;
+    ref.singleVibeStrength = snap.vibeSingle.singleVibeStrength;
+    if (ref.activeSingleVibeId && Array.isArray(ref.vibeLibrary)) {
+      const target = ref.vibeLibrary.find((f) => f && f.id === ref.activeSingleVibeId);
+      if (target && Object.prototype.hasOwnProperty.call(snap.vibeSingle.defaultStrengths, target.id)) {
+        target.defaultStrength = snap.vibeSingle.defaultStrengths[target.id];
+      }
+    }
+    emitConfigChange('vibe-single-revert');
+    return true;
+  }
+  if (scope === 'vibeAll') {
+    const lib = Array.isArray(cfg?.references?.vibeLibrary) ? cfg.references.vibeLibrary : [];
+    const baseMap = snap.vibeSingle;
+    if (!baseMap) return false;
+    for (const f of lib) {
+      if (!f || !f.id) continue;
+      if (Object.prototype.hasOwnProperty.call(baseMap.defaultStrengths, f.id)) {
+        f.defaultStrength = baseMap.defaultStrengths[f.id];
+      }
+      if (Object.prototype.hasOwnProperty.call(baseMap.allEnabledMap, f.id)) {
+        f.allEnabled = baseMap.allEnabledMap[f.id];
+      }
+    }
+    emitConfigChange('vibe-all-revert');
+    return true;
+  }
+  if (scope === 'character') {
+    if (!Object.prototype.hasOwnProperty.call(snap.characters, id) || !Array.isArray(cfg?.characters?.items)) {
+      return false;
+    }
+    const idx = cfg.characters.items.findIndex((c) => c && c.id === id);
+    if (idx < 0) return false;
+    cfg.characters.items[idx] = deepCloneSafe(snap.characters[id]);
+    emitConfigChange('character-revert');
+    return true;
+  }
+  return false;
+}
+
+export function renamePresetBaseline(scope, oldId, newId, cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap || !oldId || !newId || oldId === newId) return;
+  const bucket =
+    scope === 'profile'
+      ? snap.profiles
+      : scope === 'style'
+        ? snap.styles
+        : scope === 'vibeGroup'
+          ? snap.vibeGroups
+          : null;
+  if (!bucket) return;
+  if (Object.prototype.hasOwnProperty.call(bucket, oldId)) {
+    bucket[newId] = bucket[oldId];
+    if (scope === 'vibeGroup' && bucket[newId]) {
+      bucket[newId].name = newId;
+    }
+    delete bucket[oldId];
+  } else {
+    syncPresetBaselineOnly(scope, newId, cfg);
+  }
+}
+
+export function deletePresetBaseline(scope, id, cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap || !id) return;
+  if (scope === 'profile') delete snap.profiles[id];
+  else if (scope === 'style') delete snap.styles[id];
+  else if (scope === 'vibeGroup') delete snap.vibeGroups[id];
+  else if (scope === 'character') delete snap.characters[id];
+}
+
+export function syncPresetAssetFieldToBaseline(scope, id, field, value, cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap || !id || !field) return;
+  if (scope === 'style') {
+    if (!snap.styles[id] && cfg?.styles?.presets?.[id]) {
+      snap.styles[id] = deepCloneSafe(cfg.styles.presets[id]);
+    }
+    if (snap.styles[id]) {
+      snap.styles[id][field] = value;
+    }
+  } else if (scope === 'character') {
+    if (!snap.characters[id]) {
+      const live = Array.isArray(cfg?.characters?.items) ? cfg.characters.items.find((c) => c && c.id === id) : null;
+      if (live) snap.characters[id] = deepCloneSafe(live);
+    }
+    if (snap.characters[id]) {
+      snap.characters[id][field] = value;
+    }
+  }
+}
+
+export function syncStyleGroupRenameToBaseline(oldGroupName, newGroupName, cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap?.styles) return;
+  for (const preset of Object.values(snap.styles)) {
+    if (preset && preset.group === oldGroupName) {
+      preset.group = newGroupName;
+    }
+  }
+}
+
+export function syncStyleVibeGroupRefToBaseline(oldGroupName, nextGroupName, cfg = getConfig()) {
+  const snap = getOrInitSnapshot(cfg);
+  if (!snap?.styles) return;
+  for (const preset of Object.values(snap.styles)) {
+    if (preset?.vibeOverride?.groupId === oldGroupName) {
+      preset.vibeOverride.groupId = nextGroupName;
+    }
+  }
+}
+
 export function getConfig() {
   const ctx = getStContext();
   let migratedFromLegacyHuimeng = false;
@@ -268,6 +712,7 @@ export function getConfig() {
         enumerable: false,
         configurable: true,
       });
+      attachCommittedConfigSerializer(fresh);
       ctx.extensionSettings[EXTENSION_ID] = fresh;
       return ctx.extensionSettings[EXTENSION_ID];
     }
@@ -355,6 +800,7 @@ export function getConfig() {
       enumerable: false,
       configurable: true,
     });
+    attachCommittedConfigSerializer(merged);
     ctx.extensionSettings[EXTENSION_ID] = merged;
     if (migratedFromLegacyHuimeng) {
       ctx.saveSettingsImmediate();
@@ -752,8 +1198,10 @@ export async function importConfigJson(jsonText) {
   });
 
   const ctx = getStContext();
+  attachCommittedConfigSerializer(merged);
   ctx.extensionSettings[EXTENSION_ID] = merged;
   await syncConfigAssetsToServer(merged, { cleanBrowserCache: true }).catch(() => {});
+  refreshAllPresetBaselines(merged);
   saveConfig('import', true);
   return merged;
 }
@@ -950,6 +1398,7 @@ export function importFromLegacyChatu8() {
     summary.push(`${vibeRes.importedCount} 条 Vibe 画风参考`);
   }
 
+  refreshAllPresetBaselines(cfg);
   saveConfig('legacy-import', true);
   syncConfigAssetsToServer(cfg, { cleanBrowserCache: false }).catch(() => {});
   return {

@@ -3841,3 +3841,57 @@ body.hm-sync-resizing * {
   -webkit-user-select: none !important;
 }
 
+/* ==================== 方案 / 画风 / Vibe / 角色手动保存与试画草稿栏 ==================== */
+.hm-preset-head-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.hm-draft-bar {
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: var(--hm-radius-sm);
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.hm-draft-bar.is-dirty {
+  border-color: var(--hm-accent-border);
+  background: var(--hm-accent-soft);
+}
+
+.hm-draft-status {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--hm-text-muted);
+  flex: 1;
+  min-width: 150px;
+}
+
+.hm-draft-bar.is-dirty .hm-draft-status {
+  color: var(--hm-text);
+  font-weight: 500;
+}
+
+.hm-draft-mark {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--hm-accent);
+  background: var(--hm-accent-soft);
+  border: 1px solid var(--hm-accent-border);
+  vertical-align: middle;
+}
+
+

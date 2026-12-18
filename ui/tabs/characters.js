@@ -2,7 +2,18 @@
  * 「绘梦」Page 5：角色与换装（单页整合角色卡片 + 专属衣柜 + 三重触发 + 角色立绘参考图绑定）
  */
 
-import { getConfig, saveConfig, getLegacyChatu8Settings } from '../../core/config.js';
+import {
+  getConfig,
+  saveConfig,
+  getLegacyChatu8Settings,
+  isPresetDirty,
+  commitPresetSnapshot,
+  syncPresetBaselineOnly,
+  revertPresetDraft,
+  deletePresetBaseline,
+  syncPresetAssetFieldToBaseline,
+  refreshAllPresetBaselines,
+} from '../../core/config.js';
 import {
   NO_OUTFIT_LOCK_ID,
   createCharacterItem,
@@ -190,6 +201,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
   containerEl.querySelector('#hm-ch-add').addEventListener('click', () => {
     const item = createCharacterItem({ name: `角色 ${items.length + 1}` });
     cCfg.items.push(item);
+    syncPresetBaselineOnly('character', item.id, cfg);
     cCfg.enabled = true;
     expandedCharId = item.id;
     saveConfig('characters', true);
@@ -210,6 +222,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
   containerEl.querySelector('#hm-ch-import-legacy')?.addEventListener('click', () => {
     const count = importLegacyCharacters(legacy, cfg);
     if (count > 0) {
+      refreshAllPresetBaselines(cfg);
       saveConfig('characters', true);
       renderCharactersTab(containerEl, { showToast });
       showToast(`成功从旧版导入 ${count} 位角色`, 'success');
@@ -224,6 +237,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
   items.forEach((char, idx) => {
     const isExpanded = expandedCharId === char.id;
+    const charDirty = isPresetDirty('character', char.id, cfg);
     const activeOutfit = getActiveOutfit(char);
     const isNoOutfitLock = !activeOutfit;
     const card = document.createElement('div');
@@ -233,7 +247,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       <div class="hm-char-head" data-toggle-char="${escapeHtml(char.id)}">
         <div class="hm-char-avatar" data-avatar-box="${escapeHtml(char.id)}">${escapeHtml((char.name || '角').slice(0, 1))}</div>
         <div class="hm-char-info">
-          <div class="hm-char-name">${escapeHtml(char.name)}</div>
+          <div class="hm-char-name">${escapeHtml(char.name)}${charDirty ? `<span class="hm-draft-mark">未保存</span>` : ''}</div>
           <div class="hm-char-sub">${activeOutfit ? `锁定服装：${escapeHtml(activeOutfit.name)}` : '不锁服装（仅换外貌/发型）'} · $${escapeHtml(char.name)}$${char.aliases ? `（${escapeHtml(char.aliases)}）` : ''}</div>
         </div>
         <label class="hm-switch" data-stop="1">
@@ -319,7 +333,15 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
             </div>
           </div>
 
-          <div class="hm-btn-group" style="justify-content:flex-end;">
+          <div class="hm-draft-bar${charDirty ? ' is-dirty' : ''} hm-cf-draft-bar">
+            <span class="hm-draft-status hm-cf-draft-text">${charDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '角色设定已保存，修改后可直接试画再决定是否保存'}</span>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs hm-cf-revert" ${charDirty ? '' : 'disabled'}>还原</button>
+              <button type="button" class="hm-btn hm-btn-xs${charDirty ? ' hm-btn-primary' : ''} hm-cf-save">${charDirty ? '保存角色*' : '保存角色'}</button>
+            </div>
+          </div>
+
+          <div class="hm-btn-group" style="justify-content:flex-end;margin-top:8px;">
             <button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-cf-delete">删除该角色</button>
           </div>
         </div>
@@ -349,51 +371,89 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       renderCharactersTab(containerEl, { showToast });
     });
 
-    // 角色启用开关
+    // 角色启用开关（卡片顶部快捷开关立即同步生效）
     card.querySelector('.hm-ch-item-enable').addEventListener('change', (e) => {
       char.enabled = e.target.checked;
+      syncPresetAssetFieldToBaseline('character', char.id, 'enabled', char.enabled, cfg);
       saveConfig('characters');
     });
 
     if (!isExpanded) return;
 
-    // 展开区编辑事件（同时绑定 input 实时写入内存 + 防抖保存，避免未失焦切页或点按钮丢失输入）
+    const updateCharDraftUi = () => {
+      const dirty = isPresetDirty('character', char.id, cfg);
+      const bar = card.querySelector('.hm-cf-draft-bar');
+      const barText = card.querySelector('.hm-cf-draft-text');
+      const saveBtn = card.querySelector('.hm-cf-save');
+      const revBtn = card.querySelector('.hm-cf-revert');
+      const headNameEl = card.querySelector('.hm-char-name');
+      if (headNameEl) {
+        headNameEl.innerHTML = `${escapeHtml(char.name)}${dirty ? `<span class="hm-draft-mark">未保存</span>` : ''}`;
+      }
+      if (bar) bar.classList.toggle('is-dirty', dirty);
+      if (barText) {
+        barText.textContent = dirty
+          ? '试画草稿中（出图已实时生效，点保存才正式保存）'
+          : '角色设定已保存，修改后可直接试画再决定是否保存';
+      }
+      if (saveBtn) {
+        saveBtn.classList.toggle('hm-btn-primary', dirty);
+        saveBtn.textContent = dirty ? '保存角色*' : '保存角色';
+      }
+      if (revBtn) revBtn.disabled = !dirty;
+    };
+
+    card.querySelector('.hm-cf-save')?.addEventListener('click', () => {
+      const wasDirty = isPresetDirty('character', char.id, cfg);
+      commitPresetSnapshot('character', char.id, cfg);
+      updateCharDraftUi();
+      showToast(
+        wasDirty ? `已保存角色「${char.name}」` : `角色「${char.name}」已是最新保存状态`,
+        'success'
+      );
+    });
+
+    card.querySelector('.hm-cf-revert')?.addEventListener('click', () => {
+      if (!isPresetDirty('character', char.id, cfg)) return;
+      revertPresetDraft('character', char.id, cfg);
+      renderCharactersTab(containerEl, { showToast });
+      showToast(`已还原角色「${char.name}」到上次保存状态`);
+    });
+
+    // 展开区编辑事件（先实时作用于内存试画，点击「保存角色」才写入持久化）
     card.querySelector('.hm-cf-name').addEventListener('input', (e) => {
       char.name = e.target.value.trim() || '未命名角色';
-      const headNameEl = card.querySelector('.hm-char-name');
-      if (headNameEl) headNameEl.textContent = char.name;
-      saveConfig('characters');
+      updateCharDraftUi();
     });
     card.querySelector('.hm-cf-name').addEventListener('change', (e) => {
       char.name = e.target.value.trim() || '未命名角色';
-      saveConfig('characters');
       renderCharactersTab(containerEl, { showToast });
     });
 
     const syncCharAliases = (e) => {
       char.aliases = e.target.value.trim();
-      saveConfig('characters');
+      updateCharDraftUi();
     };
     card.querySelector('.hm-cf-aliases').addEventListener('input', syncCharAliases);
     card.querySelector('.hm-cf-aliases').addEventListener('change', syncCharAliases);
 
     const syncCharAppearance = (e) => {
       char.appearance = e.target.value.trim();
-      saveConfig('characters');
+      updateCharDraftUi();
     };
     card.querySelector('.hm-cf-appearance').addEventListener('input', syncCharAppearance);
     card.querySelector('.hm-cf-appearance').addEventListener('change', syncCharAppearance);
 
     const syncCharNeg = (e) => {
       char.negativePrompt = e.target.value.trim();
-      saveConfig('characters');
+      updateCharDraftUi();
     };
     card.querySelector('.hm-cf-neg').addEventListener('input', syncCharNeg);
     card.querySelector('.hm-cf-neg').addEventListener('change', syncCharNeg);
 
     card.querySelector('.hm-cf-bindRef').addEventListener('change', (e) => {
       char.bindToCharRef = e.target.checked;
-      saveConfig('characters');
+      updateCharDraftUi();
     });
 
     const refFileInput = card.querySelector('.hm-cf-ref-file');
@@ -406,6 +466,8 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         const newId = await saveConfigImage(dataUrl, char.refImageId || '');
         char.refImageId = newId;
         char.bindToCharRef = true;
+        syncPresetAssetFieldToBaseline('character', char.id, 'refImageId', newId, cfg);
+        syncPresetAssetFieldToBaseline('character', char.id, 'bindToCharRef', true, cfg);
         saveConfig('characters', true);
         if (isCharactersTabActive(containerEl)) {
           renderCharactersTab(containerEl, { showToast });
@@ -424,6 +486,8 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       }
       char.refImageId = '';
       char.bindToCharRef = false;
+      syncPresetAssetFieldToBaseline('character', char.id, 'refImageId', '', cfg);
+      syncPresetAssetFieldToBaseline('character', char.id, 'bindToCharRef', false, cfg);
       saveConfig('characters', true);
       if (isCharactersTabActive(containerEl)) {
         renderCharactersTab(containerEl, { showToast });
@@ -431,7 +495,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       showToast('已移除角色立绘参考图');
     });
 
-    // 衣柜操作
+    // 衣柜操作（实时生效于内存试画，点「保存角色」才落盘）
     card.querySelector('.hm-cf-add-outfit').addEventListener('click', () => {
       if (!Array.isArray(char.outfits)) char.outfits = [];
       const newOutfit = {
@@ -440,15 +504,13 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         prompt: '',
       };
       char.outfits.push(newOutfit);
-      saveConfig('characters');
       renderCharactersTab(containerEl, { showToast });
     });
 
     card.querySelector('.hm-of-unlock')?.addEventListener('click', () => {
       char.activeOutfitId = NO_OUTFIT_LOCK_ID;
-      saveConfig('characters', true);
       renderCharactersTab(containerEl, { showToast });
-      showToast(`「${char.name}」已设为不锁定服装（仅替换外貌/发型）`, 'success');
+      showToast(`「${char.name}」已临时设为不锁定服装（点保存角色后永久生效）`);
     });
 
     card.querySelectorAll('.hm-outfit-row[data-oidx]').forEach((row) => {
@@ -458,14 +520,14 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
       const syncOutfitName = (e) => {
         outfit.name = e.target.value.trim() || `服装 ${oIdx + 1}`;
-        saveConfig('characters');
+        updateCharDraftUi();
       };
       row.querySelector('.hm-of-name').addEventListener('input', syncOutfitName);
       row.querySelector('.hm-of-name').addEventListener('change', syncOutfitName);
 
       const syncOutfitPrompt = (e) => {
         outfit.prompt = e.target.value.trim();
-        saveConfig('characters');
+        updateCharDraftUi();
       };
       row.querySelector('.hm-of-prompt').addEventListener('input', syncOutfitPrompt);
       row.querySelector('.hm-of-prompt').addEventListener('change', syncOutfitPrompt);
@@ -477,16 +539,14 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
           return;
         }
         char.activeOutfitId = outfit.id;
-        saveConfig('characters', true);
         renderCharactersTab(containerEl, { showToast });
-        showToast(`「${char.name}」已锁定服装「${outfit.name}」`, 'success');
+        showToast(`「${char.name}」已临时锁定服装「${outfit.name}」（点保存角色后永久生效）`);
       });
       row.querySelector('.hm-of-del')?.addEventListener('click', () => {
         char.outfits.splice(oIdx, 1);
         if (char.activeOutfitId === outfit.id) {
           char.activeOutfitId = NO_OUTFIT_LOCK_ID;
         }
-        saveConfig('characters');
         renderCharactersTab(containerEl, { showToast });
       });
     });
@@ -496,6 +556,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         await deleteConfigImage(char.refImageId);
       }
       cCfg.items.splice(idx, 1);
+      deletePresetBaseline('character', char.id, cfg);
       expandedCharId = null;
       saveConfig('characters', true);
       if (isCharactersTabActive(containerEl)) {
