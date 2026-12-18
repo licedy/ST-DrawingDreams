@@ -105,6 +105,7 @@ export function createDefaultConfig() {
       randomEnabled: false,
       autoPreviewFromGen: true, // 未手动设置预览图的画风，自动用最新出图作为预览（上传/推送后自动锁定不覆盖）
       organizerCols: 0, // 整理画风预览弹窗每排张数：0=自动，或 2/3/4/5/6/8/10
+      auditTestPrompt: '1girl, 1boy, upper body, indoor, soft sunlight, detailed face', // 体检对比试画自定义测试词
       presets: {
         '默认': {
           fixedPrompt: '',

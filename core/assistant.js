@@ -290,20 +290,23 @@ function formatBackendError(status, payloadOrText, prefix = '副 AI 请求失败
 function extractTextFromBackendResponse(data) {
   if (!data || typeof data !== 'object') return '';
 
-  // 1) OpenAI 标准格式
+  // 1) OpenAI 标准格式（兼容数组分段与思考模型 thinking/reasoning 片段过滤）
   const msgContent = data?.choices?.[0]?.message?.content;
   if (typeof msgContent === 'string' && msgContent.trim()) {
     return msgContent.trim();
   }
   if (Array.isArray(msgContent)) {
-    const joined = msgContent
-      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
-      .join('\n')
-      .trim();
+    const nonThink = msgContent
+      .filter((part) => !(part && typeof part === 'object' && (part.type === 'thinking' || part.type === 'reasoning' || part.thought)))
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''));
+    const joined = nonThink.join('\n').trim();
     if (joined) return joined;
   }
   if (typeof data?.choices?.[0]?.text === 'string' && data.choices[0].text.trim()) {
     return data.choices[0].text.trim();
+  }
+  if (typeof data?.output_text === 'string' && data.output_text.trim()) {
+    return data.output_text.trim();
   }
 
   // 2) Gemini 原生格式（过滤 Gemini 2.5 / 4 思考模型的 thought=true 片段）
@@ -313,15 +316,14 @@ function extractTextFromBackendResponse(data) {
     const nonThought = parts
       .filter((p) => p && typeof p.text === 'string' && !p.thought)
       .map((p) => p.text);
-    const all = parts.filter((p) => p && typeof p.text === 'string').map((p) => p.text);
-    const text = (nonThought.length > 0 ? nonThought : all).join('\n').trim();
+    const text = nonThought.join('\n').trim();
     if (text) return text;
   }
 
-  // 3) Claude / 兼容代理格式
+  // 3) Claude / 兼容代理格式（过滤 thinking block）
   if (Array.isArray(data?.content)) {
     const joined = data.content
-      .filter((c) => c && (c.type === 'text' || typeof c.text === 'string'))
+      .filter((c) => c && c.type !== 'thinking' && (c.type === 'text' || typeof c.text === 'string'))
       .map((c) => c.text || '')
       .join('\n')
       .trim();
@@ -330,6 +332,27 @@ function extractTextFromBackendResponse(data) {
   if (typeof data?.content === 'string' && data.content.trim()) return data.content.trim();
   if (typeof data?.text === 'string' && data.text.trim()) return data.text.trim();
   return '';
+}
+
+function formatEmptyAiReplyError(data, prefix = '副 AI 未返回有效文本内容') {
+  const choice = data?.choices?.[0];
+  const msg = choice?.message;
+  const finishReason = String(
+    choice?.finish_reason || data?.candidates?.[0]?.finishReason || data?.stop_reason || ''
+  ).trim();
+  const hasReasoning = Boolean(
+    (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim()) ||
+      (typeof msg?.reasoning === 'string' && msg.reasoning.trim()) ||
+      (Array.isArray(data?.candidates?.[0]?.content?.parts) &&
+        data.candidates[0].content.parts.some((p) => p && p.thought && p.text)) ||
+      (Array.isArray(data?.content) && data.content.some((c) => c && c.type === 'thinking'))
+  );
+  const isLengthCut = /length|max_tokens/i.test(finishReason);
+  if (hasReasoning || isLengthCut) {
+    const reasonTag = finishReason ? `（finish_reason: ${finishReason}）` : '';
+    return `${prefix}${reasonTag}：模型仅输出了思考过程就把本次最大输出 Token 用完了，未能输出正文结果。请将「副 AI 与清洗 → 最大输出 Token」调大至 8192 以上，或换用快速非思考模型。`;
+  }
+  return finishReason ? `${prefix}（finish_reason: ${finishReason}）` : prefix;
 }
 
 function wrapFetchError(err, isDirect, urlHint = '') {
@@ -396,8 +419,7 @@ async function postStChatGenerate(payload) {
   }
   const content = extractTextFromBackendResponse(data);
   if (!content) {
-    const finish = data?.candidates?.[0]?.finishReason ? `（finishReason: ${data.candidates[0].finishReason}）` : '';
-    throw new Error(`副 AI 未返回有效文本内容${finish}`);
+    throw new Error(formatEmptyAiReplyError(data, '副 AI 未返回有效文本内容'));
   }
   return content;
 }
@@ -694,10 +716,7 @@ async function callGeminiNative(messages, cfg, { maxTokens = 1024 } = {}) {
 
   const content = extractTextFromBackendResponse(data);
   if (!content) {
-    const finishReason = data?.candidates?.[0]?.finishReason
-      ? `（finishReason: ${data.candidates[0].finishReason}）`
-      : '';
-    throw new Error(`Gemini 未返回有效文本内容${finishReason}`);
+    throw new Error(formatEmptyAiReplyError(data, 'Gemini 未返回有效文本内容'));
   }
   return content;
 }
@@ -750,7 +769,7 @@ async function callOpenAICompat(messages, cfg, { maxTokens = 1024 } = {}) {
   const data = await resp.json();
   const content = extractTextFromBackendResponse(data);
   if (!content) {
-    throw new Error('副 AI 未返回有效文本内容');
+    throw new Error(formatEmptyAiReplyError(data, '副 AI 未返回有效文本内容'));
   }
   return content;
 }

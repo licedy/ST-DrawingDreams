@@ -330,7 +330,14 @@ export function cleanAndValidateNaiParameters(rawParams, actualModel, v5Schedule
 export function buildNovelAIRequest(
   rawTag,
   cfg = getConfig(),
-  { messageText = '', promptOverride = null } = {}
+  {
+    messageText = '',
+    promptOverride = null,
+    styleNameOverride = null,
+    stylePresetOverride = null,
+    seedOverride = null,
+    skipTriggers = false,
+  } = {}
 ) {
   const profile = getActiveNaiProfile(cfg);
   const sourcePrompt =
@@ -349,7 +356,27 @@ export function buildNovelAIRequest(
   const isMediumEffort = baseModel === 'nai-diffusion-5-full' && profile.v5Effort === 'medium';
   const actualModel = isMediumEffort ? 'nai-diffusion-5-full-medium' : baseModel;
 
-  const baseStylePicked = pickEffectiveStylePreset(cfg);
+  let baseStylePicked;
+  if (stylePresetOverride && typeof stylePresetOverride === 'object') {
+    baseStylePicked = {
+      id: String(styleNameOverride || '测试画风'),
+      preset: {
+        fixedPrompt: String(stylePresetOverride.fixedPrompt || ''),
+        fixedPromptEnd: String(stylePresetOverride.fixedPromptEnd || ''),
+        negativePrompt: String(stylePresetOverride.negativePrompt || ''),
+        vibeOverride: stylePresetOverride.vibeOverride || null,
+      },
+      isRandom: false,
+    };
+  } else if (styleNameOverride && cfg?.styles?.presets?.[styleNameOverride]) {
+    baseStylePicked = {
+      id: styleNameOverride,
+      preset: cfg.styles.presets[styleNameOverride],
+      isRandom: false,
+    };
+  } else {
+    baseStylePicked = pickEffectiveStylePreset(cfg);
+  }
   const aqt = getAqtForModel(baseModel, profile.aqtEnabled);
   const ucp = getUcpForModel(baseModel, profile.ucpPreset);
 
@@ -408,8 +435,10 @@ export function buildNovelAIRequest(
     }
   }
 
-  // 触发器规则评估（可自动换画风预设、追加正/后/负词、删暗号词）
-  const trigRes = applyPromptTriggers(basePromptCore, baseStylePicked, cfg);
+  // 触发器规则评估（可自动换画风预设、追加正/后/负词、删暗号词；对比试画时可跳过以防意外切走画风）
+  const trigRes = skipTriggers
+    ? { stylePicked: baseStylePicked, cleanedPrompt: basePromptCore, extraPos: [], extraEnd: [], extraNeg: [], matchedRules: [] }
+    : applyPromptTriggers(basePromptCore, baseStylePicked, cfg);
   const stylePicked = trigRes.stylePicked;
   basePromptCore = trigRes.cleanedPrompt;
 
@@ -433,7 +462,13 @@ export function buildNovelAIRequest(
     ucp,
   ]);
 
-  const seed = !profile.seed || Number(profile.seed) <= 0 ? generateRandomSeed() : Number(profile.seed);
+  const numericSeedOverride = Number(seedOverride);
+  const seed =
+    Number.isFinite(numericSeedOverride) && numericSeedOverride > 0
+      ? Math.floor(numericSeedOverride)
+      : !profile.seed || Number(profile.seed) <= 0
+        ? generateRandomSeed()
+        : Number(profile.seed);
   const useCoords = !profile.aiDefaultCoords;
   const skipCfg = profile.variety ? calculateSkipCfgAboveSigma(width, height, baseModel) : null;
 
@@ -984,6 +1019,140 @@ export function generateImageWithNovelAI(
     inflightByTag.delete(dedupeKey);
   });
 
+  return taskPromise;
+}
+
+/**
+ * 体检与 A/B 对比专用内存试画接口：
+ * - 支持传入指定画风对象与固定种子（便于同种子左右对比效果）；
+ * - 走同一条串行队列与当前画室模型/Vibe 设置，但不写入聊天图库缓存、不覆盖画风自动预览图，避免污染图库。
+ */
+export function generateTestPreviewWithNovelAI(
+  testPrompt,
+  { styleName = '测试画风', stylePresetOverride = null, seed = null, onQueueWait } = {}
+) {
+  const cleanTag = normalizeTagForKey(testPrompt);
+  if (!cleanTag) {
+    return Promise.reject(new Error('请先填写体检测试提示词'));
+  }
+
+  const taskPromise = (serialChain = serialChain.then(async () => {
+    const cfg = getConfig();
+    const apiKey = String(cfg.novelai.apiKey || '').trim();
+    if (!apiKey || apiKey === '000000') {
+      throw new Error('还没填 NovelAI API Key，请先到「画室参数」页填写');
+    }
+
+    const intervalMs = Math.max(0, Number(cfg.general.genIntervalMs) || 0);
+    const sinceLast = Date.now() - lastFinishedAt;
+    if (lastFinishedAt > 0 && sinceLast < intervalMs) {
+      if (typeof onQueueWait === 'function') onQueueWait(intervalMs - sinceLast);
+      await sleep(intervalMs - sinceLast);
+    }
+
+    const profile = getActiveNaiProfile(cfg);
+    const req = buildNovelAIRequest(cleanTag, cfg, {
+      styleNameOverride: styleName,
+      stylePresetOverride,
+      seedOverride: seed,
+      skipTriggers: true,
+    });
+
+    const startTs = Date.now();
+    const controller = new AbortController();
+    let watchdogTimer = null;
+    const timer = setTimeout(() => controller.abort(new Error('试画超时（180 秒无响应）')), REQUEST_TIMEOUT_MS);
+
+    const runCore = async () => {
+      let base64Image = '';
+      if (cfg.novelai.client === 'jiuguan') {
+        if (cfg.novelai.siteMode === 'custom') {
+          throw new Error('酒馆后端模式暂不支持自定义反代站点，请切到「浏览器直连」');
+        }
+        const ctx = getStContext();
+        await syncTavernSecretKey(apiKey, cfg, controller.signal);
+        const resp = await fetch('/api/novelai/generate-image', {
+          method: 'POST',
+          headers: ctx.getRequestHeaders(),
+          body: JSON.stringify(req.tavernBody),
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          throw new Error(`酒馆后端试画失败（HTTP ${resp.status}）：${(await resp.text()).slice(0, 180)}`);
+        }
+        const rawText = await resp.text();
+        base64Image = await extractImageBase64FromResponse(rawText);
+      } else {
+        const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg, req.stylePreset);
+        if (vibePayload && vibePayload.count > 0) {
+          const { count: _c, appliedNames: _a, appliedLabels: _l, skippedReasons: _s, ...vibeFields } = vibePayload;
+          Object.assign(req.directBody.parameters, vibeFields);
+        }
+        req.directBody.parameters = cleanAndValidateNaiParameters(
+          req.directBody.parameters,
+          req.actualModel,
+          profile.v5Schedule
+        );
+        const url = getEndpointUrl(cfg, '/ai/generate-image');
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/x-zip-compressed, application/zip, image/png, */*',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify(req.directBody),
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          let detail = '';
+          try {
+            detail = (await resp.text()).slice(0, 180);
+          } catch {
+            detail = resp.statusText;
+          }
+          if (resp.status === 401) throw new Error('API Key 无效或未授权（401）');
+          if (resp.status === 402) throw new Error('NovelAI 账户点数不足（402）');
+          if (resp.status === 429) throw new Error('请求过于频繁，触发限流（429），请稍后再试');
+          throw new Error(`NovelAI 返回错误（HTTP ${resp.status}）：${detail}`);
+        }
+        const buf = await resp.arrayBuffer();
+        base64Image = await extractImageBase64FromResponse(buf);
+      }
+
+      if (!base64Image) {
+        throw new Error('接口已返回但未能解析出有效图片');
+      }
+
+      return {
+        dataUrl: `data:image/png;base64,${base64Image}`,
+        durationSec: Number(((Date.now() - startTs) / 1000).toFixed(1)),
+        seed: req.seed,
+        width: req.width,
+        height: req.height,
+        model: req.actualModel,
+        styleName: req.styleName,
+        finalPrompt: req.finalPrompt,
+        negativePrompt: req.negativePrompt,
+      };
+    };
+
+    try {
+      const watchdogPromise = new Promise((_, reject) => {
+        watchdogTimer = setTimeout(() => {
+          controller.abort(new Error('试画超时，已自动释放队列'));
+          reject(new Error('试画超时（已自动释放队列，可直接重试）'));
+        }, REQUEST_TIMEOUT_MS + 15000);
+      });
+      return await Promise.race([runCore(), watchdogPromise]);
+    } finally {
+      clearTimeout(timer);
+      if (watchdogTimer) clearTimeout(watchdogTimer);
+      lastFinishedAt = Date.now();
+    }
+  }));
+
+  serialChain = serialChain.catch(() => {});
   return taskPromise;
 }
 

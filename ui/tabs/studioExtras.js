@@ -202,17 +202,18 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
 
     return `
       <div class="hm-vibe-group-bar" style="margin-top:8px;">
-        <div class="hm-field-head" style="margin-bottom:5px;">
-          <span class="hm-label" style="margin:0;">
-            选择生效的画风滤镜（单条模式）
-            ${renderHelpBtn(
-              '当前仅勾选了「启用画风参考」，生图时只会应用下方选中的这 1 条 Vibe。\n如需同时叠加多条滤镜或按组切换方案，请打开上方「启用画风组」开关。',
-              '单条画风参考说明'
-            )}
-          </span>
-          <div class="hm-preset-head-ops">
-            <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert" ${vibeDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
-            <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save" title="将当前强度修改正式写入保存">${vibeDirty ? '保存*' : '保存'}</button>
+        <span class="hm-label" style="display:block;margin-bottom:5px;">
+          选择生效的画风滤镜（单条模式）
+          ${renderHelpBtn(
+            '当前仅勾选了「启用画风参考」，生图时只会应用下方选中的这 1 条 Vibe。\n如需同时叠加多条滤镜或按组切换方案，请打开上方「启用画风组」开关。',
+            '单条画风参考说明'
+          )}
+        </span>
+        <div class="hm-draft-bar is-top is-dirty" id="hm-vg-draft-bar"${vibeDirty ? '' : ' hidden'}>
+          <span class="hm-draft-status" id="hm-vg-draft-text">Vibe 强度有修改</span>
+          <div class="hm-btn-group">
+            <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert-bar">还原</button>
+            <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-vg-save-bar">保存强度</button>
           </div>
         </div>
         <select class="hm-select" id="hm-vibe-single-select" style="min-height:32px;">
@@ -246,30 +247,24 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
           </div>
         </div>
       </div>
-      <div class="hm-draft-bar${vibeDirty ? ' is-dirty' : ''}" id="hm-vg-draft-bar">
-        <span class="hm-draft-status" id="hm-vg-draft-text">${vibeDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '强度已保存，拖动后可直接试画再决定是否保存'}</span>
-        <div class="hm-btn-group">
-          <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert-bar" ${vibeDirty ? '' : 'disabled'}>还原</button>
-          <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save-bar">${vibeDirty ? '保存强度*' : '保存强度'}</button>
-        </div>
-      </div>
     `;
   };
 
   // 渲染「方案分组」页签
   const renderGroupsTabHtml = () => `
     <div class="hm-vibe-group-bar">
-      <div class="hm-field-head" style="margin-bottom:5px;">
-        <span class="hm-label" style="margin:0;">
-          当前方案（已启用 ${enabledVibeCount}/${groupEntries.length}）
-          ${renderHelpBtn(
-            '「全部滤镜」是内置视图（不算自定义分组），会直接显示滤镜库里的所有滤镜，方便一键全开/全关或逐条开关。\n你也可以点击「新建」把常用滤镜编成不同方案分组（如「厚涂」「赛璐璐」），同一条滤镜可加入多个分组并各自设置开关与参考强度。\n移出分组或删除分组不会删掉滤镜库里的原滤镜。',
-            '方案分组说明'
-          )}
-        </span>
-        <div class="hm-preset-head-ops">
-          <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert" ${vibeDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
-          <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save" title="将当前方案的开关与强度修改正式写入保存">${vibeDirty ? '保存*' : '保存'}</button>
+      <span class="hm-label" style="display:block;margin-bottom:5px;">
+        当前方案（已启用 ${enabledVibeCount}/${groupEntries.length}）
+        ${renderHelpBtn(
+          '「全部滤镜」是内置视图（不算自定义分组），会直接显示滤镜库里的所有滤镜，方便一键全开/全关或逐条开关。\n你也可以点击「新建」把常用滤镜编成不同方案分组（如「厚涂」「赛璐璐」），同一条滤镜可加入多个分组并各自设置开关与参考强度。\n移出分组或删除分组不会删掉滤镜库里的原滤镜。',
+          '方案分组说明'
+        )}
+      </span>
+      <div class="hm-draft-bar is-top is-dirty" id="hm-vg-draft-bar"${vibeDirty ? '' : ' hidden'}>
+        <span class="hm-draft-status" id="hm-vg-draft-text">Vibe 方案有修改</span>
+        <div class="hm-btn-group">
+          <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert-bar">还原</button>
+          <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-vg-save-bar">保存方案</button>
         </div>
       </div>
       <div class="hm-vibe-group-row">
@@ -437,13 +432,6 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
               })
               .join('')
       }
-    </div>
-    <div class="hm-draft-bar${vibeDirty ? ' is-dirty' : ''}" id="hm-vg-draft-bar">
-      <span class="hm-draft-status" id="hm-vg-draft-text">${vibeDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '方案已保存，调整开关或强度后可直接试画再决定是否保存'}</span>
-      <div class="hm-btn-group">
-        <button type="button" class="hm-btn hm-btn-xs" id="hm-vg-revert-bar" ${vibeDirty ? '' : 'disabled'}>还原</button>
-        <button type="button" class="hm-btn hm-btn-xs${vibeDirty ? ' hm-btn-primary' : ''}" id="hm-vg-save-bar">${vibeDirty ? '保存方案*' : '保存方案'}</button>
-      </div>
     </div>
   `;
 
@@ -906,34 +894,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     }
   });
 
-  // 共享 Vibe 方案手动保存 / 还原 UI 更新
+  // 共享 Vibe 方案按需顶部保存 / 还原提示条
   const updateVibeDraftUi = () => {
     const dirty = isPresetDirty(vibeDraftScope, vibeDraftId, cfg);
-    const topSave = containerEl.querySelector('#hm-vg-save');
-    const topRev = containerEl.querySelector('#hm-vg-revert');
     const bar = containerEl.querySelector('#hm-vg-draft-bar');
-    const barText = containerEl.querySelector('#hm-vg-draft-text');
-    const barSave = containerEl.querySelector('#hm-vg-save-bar');
-    const barRev = containerEl.querySelector('#hm-vg-revert-bar');
-    if (topSave) {
-      topSave.classList.toggle('hm-btn-primary', dirty);
-      topSave.textContent = dirty ? '保存*' : '保存';
-    }
-    if (topRev) topRev.disabled = !dirty;
-    if (bar) bar.classList.toggle('is-dirty', dirty);
-    if (barText) {
-      barText.textContent = dirty
-        ? '试画草稿中（出图已实时生效，点保存才正式保存）'
-        : vibeDraftScope === 'vibeSingle'
-          ? '强度已保存，拖动后可直接试画再决定是否保存'
-          : '方案已保存，调整开关或强度后可直接试画再决定是否保存';
-    }
-    if (barSave) {
-      barSave.classList.toggle('hm-btn-primary', dirty);
-      const saveBase = vibeDraftScope === 'vibeSingle' ? '保存强度' : '保存方案';
-      barSave.textContent = dirty ? `${saveBase}*` : saveBase;
-    }
-    if (barRev) barRev.disabled = !dirty;
+    if (bar) bar.hidden = !dirty;
   };
 
   const handleSaveVibeDraft = () => {
@@ -953,9 +918,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {} } = {}) {
     showToast(`已还原 ${vibeDraftLabel} 到上次保存状态`);
   };
 
-  containerEl.querySelector('#hm-vg-save')?.addEventListener('click', handleSaveVibeDraft);
   containerEl.querySelector('#hm-vg-save-bar')?.addEventListener('click', handleSaveVibeDraft);
-  containerEl.querySelector('#hm-vg-revert')?.addEventListener('click', handleRevertVibeDraft);
   containerEl.querySelector('#hm-vg-revert-bar')?.addEventListener('click', handleRevertVibeDraft);
 
   // ---------- 页签 1：单条生效 / 画风组事件 ----------

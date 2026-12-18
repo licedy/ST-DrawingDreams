@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.7`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.8`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,10 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.8` 思考模型空回复修复 + 正/负面全量体检与左右异色对比/同种子试画工作台 + 顶部按需保存条**：
+  - 修复思考模型在 AI 诊断中因 2000+ 思考 Token 耗尽 `max_tokens` 导致的空回复问题（`core/assistant.js` 过滤 reasoning/thought 块并给出明确超限提示，`core/presetAuditor.js` 自动预留 `≥ 8192` Token 额度并剥离 `<think>` 标签）。
+  - 升级 `core/presetAuditor.js` 新增正面误贴负面词、负面误排性别/画质词、中文字符、连写年份与正+负联合相似度检测，新增 `computeTagDiff` 与 `core/novelai.js` 纯内存不写图库的 `generateTestPreviewWithNovelAI`；将 `ui/presetAuditModal.js` 升级为宽屏左右异色高亮对比 + 自定义试画词同种子双图对比工作台，支持看图直接决定去留或保存。
+  - 将画风预设、参数档案、Vibe 方案与角色设定的重复保存/还原控件统一收敛为仅在有改动时按需出现在顶部的精简提示条。
 - **`v0.4.7` 修复 `presetAuditModal` 断链导致扩展加载失败 + 实战级出图异常诊断 + 手动预览图高清无损保留**：
   - 修复 `ui/presetAuditModal.js` 误引用不存在的 `./toast.js` 导致的 `Failed to fetch dynamically imported module: index.js` 问题，改为由调用方传入 `showToast`，并在自动化验证中加入完整 `import('./index.js')` ESM 依赖图加载检查。
   - 在 `core/presetAuditor.js` 与 `ui/presetAuditModal.js` 新增极端权重（`|w| ≥ 3`）、残留引号、性别/体型/特定 IP 偏置词、冲突年份与异常 `Artist:`/`(delete)` 本地体检规则，以及「附带最近一次真实出图记录 + 快捷症状点选 + AI 问题根因诊断」工作流。

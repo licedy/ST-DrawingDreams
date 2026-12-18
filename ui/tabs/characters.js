@@ -259,6 +259,13 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
         isExpanded
           ? `
         <div class="hm-char-body">
+          <div class="hm-draft-bar is-top is-dirty hm-cf-draft-bar"${charDirty ? '' : ' hidden'}>
+            <span class="hm-draft-status hm-cf-draft-text">角色设定有修改</span>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs hm-cf-revert">还原</button>
+              <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-cf-save">保存角色</button>
+            </div>
+          </div>
           <div class="hm-grid-2">
             <div class="hm-field">
               <label class="hm-label">角色名称</label>
@@ -333,14 +340,6 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
             </div>
           </div>
 
-          <div class="hm-draft-bar${charDirty ? ' is-dirty' : ''} hm-cf-draft-bar">
-            <span class="hm-draft-status hm-cf-draft-text">${charDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '角色设定已保存，修改后可直接试画再决定是否保存'}</span>
-            <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-xs hm-cf-revert" ${charDirty ? '' : 'disabled'}>还原</button>
-              <button type="button" class="hm-btn hm-btn-xs${charDirty ? ' hm-btn-primary' : ''} hm-cf-save">${charDirty ? '保存角色*' : '保存角色'}</button>
-            </div>
-          </div>
-
           <div class="hm-btn-group" style="justify-content:flex-end;margin-top:8px;">
             <button type="button" class="hm-btn hm-btn-sm hm-btn-danger hm-cf-delete">删除该角色</button>
           </div>
@@ -383,24 +382,11 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
     const updateCharDraftUi = () => {
       const dirty = isPresetDirty('character', char.id, cfg);
       const bar = card.querySelector('.hm-cf-draft-bar');
-      const barText = card.querySelector('.hm-cf-draft-text');
-      const saveBtn = card.querySelector('.hm-cf-save');
-      const revBtn = card.querySelector('.hm-cf-revert');
       const headNameEl = card.querySelector('.hm-char-name');
       if (headNameEl) {
         headNameEl.innerHTML = `${escapeHtml(char.name)}${dirty ? `<span class="hm-draft-mark">未保存</span>` : ''}`;
       }
-      if (bar) bar.classList.toggle('is-dirty', dirty);
-      if (barText) {
-        barText.textContent = dirty
-          ? '试画草稿中（出图已实时生效，点保存才正式保存）'
-          : '角色设定已保存，修改后可直接试画再决定是否保存';
-      }
-      if (saveBtn) {
-        saveBtn.classList.toggle('hm-btn-primary', dirty);
-        saveBtn.textContent = dirty ? '保存角色*' : '保存角色';
-      }
-      if (revBtn) revBtn.disabled = !dirty;
+      if (bar) bar.hidden = !dirty;
     };
 
     card.querySelector('.hm-cf-save')?.addEventListener('click', () => {

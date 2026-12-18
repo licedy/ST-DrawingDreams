@@ -60,6 +60,115 @@ const SUBJECT_BIAS_RULES = [
 ];
 
 /**
+ * 负面词中不应误放的正常画质词/人物性别词（放进负面词会直接屏蔽角色或拉垮画质）
+ */
+const NEGATIVE_ACCIDENTAL_RULES = [
+  {
+    re: /^(?:1girl|2girls|girl|girls|female|woman|women|1boy|2boys|boy|boys|male|man|men)$/,
+    reason: '将性别/人物词写进负面词，会直接导致画面画不出对应性别角色或强行转性',
+  },
+  {
+    re: /^(?:masterpiece|best quality|amazing quality|very aesthetic|absurdres|highres|detailed|extremely detailed)$/,
+    reason: '画质正向词误写进了负面词，会反向拉低成图精细度',
+  },
+];
+
+/**
+ * 按顶层逗号切分提示词，同时保护 `weight::...::` 块内部不被拆碎
+ */
+export function splitPromptTokensPreserveWeights(rawText) {
+  const working = String(rawText || '');
+  if (!working.trim()) return [];
+  const parts = [];
+  let buf = '';
+  let inWeightBlock = false;
+  for (let i = 0; i < working.length; i++) {
+    if (working[i] === ':' && working[i + 1] === ':') {
+      buf += '::';
+      i++;
+      inWeightBlock = !inWeightBlock;
+      continue;
+    }
+    const ch = working[i];
+    if ((ch === ',' || ch === '\n' || ch === '\r' || ch === '，' || ch === '、') && !inWeightBlock) {
+      const t = buf.trim();
+      if (t) parts.push(t);
+      buf = '';
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * 计算两段提示词（前置/后置/负面均可）的左右标签级差异，供界面用不同底色高亮对比
+ * - 同一标签若权重或写法有变化（例如 `5::masterpiece::` vs `1.2::masterpiece::`）也会精确标为差异
+ */
+export function computeTagDiff(leftText, rightText) {
+  const leftRaw = splitPromptTokensPreserveWeights(leftText);
+  const rightRaw = splitPromptTokensPreserveWeights(rightText);
+
+  const tokenKey = (raw) => {
+    const t = String(raw || '').trim().replace(/\s+/g, ' ');
+    if (!t) return '';
+    // 若包含数值权重或括号修饰，保留结构特征以便把权重调整高亮为差异
+    if (t.includes('::') || /[{}\[\]()]/.test(t)) {
+      return t.toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ');
+    }
+    return normalizeTagAtom(t);
+  };
+
+  const leftKeys = leftRaw.map(tokenKey);
+  const rightKeys = rightRaw.map(tokenKey);
+
+  const rightCounts = new Map();
+  for (const k of rightKeys) {
+    rightCounts.set(k, (rightCounts.get(k) || 0) + 1);
+  }
+  const leftCounts = new Map();
+  for (const k of leftKeys) {
+    leftCounts.set(k, (leftCounts.get(k) || 0) + 1);
+  }
+
+  // 逐项消耗计数，能准确标出重复词被删掉的那一个
+  const remRight = new Map(rightCounts);
+  const leftTokens = leftRaw.map((raw, i) => {
+    const k = leftKeys[i];
+    const c = remRight.get(k) || 0;
+    if (c > 0) {
+      remRight.set(k, c - 1);
+      return { raw, key: k, status: 'same' };
+    }
+    return { raw, key: k, status: 'diff' };
+  });
+
+  const remLeft = new Map(leftCounts);
+  const rightTokens = rightRaw.map((raw, i) => {
+    const k = rightKeys[i];
+    const c = remLeft.get(k) || 0;
+    if (c > 0) {
+      remLeft.set(k, c - 1);
+      return { raw, key: k, status: 'same' };
+    }
+    return { raw, key: k, status: 'diff' };
+  });
+
+  const leftDiffCount = leftTokens.filter((t) => t.status === 'diff').length;
+  const rightDiffCount = rightTokens.filter((t) => t.status === 'diff').length;
+
+  return {
+    leftTokens,
+    rightTokens,
+    leftDiffCount,
+    rightDiffCount,
+    hasDiff: leftDiffCount > 0 || rightDiffCount > 0 || String(leftText || '').trim() !== String(rightText || '').trim(),
+  };
+}
+
+/**
  * 归一化单个标签用于查重/冲突比较（剥离外层权重与括号、引号、大小写与多余空白、下划线转空格）
  */
 export function normalizeTagAtom(raw) {
@@ -296,10 +405,53 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
       });
     }
 
-    // 6. 同字段内重复标签 + 性别/体态/作品偏置词 + 年份冲突采集
+    // 5.5 混入中文/中英文粘贴标签前缀检查（例如把“负面:lowres...”整段误贴进正面词，或负面词里混入“正面:”/中文注释）
+    if (f.key !== 'negativePrompt' && /(?:负面|反向|负向|negative\s*prompt|uc)\s*[:：]/i.test(val)) {
+      issues.push({
+        severity: 'error',
+        code: 'mixed_neg_in_pos',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: '正面提示词中疑似误贴了负面词段落（检测到「负面: / negative:」标记），会导致原本想排除的差评词被当成正面词画出来！',
+      });
+    } else if (f.key === 'negativePrompt' && /(?:正面|正向|positive\s*prompt)\s*[:：]/i.test(val)) {
+      issues.push({
+        severity: 'error',
+        code: 'mixed_pos_in_neg',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: '负面提示词中疑似误贴了正面词段落（检测到「正面: / positive:」标记）',
+      });
+    } else if (/[\u4e00-\u9fff]/.test(val)) {
+      const zhSample = (val.match(/[\u4e00-\u9fff]+/g) || []).slice(0, 3).join('、');
+      issues.push({
+        severity: 'warn',
+        code: 'chinese_text',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: `混入中文字符（${zhSample}），NovelAI 无法识别中文标签且容易污染相邻英文词`,
+      });
+    }
+
+    // 5.6 异常连写年份（如 Year2025 缺少空格，NovelAI 规范为 year 2025）
+    const compactYearMatches = val.match(/\byear(20\d{2})\b/gi);
+    if (compactYearMatches && compactYearMatches.length > 0) {
+      issues.push({
+        severity: 'info',
+        code: 'malformed_year',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: `年份标签缺少空格（${compactYearMatches.slice(0, 2).join('、')}），NovelAI 标准写法为 "year 2025"`,
+        autoFixable: true,
+      });
+      hasAutoFixable = true;
+    }
+
+    // 6. 同字段内重复标签 + 性别/体态/作品偏置词 + 负面词误排 + 年份冲突采集
     const atoms = extractTagAtoms(val.replace(FULLWIDTH_RE, (m) => FULLWIDTH_MAP[m] || m));
     const localSeen = new Set();
     const localDupes = new Set();
+    const negAccidentalHits = [];
     for (const a of atoms) {
       if (localSeen.has(a.norm)) {
         localDupes.add(a.norm);
@@ -308,6 +460,14 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
       }
       if (f.key === 'negativePrompt') {
         negAtomSet.add(a.norm);
+        for (const nRule of NEGATIVE_ACCIDENTAL_RULES) {
+          if (nRule.re.test(a.norm)) {
+            if (!negAccidentalHits.some((h) => h.tag === a.norm)) {
+              negAccidentalHits.push({ tag: a.norm, reason: nRule.reason });
+            }
+            break;
+          }
+        }
       } else {
         if (posSeenMap.has(a.norm) && posSeenMap.get(a.norm) !== f.label) {
           localDupes.add(`${a.norm}（与${posSeenMap.get(a.norm)}重复）`);
@@ -316,8 +476,8 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
         }
         posAtomSet.add(a.norm);
 
-        // 收集年份标签
-        const ym = a.norm.match(/^year\s+(20\d{2})$/);
+        // 收集年份标签（兼容 year 2025 与 year2025）
+        const ym = a.norm.match(/^year\s*(20\d{2})$/);
         if (ym) foundYears.add(`year ${ym[1]}`);
 
         // 检查性别/体型/特定 IP 偏置污染词
@@ -330,6 +490,19 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
           }
         }
       }
+    }
+    if (negAccidentalHits.length > 0) {
+      const sample = negAccidentalHits
+        .slice(0, 4)
+        .map((h) => `「${h.tag}」（${h.reason}）`)
+        .join('；');
+      issues.push({
+        severity: 'warn',
+        code: 'negative_accidental_tag',
+        field: 'negativePrompt',
+        fieldLabel: '负面词误排',
+        detail: `负面词中包含可能误伤人物或画质的标签：${sample}${negAccidentalHits.length > 4 ? ' 等' : ''}`,
+      });
     }
     if (localDupes.size > 0) {
       const sample = Array.from(localDupes).slice(0, 5).join('、');
@@ -489,9 +662,24 @@ export function auditAllStylePresets(cfg = getConfig()) {
     }
   }
 
-  // 2. 高度相似预设检测（正面标签 Jaccard ≥ 0.78，两套均至少含 4 个标签）
+  // 2. 高度相似预设检测（综合对比正面词 + 负面词：正面重合 ≥ 78%，或正+负综合重合 ≥ 78%）
+  const calcJaccard = (setA, setB) => {
+    const aSz = setA.size;
+    const bSz = setB.size;
+    if (aSz === 0 && bSz === 0) return 1;
+    if (aSz === 0 || bSz === 0) return 0;
+    let inter = 0;
+    const small = aSz <= bSz ? setA : setB;
+    const large = aSz <= bSz ? setB : setA;
+    for (const t of small) {
+      if (large.has(t)) inter++;
+    }
+    const union = aSz + bSz - inter;
+    return union > 0 ? inter / union : 0;
+  };
+
   const similarPairs = [];
-  const nonEmptyItems = perPreset.filter((it) => it.posAtoms.size >= 4);
+  const nonEmptyItems = perPreset.filter((it) => it.posAtoms.size + it.negAtoms.size >= 4);
   for (let i = 0; i < nonEmptyItems.length; i++) {
     const a = nonEmptyItems[i];
     for (let j = i + 1; j < nonEmptyItems.length; j++) {
@@ -499,27 +687,32 @@ export function auditAllStylePresets(cfg = getConfig()) {
       if (exactDupPairKeys.has(`${a.name}\u0000${b.name}`) || exactDupPairKeys.has(`${b.name}\u0000${a.name}`)) {
         continue;
       }
-      const minSz = Math.min(a.posAtoms.size, b.posAtoms.size);
-      const maxSz = Math.max(a.posAtoms.size, b.posAtoms.size);
-      if (minSz / maxSz < 0.78) continue;
 
-      let inter = 0;
-      const small = a.posAtoms.size <= b.posAtoms.size ? a.posAtoms : b.posAtoms;
-      const large = a.posAtoms.size <= b.posAtoms.size ? b.posAtoms : a.posAtoms;
-      for (const t of small) {
-        if (large.has(t)) inter++;
-      }
-      const union = a.posAtoms.size + b.posAtoms.size - inter;
-      const sim = union > 0 ? inter / union : 0;
-      if (sim >= 0.78) {
+      const posSim = a.posAtoms.size >= 3 && b.posAtoms.size >= 3 ? calcJaccard(a.posAtoms, b.posAtoms) : 0;
+      const negSim = calcJaccard(a.negAtoms, b.negAtoms);
+
+      // 计算正+负合并集合 Jaccard（前缀区分正/负，避免正面词和负面词误碰）
+      let combInter = 0;
+      for (const t of a.posAtoms) if (b.posAtoms.has(t)) combInter++;
+      for (const t of a.negAtoms) if (b.negAtoms.has(t)) combInter++;
+      const combUnion = a.posAtoms.size + b.posAtoms.size + a.negAtoms.size + b.negAtoms.size - combInter;
+      const combSim = combUnion > 0 ? combInter / combUnion : 0;
+
+      if (posSim >= 0.78 || combSim >= 0.78) {
         const onlyA = Array.from(a.posAtoms).filter((t) => !b.posAtoms.has(t)).slice(0, 4);
         const onlyB = Array.from(b.posAtoms).filter((t) => !a.posAtoms.has(t)).slice(0, 4);
+        const negOnlyA = Array.from(a.negAtoms).filter((t) => !b.negAtoms.has(t)).slice(0, 4);
+        const negOnlyB = Array.from(b.negAtoms).filter((t) => !a.negAtoms.has(t)).slice(0, 4);
         similarPairs.push({
           a: a.name,
           b: b.name,
-          similarity: Math.round(sim * 100),
+          similarity: Math.round(Math.max(posSim, combSim) * 100),
+          posSimilarity: Math.round(posSim * 100),
+          negSimilarity: Math.round(negSim * 100),
           onlyA,
           onlyB,
+          negOnlyA,
+          negOnlyB,
         });
       }
     }
@@ -573,6 +766,12 @@ function cleanPromptField(rawText, externalSeenPos = null) {
     fixedArtistCase = true;
   }
 
+  let fixedYearSpace = false;
+  if (/\byear(20\d{2})\b/i.test(working)) {
+    working = working.replace(/\byear(20\d{2})\b/gi, 'year $1');
+    fixedYearSpace = true;
+  }
+
   // 按逗号切分时跟踪是否正处于 `weight::...::` 块内部，块内部不乱拆以保护权重结构
   const parts = [];
   let buf = '';
@@ -613,7 +812,7 @@ function cleanPromptField(rawText, externalSeenPos = null) {
 
   const cleaned = kept.join(', ');
   const changed = cleaned !== orig.trim();
-  return { text: cleaned, changed, removedDupes, fixedPunct, strippedQuotes, fixedArtistCase };
+  return { text: cleaned, changed, removedDupes, fixedPunct, strippedQuotes, fixedArtistCase, fixedYearSpace };
 }
 
 /**
@@ -630,6 +829,7 @@ export function localCleanStylePreset(preset) {
   if (rPre.strippedQuotes || rEnd.strippedQuotes || rNeg.strippedQuotes) changes.push('移除首尾残留引号');
   if (rPre.fixedPunct || rEnd.fixedPunct || rNeg.fixedPunct) changes.push('全角标点转半角英文');
   if (rPre.fixedArtistCase || rEnd.fixedArtistCase || rNeg.fixedArtistCase) changes.push('规范 Artist: 小写');
+  if (rPre.fixedYearSpace || rEnd.fixedYearSpace || rNeg.fixedYearSpace) changes.push('规范年份空格');
   const totalDupes = rPre.removedDupes + rEnd.removedDupes + rNeg.removedDupes;
   if (totalDupes > 0) changes.push(`去重 ${totalDupes} 处重复标签`);
   if ((rPre.changed || rEnd.changed || rNeg.changed) && changes.length === 0) {
@@ -646,8 +846,10 @@ export function localCleanStylePreset(preset) {
 }
 
 function extractJsonBlock(rawText) {
-  const s = String(rawText || '').trim();
+  let s = String(rawText || '').trim();
   if (!s) return null;
+  // 剥离部分反代把思考链拼在正文开头的 <think>...</think> / <thought>...</thought>
+  s = s.replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '').trim();
   const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
   const candidate = fenced ? fenced[1].trim() : s;
   try {
@@ -694,7 +896,7 @@ export async function analyzeStylePresetWithAI(
 2. **语法与格式修复**：修正未闭合括号、奇数 "::"、SD 风格 (tag:1.2) 权重、首尾残留引号（如 "nsfw）、大写 Artist:、异常废词如 artist:xxx (delete)、全角标点与冲突年份（如同时写 year 2025 和 year 2026）。
 3. **整理与提纯**：在尽量保留用户原本想要的画风质感前提下，压低极端权重到合理区间（通常 0.5~2.0）、去除重复词、剔除会带偏性别/人数/角色外貌的污染词，给出干净好用的前置词、后置词与负面词。
 
-必须严格只输出一个合法 JSON 对象（不要在 JSON 外输出解释），格式如下：
+必须严格只输出一个合法 JSON 对象（不要在 JSON 外输出解释；请保持内部思考简短直接，尽快输出最终 JSON），格式如下：
 {
   "rootCause": "用大白话直接回答为什么会出问题/核心症结是什么（2~4句，必须点名具体元凶标签）",
   "summary": "1句简明整理思路总结",
@@ -730,13 +932,16 @@ export async function analyzeStylePresetWithAI(
     userParts.push(`用户遇到的异常现象 / 整理需求：\n${String(userGoal).trim()}`);
   }
 
+  // 思考模型（如 Gemini 2.5 / Gemini 4 / DeepSeek R1 等）的思考 Token 计入 max_tokens，
+  // 必须留足 ≥ 8192 额度避免 2000+ 思考耗尽导致正文为空
+  const diagMaxTokens = Math.max(Number(cfg?.assistant?.maxTokens) || 0, 8192);
   const raw = await callAssistantChat(
     [
       { role: 'system', content: sysPrompt },
       { role: 'user', content: userParts.join('\n\n') },
     ],
     cfg,
-    { maxTokens: 2400 }
+    { maxTokens: diagMaxTokens }
   );
 
   const parsed = extractJsonBlock(raw);
@@ -814,13 +1019,14 @@ ${sampleLines.join('\n')}
 我的整理需求：
 ${q}`;
 
+  const advisorMaxTokens = Math.max(Number(cfg?.assistant?.maxTokens) || 0, 8192);
   const reply = await callAssistantChat(
     [
       { role: 'system', content: sysPrompt },
       { role: 'user', content: userMsg },
     ],
     cfg,
-    { maxTokens: 2048 }
+    { maxTokens: advisorMaxTokens }
   );
 
   return {

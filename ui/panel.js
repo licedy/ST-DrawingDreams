@@ -1054,6 +1054,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         openPresetAuditModal({
           focusStyleName: cfg.styles.activePresetId,
           showToast,
+          openLightbox,
           onAppliedToDraft: () => {
             if (activeTab === 'studio') renderStudioPage();
           },
@@ -1687,11 +1688,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
 
         <div class="hm-field">
-          <div class="hm-field-head">
-            <label class="hm-label" for="hm-s-profile" style="margin:0;">参数档案</label>
-            <div class="hm-preset-head-ops">
-              <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-profile" ${profileDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
-              <button type="button" class="hm-btn hm-btn-xs${profileDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-profile" title="将当前参数档案修改正式写入保存">${profileDirty ? '保存*' : '保存'}</button>
+          <label class="hm-label" for="hm-s-profile">参数档案</label>
+          <div class="hm-draft-bar is-top is-dirty" id="hm-s-profile-draft-bar"${profileDirty ? '' : ' hidden'}>
+            <span class="hm-draft-status" id="hm-s-profile-draft-text">参数档案有修改</span>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-profile-bar">还原</button>
+              <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-s-save-profile-bar">保存档案</button>
             </div>
           </div>
           <div class="hm-input-row">
@@ -1882,14 +1884,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             checked: profile.addFurryDataset,
           })}
         </div>
-
-        <div class="hm-draft-bar${profileDirty ? ' is-dirty' : ''}" id="hm-s-profile-draft-bar">
-          <span class="hm-draft-status" id="hm-s-profile-draft-text">${profileDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '参数档案已保存，修改后可直接试画再决定是否保存'}</span>
-          <div class="hm-btn-group">
-            <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-profile-bar" ${profileDirty ? '' : 'disabled'}>还原</button>
-            <button type="button" class="hm-btn hm-btn-xs${profileDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-profile-bar">${profileDirty ? '保存档案*' : '保存档案'}</button>
-          </div>
-        </div>
       </section>
 
       <section class="hm-section" data-sec-id="studio_styles" data-sec-summary="${escapeHtml(styleId)}">
@@ -1940,11 +1934,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
 
         <div class="hm-field">
-          <div class="hm-field-head">
-            <label class="hm-label" for="hm-s-style" style="margin:0;">当前画风</label>
-            <div class="hm-preset-head-ops">
-              <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-style" ${styleDirty ? '' : 'disabled'} title="放弃未保存修改，还原到上次保存状态">还原</button>
-              <button type="button" class="hm-btn hm-btn-xs${styleDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-style" title="将当前画风预设修改正式写入保存">${styleDirty ? '保存*' : '保存'}</button>
+          <label class="hm-label" for="hm-s-style">当前画风</label>
+          <div class="hm-draft-bar is-top is-dirty" id="hm-s-style-draft-bar"${styleDirty ? '' : ' hidden'}>
+            <span class="hm-draft-status" id="hm-s-style-draft-text">画风预设有修改</span>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-style-bar">还原</button>
+              <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-s-save-style-bar">保存画风</button>
             </div>
           </div>
           <div class="hm-input-row">
@@ -2175,14 +2170,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             </div>
           `;
         })()}
-
-        <div class="hm-draft-bar${styleDirty ? ' is-dirty' : ''}" id="hm-s-style-draft-bar">
-          <span class="hm-draft-status" id="hm-s-style-draft-text">${styleDirty ? '试画草稿中（出图已实时生效，点保存才正式保存）' : '画风预设已保存，修改后可直接试画再决定是否保存'}</span>
-          <div class="hm-btn-group">
-            <button type="button" class="hm-btn hm-btn-xs" id="hm-s-revert-style-bar" ${styleDirty ? '' : 'disabled'}>还原</button>
-            <button type="button" class="hm-btn hm-btn-xs${styleDirty ? ' hm-btn-primary' : ''}" id="hm-s-save-style-bar">${styleDirty ? '保存画风*' : '保存画风'}</button>
-          </div>
-        </div>
       </section>
 
       <section class="hm-section" data-sec-id="studio_replacements" data-sec-summary="${cfg.styles.replacements.length} 条">
@@ -2268,31 +2255,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
-    // 参数档案：手动保存 / 还原（修改先实时作用于试画出图，点击「保存」才持久化）
+    // 参数档案：有改动时在顶部按需弹出保存/还原提示条
     const updateProfileDraftUi = () => {
       const dirty = isPresetDirty('profile', activeProfileId, cfg);
-      const topSave = contentEl.querySelector('#hm-s-save-profile');
-      const topRev = contentEl.querySelector('#hm-s-revert-profile');
       const bar = contentEl.querySelector('#hm-s-profile-draft-bar');
-      const barText = contentEl.querySelector('#hm-s-profile-draft-text');
-      const barSave = contentEl.querySelector('#hm-s-save-profile-bar');
-      const barRev = contentEl.querySelector('#hm-s-revert-profile-bar');
-      if (topSave) {
-        topSave.classList.toggle('hm-btn-primary', dirty);
-        topSave.textContent = dirty ? '保存*' : '保存';
-      }
-      if (topRev) topRev.disabled = !dirty;
-      if (bar) bar.classList.toggle('is-dirty', dirty);
-      if (barText) {
-        barText.textContent = dirty
-          ? '试画草稿中（出图已实时生效，点保存才正式保存）'
-          : '参数档案已保存，修改后可直接试画再决定是否保存';
-      }
-      if (barSave) {
-        barSave.classList.toggle('hm-btn-primary', dirty);
-        barSave.textContent = dirty ? '保存档案*' : '保存档案';
-      }
-      if (barRev) barRev.disabled = !dirty;
+      if (bar) bar.hidden = !dirty;
     };
 
     const handleSaveProfile = () => {
@@ -2312,9 +2279,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       showToast(`已还原参数档案「${activeProfileId}」到上次保存状态`);
     };
 
-    contentEl.querySelector('#hm-s-save-profile')?.addEventListener('click', handleSaveProfile);
     contentEl.querySelector('#hm-s-save-profile-bar')?.addEventListener('click', handleSaveProfile);
-    contentEl.querySelector('#hm-s-revert-profile')?.addEventListener('click', handleRevertProfile);
     contentEl.querySelector('#hm-s-revert-profile-bar')?.addEventListener('click', handleRevertProfile);
 
     contentEl.querySelector('#hm-s-profile').addEventListener('change', (e) => {
@@ -2498,31 +2463,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     bindCheck('#hm-s-straightAlpha', 'straightAlpha');
     bindCheck('#hm-s-furry', 'addFurryDataset');
 
-    // 画风预设：手动保存 / 还原（修改先实时作用于试画出图，点击「保存」才持久化）
+    // 画风预设：有改动时在顶部按需弹出保存/还原提示条
     const updateStyleDraftUi = () => {
       const dirty = isPresetDirty('style', styleId, cfg);
-      const topSave = contentEl.querySelector('#hm-s-save-style');
-      const topRev = contentEl.querySelector('#hm-s-revert-style');
       const bar = contentEl.querySelector('#hm-s-style-draft-bar');
-      const barText = contentEl.querySelector('#hm-s-style-draft-text');
-      const barSave = contentEl.querySelector('#hm-s-save-style-bar');
-      const barRev = contentEl.querySelector('#hm-s-revert-style-bar');
-      if (topSave) {
-        topSave.classList.toggle('hm-btn-primary', dirty);
-        topSave.textContent = dirty ? '保存*' : '保存';
-      }
-      if (topRev) topRev.disabled = !dirty;
-      if (bar) bar.classList.toggle('is-dirty', dirty);
-      if (barText) {
-        barText.textContent = dirty
-          ? '试画草稿中（出图已实时生效，点保存才正式保存）'
-          : '画风预设已保存，修改后可直接试画再决定是否保存';
-      }
-      if (barSave) {
-        barSave.classList.toggle('hm-btn-primary', dirty);
-        barSave.textContent = dirty ? '保存画风*' : '保存画风';
-      }
-      if (barRev) barRev.disabled = !dirty;
+      if (bar) bar.hidden = !dirty;
     };
 
     const handleSaveStyle = () => {
@@ -2542,9 +2487,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       showToast(`已还原画风预设「${styleId}」到上次保存状态`);
     };
 
-    contentEl.querySelector('#hm-s-save-style')?.addEventListener('click', handleSaveStyle);
     contentEl.querySelector('#hm-s-save-style-bar')?.addEventListener('click', handleSaveStyle);
-    contentEl.querySelector('#hm-s-revert-style')?.addEventListener('click', handleRevertStyle);
     contentEl.querySelector('#hm-s-revert-style-bar')?.addEventListener('click', handleRevertStyle);
 
     const stylePrevBox = contentEl.querySelector('#hm-style-preview-box');
@@ -2572,6 +2515,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       openPresetAuditModal({
         focusStyleName: styleId,
         showToast,
+        openLightbox,
         onAppliedToDraft: () => renderStudioPage(),
         onSwitchStyle: () => renderStudioPage(),
         onDataChanged: () => renderStudioPage(),

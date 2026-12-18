@@ -3818,7 +3818,7 @@ body.hm-sync-resizing * {
 
 .hm-draft-bar {
   margin-top: 12px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: var(--hm-radius-sm);
   border: 1px solid var(--hm-border);
   background: var(--hm-surface-alt);
@@ -3828,6 +3828,15 @@ body.hm-sync-resizing * {
   gap: 8px;
   flex-wrap: wrap;
   transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.hm-draft-bar[hidden] {
+  display: none !important;
+}
+
+.hm-draft-bar.is-top {
+  margin-top: 0;
+  margin-bottom: 8px;
 }
 
 .hm-draft-bar.is-dirty {
@@ -4299,6 +4308,281 @@ body.hm-sync-resizing * {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ==================== 体检宽屏左右差异对比 & 同种子试画工作台 ==================== */
+.hm-modal-card-audit {
+  width: min(95vw, 1180px);
+  max-width: min(95vw, 1180px);
+  max-height: 92vh;
+}
+
+.hm-pa-testbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-pa-testbar-prompt {
+  flex: 1 1 360px;
+  min-width: 240px;
+}
+
+.hm-pa-testbar-seed {
+  flex: 0 0 auto;
+}
+
+.hm-pa-testbar-lbl {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hm-text-soft);
+  margin-bottom: 5px;
+}
+
+.hm-audit-item.is-expanded {
+  border-color: var(--hm-accent-border);
+}
+
+.hm-ab-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hm-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hm-diff-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.hm-diff-field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hm-diff-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hm-diff-field-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hm-text);
+}
+
+.hm-diff-meta-pill {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+  color: var(--hm-text-muted);
+}
+
+.hm-diff-meta-pill.is-diff {
+  border-color: var(--hm-accent-border);
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  font-weight: 600;
+}
+
+.hm-ab-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  .hm-ab-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hm-ab-col {
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-input-bg);
+  padding: 8px 9px;
+  min-width: 0;
+}
+
+.hm-ab-col-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--hm-text-muted);
+  margin-bottom: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hm-diff-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+  align-content: flex-start;
+}
+
+.hm-diff-tok {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+
+.hm-diff-tok.is-same {
+  background: var(--hm-surface-alt);
+  color: var(--hm-text-soft);
+  border: 1px solid var(--hm-border);
+}
+
+/* 左侧独有/原版将被删改：醒目暖橙底 */
+.hm-diff-tok.is-only-a {
+  background: rgba(235, 134, 42, 0.2);
+  color: var(--hm-text);
+  border: 1px solid rgba(235, 134, 42, 0.55);
+  font-weight: 600;
+}
+
+/* 右侧独有/新版本新增或改后：醒目清青底 */
+.hm-diff-tok.is-only-b {
+  background: rgba(20, 168, 152, 0.2);
+  color: var(--hm-text);
+  border: 1px solid rgba(20, 168, 152, 0.55);
+  font-weight: 600;
+}
+
+.hm-diff-empty {
+  font-size: 11.5px;
+  color: var(--hm-text-muted);
+}
+
+.hm-ab-edit-details {
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+  padding: 7px 10px;
+}
+
+.hm-ab-edit-details summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hm-text-soft);
+  cursor: pointer;
+  user-select: none;
+}
+
+.hm-ab-edit-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.hm-ab-test-zone {
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hm-ab-test-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hm-ab-img-box {
+  border-radius: 8px;
+  border: 1px dashed var(--hm-border);
+  background: var(--hm-surface-alt);
+  min-height: 150px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: 6px;
+}
+
+.hm-ab-img-box.has-img {
+  border-style: solid;
+  padding: 0;
+}
+
+.hm-ab-img-box.is-err {
+  border-color: var(--hm-danger-border);
+  background: var(--hm-danger-soft);
+}
+
+.hm-ab-img-preview {
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  display: block;
+  cursor: zoom-in;
+  background: var(--hm-input-bg);
+}
+
+.hm-ab-img-meta {
+  width: 100%;
+  padding: 5px 8px;
+  font-size: 11px;
+  color: var(--hm-text-muted);
+  text-align: center;
+  border-top: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+}
+
+.hm-ab-img-status {
+  font-size: 12px;
+  color: var(--hm-text-muted);
+  text-align: center;
+  padding: 12px;
+  word-break: break-word;
+}
+
+.hm-ab-img-box.is-err .hm-ab-img-status {
+  color: var(--hm-danger);
+}
+
+.hm-ab-decision-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-accent-soft);
+}
+
 
 
 
