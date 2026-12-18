@@ -83,6 +83,9 @@ export function createDefaultConfig() {
       fabOpacity: 0.9,
       fabEdgeDock: true,
       fabPos: { side: 'right', right: 14, bottom: 76 },
+      panelSyncMode: false, // 电脑端侧栏同步分屏模式（左侧/右侧常驻停靠，聊天区同步可操作）
+      panelSyncSide: 'left', // 'left' | 'right'
+      panelSyncWidth: 440, // 侧栏宽度 px（340~720）
     },
     novelai: {
       apiKey: '',

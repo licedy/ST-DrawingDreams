@@ -354,6 +354,67 @@
   border-color: var(--hm-border-strong);
 }
 
+.hm-header-mode-btn {
+  min-height: 36px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  color: var(--hm-text-soft);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.hm-header-mode-btn:hover {
+  background: var(--hm-surface-hover);
+  color: var(--hm-text);
+  border-color: var(--hm-border-strong);
+}
+
+.hm-header-mode-btn.is-active {
+  background: var(--hm-accent-soft);
+  border-color: var(--hm-accent-border);
+  color: var(--hm-accent);
+  font-weight: 600;
+}
+
+.hm-sync-flip-btn {
+  min-width: 36px;
+  min-height: 36px;
+}
+
+.hm-sync-flip-btn[hidden] {
+  display: none !important;
+}
+
+.hm-sync-flip-btn svg {
+  transition: transform 0.16s ease;
+}
+
+.hm-sync-flip-btn.is-side-right svg {
+  transform: scaleX(-1);
+}
+
+.hm-dock-resizer {
+  display: none;
+}
+
+@media (max-width: 859px) {
+  .hm-header-mode-btn,
+  .hm-sync-flip-btn {
+    display: none !important;
+  }
+}
+
 /* ==================== 导航与主内容框架 ==================== */
 .hm-shell {
   flex: 1;
@@ -2455,6 +2516,21 @@ body.hm-panel-open:not(.hm-viewer-open) > .hm-toast-stack {
   bottom: 14px;
 }
 
+/* 同步分屏模式打开时：Toast 轻靠分屏面板自身底部居中，绝不遮挡右侧/左侧聊天输入框与插图 */
+body.hm-sync-mode-open.hm-sync-side-left:not(.hm-viewer-open) > .hm-toast-stack {
+  top: auto;
+  bottom: 14px;
+  left: calc(var(--hm-dock-w, 440px) / 2);
+  max-width: calc(var(--hm-dock-w, 440px) - 20px);
+}
+
+body.hm-sync-mode-open.hm-sync-side-right:not(.hm-viewer-open) > .hm-toast-stack {
+  top: auto;
+  bottom: 14px;
+  left: calc(100vw - var(--hm-dock-w, 440px) / 2);
+  max-width: calc(var(--hm-dock-w, 440px) - 20px);
+}
+
 .hm-toast {
   width: fit-content;
   max-width: min(308px, calc(100vw - 20px));
@@ -3574,3 +3650,194 @@ body.hm-panel-open:not(.hm-viewer-open) > .hm-toast-stack {
 .hm-force-mobile .hm-grid-2 {
   gap: 8px;
 }
+
+/* ==================== 电脑端同步分屏模式（双栏联动操作） ==================== */
+#huimeng-root.hm-backdrop.is-sync-docked {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  right: auto;
+  width: var(--hm-dock-w, 440px);
+  max-width: 100vw;
+  padding: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  align-items: stretch;
+  justify-content: stretch;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked.is-sync-right {
+  left: auto;
+  right: 0;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-panel {
+  position: relative;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  border-radius: 0;
+  border: none;
+  border-right: 1px solid var(--hm-border-strong);
+  box-shadow: 6px 0 24px rgba(0, 0, 0, 0.22);
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked.is-sync-right .hm-panel {
+  border-right: none;
+  border-left: 1px solid var(--hm-border-strong);
+  box-shadow: -6px 0 24px rgba(0, 0, 0, 0.22);
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-header {
+  height: 48px;
+  min-height: 48px;
+  padding: 0 12px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-icon-btn,
+#huimeng-root.hm-backdrop.is-sync-docked .hm-header-mode-btn {
+  min-height: 34px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-icon-btn {
+  min-width: 34px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-shell {
+  flex-direction: column;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-nav {
+  width: 100%;
+  border-right: none;
+  border-bottom: 1px solid var(--hm-border);
+  padding: 6px 10px;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+  overflow: visible;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-nav-btn {
+  min-height: 34px;
+  padding: 0 2px;
+  justify-content: center;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-nav-short {
+  display: inline;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-nav-full {
+  display: none;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-content {
+  padding: 12px 12px 56px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-section {
+  padding: 12px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-gallery-grid {
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+  gap: 8px;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-dock-resizer {
+  display: block;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 8;
+  touch-action: none;
+  background: transparent;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked.is-sync-right .hm-dock-resizer {
+  right: auto;
+  left: 0;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-dock-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.14s ease;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked.is-sync-right .hm-dock-resizer::after {
+  right: auto;
+  left: 0;
+}
+
+#huimeng-root.hm-backdrop.is-sync-docked .hm-dock-resizer:hover::after,
+#huimeng-root.hm-backdrop.is-sync-docked .hm-dock-resizer.is-resizing::after {
+  background: var(--hm-accent);
+}
+
+/* 同步分屏开启时，将酒馆聊天列 (#sheld) 与顶部栏 (#top-settings-holder) 平滑推入剩余视野区域 */
+body.hm-sync-mode-open.hm-sync-side-left:not(.hm-sync-sheld-flow) #sheld {
+  left: var(--hm-dock-w, 440px) !important;
+  right: 0 !important;
+  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  transform: none !important;
+}
+
+body.hm-sync-mode-open.hm-sync-side-right:not(.hm-sync-sheld-flow) #sheld {
+  left: 0 !important;
+  right: var(--hm-dock-w, 440px) !important;
+  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  transform: none !important;
+}
+
+body.hm-sync-mode-open.hm-sync-side-left.hm-sync-topbar-fixed #top-settings-holder {
+  left: var(--hm-dock-w, 440px) !important;
+  right: 0 !important;
+  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+}
+
+body.hm-sync-mode-open.hm-sync-side-right.hm-sync-topbar-fixed #top-settings-holder {
+  left: 0 !important;
+  right: var(--hm-dock-w, 440px) !important;
+  max-width: calc(100vw - var(--hm-dock-w, 440px)) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+}
+
+body.hm-sync-mode-open.hm-sync-side-left.hm-sync-sheld-flow #sheld {
+  margin-left: var(--hm-dock-w, 440px) !important;
+  width: calc(100% - var(--hm-dock-w, 440px)) !important;
+  max-width: calc(100% - var(--hm-dock-w, 440px)) !important;
+}
+
+body.hm-sync-mode-open.hm-sync-side-right.hm-sync-sheld-flow #sheld {
+  margin-right: var(--hm-dock-w, 440px) !important;
+  width: calc(100% - var(--hm-dock-w, 440px)) !important;
+  max-width: calc(100% - var(--hm-dock-w, 440px)) !important;
+}
+
+body.hm-sync-resizing,
+body.hm-sync-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+

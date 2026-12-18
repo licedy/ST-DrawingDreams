@@ -74,6 +74,12 @@ const TABS = [
   { id: 'assistant', short: '副AI', full: '副 AI 与清洗' },
 ];
 
+const SYNC_MIN_VIEWPORT_WIDTH = 860;
+const SYNC_MIN_DOCK_WIDTH = 340;
+const SYNC_MAX_DOCK_WIDTH = 720;
+const SYNC_DEFAULT_DOCK_WIDTH = 440;
+const SYNC_MIN_CHAT_WIDTH = 360;
+
 let toastStack = null;
 let undoSeq = 0;
 const undoSession = {
@@ -492,13 +498,51 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <span class="hm-brand-ver" title="当前插件版本（与 manifest.json 同步）">v${HUIMENG_VERSION}</span>
         </div>
         <div class="hm-header-actions">
-          ${embedded ? '' : `<button type="button" class="hm-icon-btn" data-action="close-panel" aria-label="关闭面板" title="关闭面板">✕</button>`}
+          ${
+            embedded
+              ? ''
+              : `
+                <button
+                  type="button"
+                  class="hm-icon-btn hm-sync-flip-btn"
+                  data-action="flip-sync-side"
+                  aria-label="切换停靠侧"
+                  title="切换到右侧停靠"
+                  hidden
+                >
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2"/>
+                    <line x1="14" y1="4" x2="14" y2="20"/>
+                    <path d="M9 12H6m0 0 2-2m-2 2 2 2"/>
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="hm-header-mode-btn"
+                  data-action="toggle-sync-mode"
+                  aria-pressed="false"
+                  title="开启双栏同步分屏（边看聊天生图边调参数）"
+                >
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2"/>
+                    <line x1="10" y1="4" x2="10" y2="20"/>
+                  </svg>
+                  <span class="hm-header-mode-label">同步分屏</span>
+                </button>
+                <button type="button" class="hm-icon-btn" data-action="close-panel" aria-label="关闭面板" title="关闭面板">✕</button>
+              `
+          }
         </div>
       </div>
       <div class="hm-shell">
         <nav class="hm-nav" aria-label="功能分区"></nav>
         <main class="hm-content"></main>
       </div>
+      ${
+        embedded
+          ? ''
+          : `<div class="hm-dock-resizer" data-action="dock-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整同步分屏宽度（双击恢复默认）" title="拖动调整宽度（双击恢复默认）"></div>`
+      }
     </div>
   `;
 
@@ -554,11 +598,235 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
   }
 
+  const syncModeBtn = backdrop.querySelector('[data-action="toggle-sync-mode"]');
+  const syncFlipBtn = backdrop.querySelector('[data-action="flip-sync-side"]');
+  const dockResizerEl = backdrop.querySelector('[data-action="dock-resizer"]');
+
+  function canUseSyncMode() {
+    return !embedded && typeof window !== 'undefined' && window.innerWidth >= SYNC_MIN_VIEWPORT_WIDTH;
+  }
+
+  function getSyncSide(cfg = getConfig()) {
+    return cfg?.general?.panelSyncSide === 'right' ? 'right' : 'left';
+  }
+
+  function clampSyncWidth(rawWidth) {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const maxAllowed = Math.max(
+      SYNC_MIN_DOCK_WIDTH,
+      Math.min(SYNC_MAX_DOCK_WIDTH, Math.round(vw * 0.62), vw - SYNC_MIN_CHAT_WIDTH)
+    );
+    const n = Number(rawWidth);
+    const base = Number.isFinite(n) && n > 0 ? Math.round(n) : SYNC_DEFAULT_DOCK_WIDTH;
+    return Math.max(SYNC_MIN_DOCK_WIDTH, Math.min(maxAllowed, base));
+  }
+
+  function clearSyncBodyClasses() {
+    if (typeof document === 'undefined') return;
+    document.body.classList.remove(
+      'hm-sync-mode-open',
+      'hm-sync-side-left',
+      'hm-sync-side-right',
+      'hm-sync-sheld-flow',
+      'hm-sync-topbar-fixed',
+      'hm-sync-resizing'
+    );
+    document.documentElement.style.removeProperty('--hm-dock-w');
+  }
+
+  function updateHeaderSyncButtons(isDocked, side) {
+    if (syncModeBtn) {
+      syncModeBtn.classList.toggle('is-active', isDocked);
+      syncModeBtn.setAttribute('aria-pressed', isDocked ? 'true' : 'false');
+      syncModeBtn.title = isDocked
+        ? '切换回居中窗口模式'
+        : '开启双栏同步分屏（边看聊天生图边调参数）';
+      const labelEl = syncModeBtn.querySelector('.hm-header-mode-label');
+      if (labelEl) {
+        labelEl.textContent = isDocked ? '居中窗口' : '同步分屏';
+      }
+    }
+    if (syncFlipBtn) {
+      syncFlipBtn.hidden = !isDocked;
+      syncFlipBtn.classList.toggle('is-side-right', side === 'right');
+      syncFlipBtn.title = side === 'left' ? '切换到右侧停靠' : '切换到左侧停靠';
+      syncFlipBtn.setAttribute('aria-label', side === 'left' ? '切换到右侧停靠' : '切换到左侧停靠');
+    }
+  }
+
+  function applyPanelLayoutMode({ closeDropdownOnSwitch = false } = {}) {
+    if (embedded || typeof document === 'undefined') return false;
+    const cfg = getConfig();
+    const isOpen = backdrop.classList.contains('is-open');
+    const wantSync = Boolean(cfg.general.panelSyncMode);
+    const side = getSyncSide(cfg);
+    const wasDocked = backdrop.classList.contains('is-sync-docked');
+    const isDocked = isOpen && wantSync && canUseSyncMode();
+
+    backdrop.classList.toggle('is-sync-docked', isDocked);
+    backdrop.classList.toggle('is-sync-left', isDocked && side === 'left');
+    backdrop.classList.toggle('is-sync-right', isDocked && side === 'right');
+    updateHeaderSyncButtons(isDocked, side);
+
+    if (closeDropdownOnSwitch && wasDocked !== isDocked) {
+      closeActiveDropdown();
+    }
+
+    if (isDocked) {
+      const dockW = clampSyncWidth(cfg.general.panelSyncWidth);
+      document.documentElement.style.setProperty('--hm-dock-w', `${dockW}px`);
+
+      // 探测酒馆聊天主列 (#sheld) 与顶部设置栏 (#top-settings-holder) 的定位模式
+      const sheldEl = document.getElementById('sheld');
+      let isFlowSheld = false;
+      if (sheldEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const pos = window.getComputedStyle(sheldEl).position;
+        isFlowSheld = pos !== 'fixed' && pos !== 'absolute';
+      }
+      const topBarEl = document.getElementById('top-settings-holder');
+      let isTopBarFixed = false;
+      if (topBarEl && typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const pos = window.getComputedStyle(topBarEl).position;
+        isTopBarFixed = pos === 'fixed' || pos === 'absolute';
+      }
+
+      document.body.classList.add('hm-sync-mode-open');
+      document.body.classList.toggle('hm-sync-side-left', side === 'left');
+      document.body.classList.toggle('hm-sync-side-right', side === 'right');
+      document.body.classList.toggle('hm-sync-sheld-flow', isFlowSheld);
+      document.body.classList.toggle('hm-sync-topbar-fixed', isTopBarFixed);
+    } else {
+      clearSyncBodyClasses();
+    }
+    return isDocked;
+  }
+
+  function setSyncMode(enabled, { silent = false } = {}) {
+    if (embedded) return;
+    const cfg = getConfig();
+    const next = Boolean(enabled);
+    if (next && !canUseSyncMode()) {
+      cfg.general.panelSyncMode = true;
+      saveConfig('display');
+      applyPanelLayoutMode({ closeDropdownOnSwitch: true });
+      if (!silent) {
+        showToast('已开启同步分屏偏好，当前窗口较窄（< 860px），宽屏电脑端将自动双栏显示');
+      }
+      if (activeTab === 'general') renderGeneralPage();
+      return;
+    }
+    cfg.general.panelSyncMode = next;
+    saveConfig('display');
+    const docked = applyPanelLayoutMode({ closeDropdownOnSwitch: true });
+    if (!silent) {
+      showToast(
+        docked
+          ? `已切换同步分屏（${getSyncSide(cfg) === 'right' ? '右侧' : '左侧'}停靠，聊天区可直接操作）`
+          : '已切换回居中窗口模式',
+        'success'
+      );
+    }
+    if (activeTab === 'general') renderGeneralPage();
+  }
+
+  function toggleSyncMode() {
+    const cfg = getConfig();
+    const currentlyDocked = backdrop.classList.contains('is-sync-docked');
+    setSyncMode(!currentlyDocked && !cfg.general.panelSyncMode ? true : !currentlyDocked);
+  }
+
+  function flipSyncSide() {
+    if (embedded) return;
+    const cfg = getConfig();
+    const nextSide = getSyncSide(cfg) === 'left' ? 'right' : 'left';
+    cfg.general.panelSyncSide = nextSide;
+    saveConfig('display');
+    closeActiveDropdown();
+    applyPanelLayoutMode();
+    showToast(nextSide === 'right' ? '同步分屏已切至右侧停靠' : '同步分屏已切至左侧停靠');
+    if (activeTab === 'general') renderGeneralPage();
+  }
+
   if (!embedded) {
     backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) closePanel();
+      if (!backdrop.classList.contains('is-sync-docked') && e.target === backdrop) {
+        closePanel();
+      }
     });
     backdrop.querySelector('[data-action="close-panel"]')?.addEventListener('click', closePanel);
+    syncModeBtn?.addEventListener('click', toggleSyncMode);
+    syncFlipBtn?.addEventListener('click', flipSyncSide);
+
+    if (dockResizerEl) {
+      let resizing = false;
+      let activePointerId = null;
+      let lastResizedWidth = SYNC_DEFAULT_DOCK_WIDTH;
+
+      dockResizerEl.addEventListener('pointerdown', (e) => {
+        if (!backdrop.classList.contains('is-sync-docked')) return;
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        e.preventDefault();
+        e.stopPropagation();
+        resizing = true;
+        activePointerId = e.pointerId;
+        lastResizedWidth = clampSyncWidth(getConfig().general.panelSyncWidth);
+        document.body.classList.add('hm-sync-resizing');
+        dockResizerEl.classList.add('is-resizing');
+        try {
+          dockResizerEl.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+      });
+
+      dockResizerEl.addEventListener('pointermove', (e) => {
+        if (!resizing || e.pointerId !== activePointerId) return;
+        const side = getSyncSide();
+        const candidate = side === 'right' ? window.innerWidth - e.clientX : e.clientX;
+        const nextW = clampSyncWidth(candidate);
+        lastResizedWidth = nextW;
+        document.documentElement.style.setProperty('--hm-dock-w', `${nextW}px`);
+      });
+
+      const finishResize = (e) => {
+        if (!resizing || (activePointerId != null && e.pointerId !== activePointerId)) return;
+        resizing = false;
+        const pid = activePointerId;
+        activePointerId = null;
+        document.body.classList.remove('hm-sync-resizing');
+        dockResizerEl.classList.remove('is-resizing');
+        try {
+          if (pid != null && dockResizerEl.hasPointerCapture?.(pid)) {
+            dockResizerEl.releasePointerCapture(pid);
+          }
+        } catch {
+          // ignore
+        }
+        const cfg = getConfig();
+        cfg.general.panelSyncWidth = clampSyncWidth(lastResizedWidth);
+        saveConfig('display');
+      };
+
+      dockResizerEl.addEventListener('pointerup', finishResize);
+      dockResizerEl.addEventListener('pointercancel', finishResize);
+      dockResizerEl.addEventListener('dblclick', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const cfg = getConfig();
+        cfg.general.panelSyncWidth = SYNC_DEFAULT_DOCK_WIDTH;
+        saveConfig('display');
+        applyPanelLayoutMode();
+        showToast(`分屏宽度已恢复默认（${SYNC_DEFAULT_DOCK_WIDTH}px）`);
+      });
+    }
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', () => {
+        if (backdrop.classList.contains('is-open')) {
+          applyPanelLayoutMode({ closeDropdownOnSwitch: true });
+        }
+      });
+    }
   }
 
   function renderNav() {
@@ -933,10 +1201,30 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         })}
       </section>
 
-      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.showFab ? `悬浮球 ${Number(g.fabSize) || 46}px · ${Math.round((g.fabOpacity ?? 0.9) * 100)}%` : '悬浮球已关'}">
+      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.panelSyncMode ? `同步分屏(${g.panelSyncSide === 'right' ? '右' : '左'}) · ` : ''}${g.showFab ? `悬浮球 ${Number(g.fabSize) || 46}px · ${Math.round((g.fabOpacity ?? 0.9) * 100)}%` : '悬浮球已关'}">
         <div class="hm-section-head">
-          <h3 class="hm-section-title">快捷入口</h3>
+          <h3 class="hm-section-title">面板显示与快捷入口</h3>
         </div>
+        ${renderToggleHtml({
+          id: 'hm-g-syncMode',
+          title: '电脑端同步分屏模式（双栏操作）',
+          desc: '宽屏电脑（窗口宽度 ≥ 860px）上将绘梦停靠在左/右侧形成双栏，可一边在聊天区看图、重画或打字，一边实时调整画风与预设；手机端仍自动使用常规全屏窗口',
+          checked: Boolean(g.panelSyncMode),
+        })}
+        ${
+          g.panelSyncMode
+            ? `
+          <div class="hm-field" style="margin-top:6px;">
+            <span class="hm-label">分屏停靠方向</span>
+            <div class="hm-seg" id="hm-g-syncSide">
+              <button type="button" class="hm-seg-btn${g.panelSyncSide !== 'right' ? ' is-active' : ''}" data-side="left">左侧停靠</button>
+              <button type="button" class="hm-seg-btn${g.panelSyncSide === 'right' ? ' is-active' : ''}" data-side="right">右侧停靠</button>
+            </div>
+            <div class="hm-hint">也可以直接在面板右上角一键切换分屏 / 停靠侧，并拖动内侧边缘调整分屏宽度（双击恢复默认）。</div>
+          </div>
+        `
+            : ''
+        }
         ${renderToggleHtml({
           id: 'hm-g-fab',
           title: '显示悬浮球',
@@ -1068,6 +1356,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-g-dblRegen').addEventListener('change', (e) => {
       cfg.general.dblClickRegen = e.target.checked;
       saveConfig('display');
+    });
+
+    contentEl.querySelector('#hm-g-syncMode')?.addEventListener('change', (e) => {
+      setSyncMode(e.target.checked);
+    });
+
+    contentEl.querySelectorAll('#hm-g-syncSide .hm-seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextSide = btn.dataset.side === 'right' ? 'right' : 'left';
+        if (cfg.general.panelSyncSide === nextSide) return;
+        cfg.general.panelSyncSide = nextSide;
+        saveConfig('display');
+        applyPanelLayoutMode();
+        renderGeneralPage();
+        showToast(nextSide === 'right' ? '同步分屏已切至右侧停靠' : '同步分屏已切至左侧停靠');
+      });
     });
 
     contentEl.querySelector('#hm-g-fab').addEventListener('change', (e) => {
@@ -3284,7 +3588,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     backdrop.classList.add('is-open');
     if (!embedded) {
       document.body.classList.add('hm-panel-open');
-      shieldOverlayElement(backdrop, { autoFocus: true });
+      const isDocked = applyPanelLayoutMode();
+      shieldOverlayElement(backdrop, { autoFocus: !isDocked });
     }
     renderNav();
     renderActivePage();
@@ -3299,8 +3604,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       openGuardTimer = null;
     }
     backdrop.classList.remove('is-opening-guard');
-    backdrop.classList.remove('is-open');
+    backdrop.classList.remove('is-open', 'is-sync-docked', 'is-sync-left', 'is-sync-right');
     document.body.classList.remove('hm-panel-open');
+    clearSyncBodyClasses();
+    updateHeaderSyncButtons(false, getSyncSide());
   }
 
   function togglePanel() {
@@ -3321,6 +3628,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     openPanel,
     closePanel,
     togglePanel,
+    toggleSyncMode,
+    setSyncMode,
     openLightbox,
     showToast,
     refreshActivePage: renderActivePage,

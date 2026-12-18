@@ -107,13 +107,14 @@ export function getTopOpenHuimengOverlay() {
     return { kind: 'pop', el: popEl };
   }
 
-  // 5. 绘梦 6 页主面板（排除本地预览台内嵌模式 is-embedded）(z-index: 99985)
+  // 5. 绘梦 6 页主面板（排除本地预览台内嵌模式 is-embedded 与电脑端同步分屏停靠模式 is-sync-docked）(z-index: 99985)
   const panelEl = document.getElementById('huimeng-root');
   if (
     panelEl &&
     panelEl.isConnected &&
     panelEl.classList.contains('is-open') &&
-    !panelEl.classList.contains('is-embedded')
+    !panelEl.classList.contains('is-embedded') &&
+    !panelEl.classList.contains('is-sync-docked')
   ) {
     return { kind: 'panel', el: panelEl };
   }
