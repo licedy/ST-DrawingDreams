@@ -29,9 +29,23 @@ export const IDB_STORE = 'tupianhuancun';
 export const IDB_METADATA_KEY = 'tupianshuju';
 export const GALLERY_INDEX_MANIFEST = 'gallery_index';
 export const DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER = 'drawing_dreams_gallery';
+export const DRAWING_DREAMS_AUDIT_FOLDER = 'drawing_dreams_audit';
 export const LEGACY_HUIMENG_GALLERY_FALLBACK_FOLDER = 'huimeng_gallery';
 // 保留旧常量名导出兼容别名，防止任何外部模块引用报错
 export const HUIMENG_GALLERY_FALLBACK_FOLDER = DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
+
+/**
+ * 判断图库条目是否属于「画风体检 / 诊断对比」专区（与正常聊天插图严格隔离）
+ */
+export function isAuditGalleryItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (item.genParams?.category === 'audit' || item.genParams?.isAuditTest === true) return true;
+  if (String(item.rawTag || '').startsWith('audit_test::')) return true;
+  if (String(item.genParams?.rawTag || '').startsWith('audit_test::')) return true;
+  const p = String(item.path || '').toLowerCase();
+  if (p && p.includes(`/${DRAWING_DREAMS_AUDIT_FOLDER}/`)) return true;
+  return false;
+}
 
 let dbInstance = null;
 let dbOpenPromise = null;
@@ -1563,17 +1577,24 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
   }
 
   const ctxForChar = getStContext();
-  const curCharName = ctxForChar.currentCharacterName ? ctxForChar.currentCharacterName() : '';
+  const isAuditItem =
+    genParams?.category === 'audit' ||
+    genParams?.isAuditTest === true ||
+    String(rawTag || '').startsWith('audit_test::');
+  const curCharName = isAuditItem ? '' : ctxForChar.currentCharacterName ? ctxForChar.currentCharacterName() : '';
   const enrichedGenParams = {
     ...(genParams || {}),
     rawTag,
-    characterName: genParams?.characterName || curCharName || '',
+    ...(isAuditItem ? { category: 'audit', isAuditTest: true } : {}),
+    characterName: isAuditItem ? '' : genParams?.characterName || curCharName || '',
   };
 
-  // 若用户选择「存到酒馆服务端」：写入 user/images/<角色名或drawing_dreams_gallery>/ + 外置 gallery_index（零 settings.json 膨胀）
+  // 若用户选择「存到酒馆服务端」：正常图写入 user/images/<角色名或drawing_dreams_gallery>/，诊断对比图独立写入 drawing_dreams_audit/
   if (cfg.storage.target === 'server') {
     try {
-      const folder = curCharName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
+      const folder = isAuditItem
+        ? DRAWING_DREAMS_AUDIT_FOLDER
+        : curCharName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
       const mainUp = await uploadServerFile({
         base64: base64Body,
         format,
@@ -1990,7 +2011,9 @@ export async function restoreDeletedImages(undoRecords) {
       const entry = JSON.parse(JSON.stringify(rec.entry));
       const format = entry.format || 'png';
       const ts = entry.date || Date.now();
-      const folder = rec.charName || entry.genParams?.characterName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
+      const folder = isAuditGalleryItem(entry)
+        ? DRAWING_DREAMS_AUDIT_FOLDER
+        : rec.charName || entry.genParams?.characterName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
       try {
         const up = await uploadServerFile({
           base64: uint8ToBase64(rec.fullBytes),
@@ -2240,7 +2263,9 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
     const format =
       img.format ||
       (detectedMime.includes('jpeg') ? 'jpeg' : detectedMime.includes('webp') ? 'webp' : 'png');
-    const folder = img.genParams?.characterName || fallbackChar;
+    const folder = isAuditGalleryItem(img)
+      ? DRAWING_DREAMS_AUDIT_FOLDER
+      : img.genParams?.characterName || fallbackChar;
     const ts = img.date || Date.now();
 
     try {
@@ -2451,7 +2476,7 @@ export function filterItemsByCurrentCharacter(items) {
   const encodedChar = charName ? encodeURIComponent(charName).toLowerCase() : '';
 
   return items.filter((item) => {
-    if (!item) return false;
+    if (!item || isAuditGalleryItem(item)) return false;
     if (item.md5 && chatMd5s.has(item.md5)) return true;
     if (lowerChar) {
       const savedChar = String(item.genParams?.characterName || '').trim().toLowerCase();

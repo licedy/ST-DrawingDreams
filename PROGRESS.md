@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.8`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.10`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,12 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.10` 诊断对比图自动归档至图库独立「诊断对比」专区 + 修复看图器被诊断弹窗遮挡的层级顺序**：
+  - `core/storage.js` 新增 `isAuditGalleryItem` 与独立服务端目录 `drawing_dreams_audit`，`core/novelai.js` `generateTestPreviewWithNovelAI` 生成诊断图后自动写入 `category: 'audit'` 缓存且不触碰画风自动预览；`ui/panel.js` 图库页将正常插图与诊断对比图严格分流，新增独立「诊断对比」分区标签。
+  - 提升 `style.css` 中 `.hm-viewer-backdrop` 层级至 `99998`（高于 `.hm-modal-backdrop` `99996`），并在 `ui/presetAuditModal.js` 与 `ui/imageViewerModal.js` 支持从诊断页直接全屏放大并按 `←/→` 秒切左右对比图，关闭看图器无缝返回诊断弹窗。
+- **`v0.4.9` 修复高度相似对无法展开 + 默认每轮随机同种子 + 仅改正面/仅改负面/都修改对比切换**：
+  - 修复 `ui/presetAuditModal.js` 中 `data-sim-key` 含 `\u0000` 被浏览器 HTML5 解析器替换为 `\uFFFD` 导致相似对无法展开的问题，改用 `encodeURIComponent` 安全键。
+  - 将对比试画种子默认设为自动随机（每轮「同种子双图对比」自动生成新种子并让左右共享，填数字才固定），并在对比区新增「正负都改 / 只改正面 / 只改负面」范围切换（保存时亦按所选范围精确写入）。
 - **`v0.4.8` 思考模型空回复修复 + 正/负面全量体检与左右异色对比/同种子试画工作台 + 顶部按需保存条**：
   - 修复思考模型在 AI 诊断中因 2000+ 思考 Token 耗尽 `max_tokens` 导致的空回复问题（`core/assistant.js` 过滤 reasoning/thought 块并给出明确超限提示，`core/presetAuditor.js` 自动预留 `≥ 8192` Token 额度并剥离 `<think>` 标签）。
   - 升级 `core/presetAuditor.js` 新增正面误贴负面词、负面误排性别/画质词、中文字符、连写年份与正+负联合相似度检测，新增 `computeTagDiff` 与 `core/novelai.js` 纯内存不写图库的 `generateTestPreviewWithNovelAI`；将 `ui/presetAuditModal.js` 升级为宽屏左右异色高亮对比 + 自定义试画词同种子双图对比工作台，支持看图直接决定去留或保存。

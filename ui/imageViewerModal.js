@@ -173,8 +173,8 @@ export async function openImageViewerModal({
   let items = isGalleryBrowse
     ? galleryList.map((gEntry, i) => ({
         entry: gEntry,
-        src: i === galleryIndex ? src || '' : '',
-        thumbSrc: i === galleryIndex ? src || '' : '',
+        src: i === galleryIndex ? src || gEntry?._directSrc || '' : gEntry?._directSrc || '',
+        thumbSrc: i === galleryIndex ? src || gEntry?._directSrc || '' : gEntry?._directSrc || '',
         _pngMeta: null,
         _pngMetaTried: false,
       }))
@@ -188,7 +188,7 @@ export async function openImageViewerModal({
         },
       ];
   let currentIndex = isGalleryBrowse ? Math.max(0, Math.min(galleryIndex, items.length - 1)) : 0;
-  let effectiveRawTag = rawTag || entry?.genParams?.rawTag || entry?.rawTag || '';
+  let effectiveRawTag = rawTag || entry?.genParams?.displayPrompt || entry?.genParams?.rawTag || entry?.rawTag || '';
 
   // 视图状态
   let isLandscape = false;
@@ -417,7 +417,7 @@ export async function openImageViewerModal({
     if (gp.charRefCount > 0) refParts.push(`人物参考 ×${gp.charRefCount}`);
     if (gp.inpaint) refParts.push(`局部重绘（幅度 ${gp.strength ?? ''}）`);
 
-    const rawPrompt = gp.rawTag || ent.rawTag || effectiveRawTag || '';
+    const rawPrompt = gp.displayPrompt || gp.rawTag || ent.rawTag || effectiveRawTag || '';
     const finalPrompt = gp.resolvedPrompt || gp.prompt || pm.resolvedPrompt || rawPrompt || '无记录';
     const negPrompt = gp.negativePrompt || gp.uc || pm.negativePrompt || '';
 
@@ -442,6 +442,7 @@ export async function openImageViewerModal({
         <div><span class="hm-vp-k">采样器</span><span class="hm-vp-v">${escapeHtml(samplerVal || '未记录')}</span></div>
         <div><span class="hm-vp-k">噪点表</span><span class="hm-vp-v">${escapeHtml(noiseVal || '未记录')}</span></div>
         ${styleVal ? `<div><span class="hm-vp-k">画风预设</span><span class="hm-vp-v">${escapeHtml(styleVal)}</span></div>` : ''}
+        ${gp.auditLabel ? `<div><span class="hm-vp-k">诊断对比</span><span class="hm-vp-v">${escapeHtml(gp.auditLabel)}</span></div>` : ''}
         ${vibeNames.length > 0 ? `<div style="grid-column:1 / -1;"><span class="hm-vp-k">Vibe 参考</span><span class="hm-vp-v">${escapeHtml(vibeNames.join('、'))}</span></div>` : ''}
         ${refParts.length > 0 ? `<div><span class="hm-vp-k">附加参考</span><span class="hm-vp-v">${escapeHtml(refParts.join(' · '))}</span></div>` : ''}
         <div><span class="hm-vp-k">来源</span><span class="hm-vp-v">${escapeHtml(formatSourceLabel(ent.source))}${ent.size ? ` · ${escapeHtml(formatBytes(ent.size))}` : ''}</span></div>
@@ -449,7 +450,7 @@ export async function openImageViewerModal({
       </div>
       ${
         rawPrompt && rawPrompt !== finalPrompt
-          ? `<div class="hm-vp-block"><div class="hm-vp-label">原始 Tag</div><div class="hm-vp-code">${escapeHtml(rawPrompt)}</div></div>`
+          ? `<div class="hm-vp-block"><div class="hm-vp-label">${gp.isAuditTest ? '体检测试词' : '原始 Tag'}</div><div class="hm-vp-code">${escapeHtml(rawPrompt)}</div></div>`
           : ''
       }
       <div class="hm-vp-block">
@@ -567,7 +568,8 @@ export async function openImageViewerModal({
     const canDelete = Boolean(cur.entry && cur.entry.md5 && cur.entry.source !== 'legacy-server');
     deleteBtn.style.display = canDelete ? '' : 'none';
 
-    counterEl.textContent = `${currentIndex + 1} / ${items.length}`;
+    const auditTag = cur.entry?.genParams?.auditLabel ? ` · ${cur.entry.genParams.auditLabel}` : '';
+    counterEl.textContent = `${currentIndex + 1} / ${items.length}${auditTag}`;
     const showNav = items.length > 1;
     prevBtn.style.display = showNav ? 'inline-flex' : 'none';
     nextBtn.style.display = showNav ? 'inline-flex' : 'none';

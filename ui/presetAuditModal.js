@@ -50,6 +50,10 @@ function makeSessionSeed() {
   return Math.floor(Math.random() * 899999999) + 100000000;
 }
 
+function makeSimPairKey(a, b) {
+  return `sim::${encodeURIComponent(String(a || ''))}|${encodeURIComponent(String(b || ''))}`;
+}
+
 const SYMPTOM_CHIPS = [
   {
     label: '性别/人数不对',
@@ -147,16 +151,47 @@ export function openPresetAuditModal({
   let pendingDeleteName = '';
   let pendingPairDeleteKey = ''; // `${pairKey}::${targetName}`
 
-  // 对比试画台状态（自定义测试词持久保存；固定种子默认每轮随一个 9 位数，左右出图严格同种子）
+  // 对比试画台状态（自定义测试词持久保存；lockedSeed=0 表示默认每次双图对比自动随机一个新种子，左右严格同种子）
   let testPromptText = String(cfg.styles?.auditTestPrompt || DEFAULT_TEST_PROMPT);
-  let testSeed = makeSessionSeed();
+  let lockedSeed = 0;
 
-  // 展开状态与内存草稿 / 试画图缓存（仅在当前弹窗会话内存保存，绝不污染聊天图库）
+  // 展开状态与内存草稿 / 试画图缓存（对比试画图同时归档至图库独立「诊断对比」专区，不混入正常插图）
   const expandedSimKeys = new Set();
   const dismissedSimKeys = new Set();
   const expandedIssueNames = new Set();
   const issueEditDrafts = new Map(); // styleName -> { fixedPrompt, fixedPromptEnd, negativePrompt }
   const testImgCache = new Map(); // compareKey -> { left: {...}, right: {...} }
+  const abScopeMap = new Map(); // compareKey -> 'both' | 'pos_only' | 'neg_only'
+
+  const getAbScope = (key) => abScopeMap.get(key) || 'both';
+
+  const getScopeLabel = (scope, isSim = false) => {
+    if (scope === 'pos_only') return isSim ? '仅比正面' : '只改正面';
+    if (scope === 'neg_only') return isSim ? '仅比负面' : '只改负面';
+    return isSim ? '正负全比' : '正负都改';
+  };
+
+  const buildScopedRightPreset = (leftPreset, rightPreset, scope) => {
+    const l = leftPreset || {};
+    const r = rightPreset || {};
+    if (scope === 'pos_only') {
+      return {
+        ...r,
+        fixedPrompt: String(r.fixedPrompt || ''),
+        fixedPromptEnd: String(r.fixedPromptEnd || ''),
+        negativePrompt: String(l.negativePrompt || ''),
+      };
+    }
+    if (scope === 'neg_only') {
+      return {
+        ...r,
+        fixedPrompt: String(l.fixedPrompt || ''),
+        fixedPromptEnd: String(l.fixedPromptEnd || ''),
+        negativePrompt: String(r.negativePrompt || ''),
+      };
+    }
+    return { ...r };
+  };
 
   const getOrInitSlot = (key) => {
     if (!testImgCache.has(key)) {
@@ -206,14 +241,15 @@ export function openPresetAuditModal({
     return true;
   };
 
-  const renderAbTestImageSection = (compareKey, leftLabel, rightLabel) => {
+  const renderAbTestImageSection = (compareKey, leftLabel, rightLabel, { isSim = false } = {}) => {
     const slot = getOrInitSlot(compareKey);
+    const scope = getAbScope(compareKey);
     const renderImgBox = (side, label) => {
       const st = slot[side] || {};
       if (st.loading) {
         return `
           <div class="hm-ab-img-box is-loading">
-            <div class="hm-ab-img-status">正在使用种子 ${escapeHtml(st.seed || testSeed)} 生图中...</div>
+            <div class="hm-ab-img-status">正在使用种子 ${escapeHtml(st.seed || '随机')} 生图中...</div>
           </div>`;
       }
       if (st.error) {
@@ -223,10 +259,11 @@ export function openPresetAuditModal({
           </div>`;
       }
       if (st.dataUrl) {
+        const scopeTag = side === 'right' && st.scopeLabel ? `（${st.scopeLabel}）` : '';
         return `
           <div class="hm-ab-img-box has-img">
-            <img src="${escapeHtml(st.dataUrl)}" alt="${escapeHtml(label)}" class="hm-ab-img-preview" data-ab-zoom="${escapeHtml(compareKey)}" data-side="${side}" title="点击查看大图" />
-            <div class="hm-ab-img-meta">${escapeHtml(label)} · ${st.durationSec}s · 种子 ${st.seed}</div>
+            <img src="${escapeHtml(st.dataUrl)}" alt="${escapeHtml(`${label}${scopeTag}`)}" class="hm-ab-img-preview" data-ab-zoom="${escapeHtml(compareKey)}" data-side="${side}" title="点击查看大图" />
+            <div class="hm-ab-img-meta">${escapeHtml(label)}${escapeHtml(scopeTag)} · ${st.durationSec}s · 种子 ${st.seed}</div>
           </div>`;
       }
       return `
@@ -236,10 +273,34 @@ export function openPresetAuditModal({
     };
 
     const busy = Boolean(slot.left?.loading || slot.right?.loading);
+    const seedHint = lockedSeed > 0 ? `固定种子 ${lockedSeed}` : '每轮自动随机同种子';
+    const scopeOpts = isSim
+      ? [
+          { id: 'both', label: '正负全比' },
+          { id: 'pos_only', label: '仅比正面' },
+          { id: 'neg_only', label: '仅比负面' },
+        ]
+      : [
+          { id: 'both', label: '正负都改' },
+          { id: 'pos_only', label: '只改正面' },
+          { id: 'neg_only', label: '只改负面' },
+        ];
+
     return `
       <div class="hm-ab-test-zone">
         <div class="hm-ab-test-actions">
-          <span class="hm-hint" style="margin:0;">实时试画对比（同种子 ${escapeHtml(testSeed)} · 不入图库缓存）：</span>
+          <div class="hm-ab-scope-row">
+            <span class="hm-hint" style="margin:0;">对比范围：</span>
+            <div class="hm-ab-scope-seg" role="group" aria-label="对比范围">
+              ${scopeOpts
+                .map(
+                  (opt) =>
+                    `<button type="button" class="hm-ab-scope-btn${scope === opt.id ? ' is-active' : ''}" data-ab-key="${escapeHtml(compareKey)}" data-scope="${opt.id}" ${busy ? 'disabled' : ''}>${opt.label}</button>`
+                )
+                .join('')}
+            </div>
+            <span class="hm-hint" style="margin:0;">· ${escapeHtml(seedHint)}</span>
+          </div>
           <div class="hm-btn-group">
             <button type="button" class="hm-btn hm-btn-xs hm-ab-gen-btn" data-ab-key="${escapeHtml(compareKey)}" data-side="left" ${busy ? 'disabled' : ''}>左侧试画</button>
             <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-ab-gen-btn" data-ab-key="${escapeHtml(compareKey)}" data-side="both" ${busy ? 'disabled' : ''}>同种子双图对比</button>
@@ -282,18 +343,22 @@ export function openPresetAuditModal({
     // 当前页所有可触发试画的 A/B 预设映射表（key -> { leftName, leftPreset, rightName, rightPreset }）
     const compareTargetMap = new Map();
 
-    // 顶部共享试画测试词 + 固定种子条
+    // 顶部共享试画测试词 + 种子条（默认留空自动随机，填数字才固定）
     const testWorkbenchBarHtml = `
       <div class="hm-pa-testbar">
         <div class="hm-pa-testbar-prompt">
-          <label class="hm-pa-testbar-lbl" for="hm-pa-test-prompt">体检试画提示词（自定义测试主体，对比左右效果，不写入图库）</label>
+          <label class="hm-pa-testbar-lbl" for="hm-pa-test-prompt">体检试画提示词（对比图自动存至图库「诊断对比」专区，不与正常插图混在一起）</label>
           <input type="text" class="hm-input" id="hm-pa-test-prompt" value="${escapeHtml(testPromptText)}" placeholder="输入用于测试画风的英文 Tag，例如：1girl, 1boy, upper body, indoor, soft sunlight" />
         </div>
         <div class="hm-pa-testbar-seed">
-          <label class="hm-pa-testbar-lbl" for="hm-pa-test-seed">对比固定种子</label>
+          <label class="hm-pa-testbar-lbl" for="hm-pa-test-seed">对比种子（留空=每轮自动随机）</label>
           <div class="hm-input-row" style="gap:5px;">
-            <input type="number" class="hm-input" id="hm-pa-test-seed" value="${escapeHtml(testSeed)}" min="1" max="4294967295" style="width:128px;" />
-            <button type="button" class="hm-btn hm-btn-sm" id="hm-pa-rand-seed" title="随机换一个新种子">换种子</button>
+            <input type="number" class="hm-input" id="hm-pa-test-seed" value="${lockedSeed > 0 ? escapeHtml(lockedSeed) : ''}" min="0" max="4294967295" placeholder="自动随机" style="width:128px;" />
+            ${
+              lockedSeed > 0
+                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-pa-clear-seed" title="恢复为每次双图对比自动随机新种子">恢复随机</button>`
+                : ''
+            }
           </div>
         </div>
       </div>
@@ -301,7 +366,7 @@ export function openPresetAuditModal({
 
     const scanBodyHtml = (() => {
       const visibleSimPairs = report.similarPairs.filter((pair) => {
-        const k = `sim::${pair.a}\u0000${pair.b}`;
+        const k = makeSimPairKey(pair.a, pair.b);
         return !dismissedSimKeys.has(k);
       });
 
@@ -409,7 +474,7 @@ export function openPresetAuditModal({
               <div class="hm-audit-list">
                 ${visibleSimPairs
                   .map((pair) => {
-                    const pairKey = `sim::${pair.a}\u0000${pair.b}`;
+                    const pairKey = makeSimPairKey(pair.a, pair.b);
                     const isExpanded = expandedSimKeys.has(pairKey);
                     const pA = presets[pair.a] || {};
                     const pB = presets[pair.b] || {};
@@ -418,6 +483,7 @@ export function openPresetAuditModal({
                       leftPreset: pA,
                       rightName: pair.b,
                       rightPreset: pB,
+                      isSim: true,
                     });
                     const confirmDelB = pendingPairDeleteKey === `${pairKey}::${pair.b}`;
                     const confirmDelA = pendingPairDeleteKey === `${pairKey}::${pair.a}`;
@@ -451,7 +517,7 @@ export function openPresetAuditModal({
                                  ${renderFieldDiffBlock('前置画风词', pA.fixedPrompt, pB.fixedPrompt, pair.a, pair.b)}
                                  ${renderFieldDiffBlock('后置补充词', pA.fixedPromptEnd, pB.fixedPromptEnd, pair.a, pair.b)}
                                  ${renderFieldDiffBlock('负面提示词', pA.negativePrompt, pB.negativePrompt, pair.a, pair.b)}
-                                 ${renderAbTestImageSection(pairKey, pair.a, pair.b)}
+                                 ${renderAbTestImageSection(pairKey, pair.a, pair.b, { isSim: true })}
                                  <div class="hm-ab-decision-bar">
                                    <span class="hm-hint" style="margin:0;">看完对比直接决定：</span>
                                    <div class="hm-btn-group">
@@ -573,7 +639,13 @@ export function openPresetAuditModal({
                                    <span class="hm-hint" style="margin:0;">确认出图效果后再决定：</span>
                                    <div class="hm-btn-group">
                                      <button type="button" class="hm-btn hm-btn-xs hm-issue-keep-orig" data-sname="${escapeHtml(it.name)}">保留原版</button>
-                                     <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-issue-apply-right" data-sname="${escapeHtml(it.name)}">采用右侧版本并保存</button>
+                                     <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-issue-apply-right" data-sname="${escapeHtml(it.name)}" data-ab-key="${escapeHtml(issueKey)}">${
+                                       getAbScope(issueKey) === 'pos_only'
+                                         ? '仅保存正面修改'
+                                         : getAbScope(issueKey) === 'neg_only'
+                                           ? '仅保存负面修改'
+                                           : '采用右侧全部并保存'
+                                     }</button>
                                    </div>
                                  </div>
                                </div>`
@@ -762,8 +834,14 @@ export function openPresetAuditModal({
                 <div class="hm-ab-decision-bar">
                   <span class="hm-hint" style="margin:0;">确认对比效果后再决定：</span>
                   <div class="hm-btn-group">
-                    <button type="button" class="hm-btn hm-btn-sm" id="hm-pa-ai-apply-draft">填入草稿微调</button>
-                    <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-pa-ai-apply-save">采用 AI 版并保存</button>
+                    <button type="button" class="hm-btn hm-btn-sm" id="hm-pa-ai-apply-draft" data-ab-key="${escapeHtml(aiCompareKey)}">填入草稿微调</button>
+                    <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-pa-ai-apply-save" data-ab-key="${escapeHtml(aiCompareKey)}">${
+                      getAbScope(aiCompareKey) === 'pos_only'
+                        ? '仅采用 AI 正面并保存'
+                        : getAbScope(aiCompareKey) === 'neg_only'
+                          ? '仅采用 AI 负面并保存'
+                          : '采用 AI 全部并保存'
+                    }</button>
                   </div>
                 </div>
               </div>`
@@ -819,18 +897,30 @@ export function openPresetAuditModal({
       </div>
     `;
 
-    // 顶部测试提示词 & 固定种子事件
+    // 顶部测试提示词 & 种子事件（留空/0 = 每次双图对比自动随机新种子）
     modal.querySelector('#hm-pa-test-prompt')?.addEventListener('input', (e) => {
       persistTestPrompt(e.target.value);
     });
     modal.querySelector('#hm-pa-test-seed')?.addEventListener('change', (e) => {
-      const n = Math.floor(Number(e.target.value));
-      testSeed = Number.isFinite(n) && n > 0 ? Math.min(4294967295, n) : makeSessionSeed();
+      const raw = String(e.target.value || '').trim();
+      const n = Math.floor(Number(raw));
+      lockedSeed = raw && Number.isFinite(n) && n > 0 ? Math.min(4294967295, n) : 0;
       renderInner();
     });
-    modal.querySelector('#hm-pa-rand-seed')?.addEventListener('click', () => {
-      testSeed = makeSessionSeed();
+    modal.querySelector('#hm-pa-clear-seed')?.addEventListener('click', () => {
+      lockedSeed = 0;
       renderInner();
+    });
+
+    // 对比范围切换（正负都改 / 只改正面 / 只改负面）
+    modal.querySelectorAll('.hm-ab-scope-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.abKey;
+        const scope = btn.dataset.scope;
+        if (!key || !scope) return;
+        abScopeMap.set(key, scope);
+        renderInner();
+      });
     });
 
     // 切页签
@@ -853,25 +943,37 @@ export function openPresetAuditModal({
       });
     });
 
-    // 实时 A/B 试画触发（单侧或同种子双图）
-    const runSingleSideGen = async (key, side, target) => {
+    // 实时 A/B 试画触发（支持每轮自动随机同种子 & 按所选对比范围只改正面/只改负面/正负都改，自动归档至图库「诊断对比」专区）
+    const runSingleSideGen = async (key, side, target, useSeed) => {
       const slot = getOrInitSlot(key);
-      const useSeed = testSeed;
-      const presetObj = side === 'left' ? target.leftPreset : target.rightPreset;
+      const scope = getAbScope(key);
+      const scopeLabel = getScopeLabel(scope, Boolean(target.isSim));
+      const presetObj =
+        side === 'left'
+          ? target.leftPreset
+          : buildScopedRightPreset(target.leftPreset, target.rightPreset, scope);
       const styleLabel = side === 'left' ? target.leftName : target.rightName;
-      slot[side] = { loading: true, seed: useSeed };
+      const auditLabel = side === 'right' ? `${styleLabel}（${scopeLabel}）` : styleLabel;
+      slot[side] = { loading: true, seed: useSeed, scopeLabel, auditLabel, styleLabel };
       if (modal.isConnected) renderInner();
       try {
         const res = await generateTestPreviewWithNovelAI(testPromptText, {
           styleName: styleLabel,
           stylePresetOverride: presetObj,
           seed: useSeed,
+          auditLabel,
         });
         slot[side] = {
           loading: false,
           dataUrl: res.dataUrl,
           durationSec: res.durationSec,
           seed: res.seed,
+          scopeLabel,
+          auditLabel,
+          styleLabel,
+          entry: res.savedEntry || null,
+          md5: res.md5 || '',
+          genParams: res.genParams || null,
           error: '',
         };
       } catch (err) {
@@ -880,6 +982,9 @@ export function openPresetAuditModal({
           dataUrl: '',
           error: err?.message || '试画失败',
           seed: useSeed,
+          scopeLabel,
+          auditLabel,
+          styleLabel,
         };
         showToast(slot[side].error, 'error');
       } finally {
@@ -898,26 +1003,74 @@ export function openPresetAuditModal({
           modal.querySelector('#hm-pa-test-prompt')?.focus();
           return;
         }
+        const slot = getOrInitSlot(key);
         if (side === 'both') {
-          await runSingleSideGen(key, 'left', target);
+          // 默认每轮自动随机一个新种子，左右两张严格共享该种子
+          const roundSeed = lockedSeed > 0 ? lockedSeed : makeSessionSeed();
+          await runSingleSideGen(key, 'left', target, roundSeed);
           if (modal.isConnected) {
-            await runSingleSideGen(key, 'right', target);
+            await runSingleSideGen(key, 'right', target, roundSeed);
           }
         } else if (side === 'left' || side === 'right') {
-          await runSingleSideGen(key, side, target);
+          const otherSide = side === 'left' ? 'right' : 'left';
+          const otherSeed = Number(slot[otherSide]?.seed) || 0;
+          const selfSeed = Number(slot[side]?.seed) || 0;
+          // 未固定种子时：若另一侧已出图且本侧还没配对该种子，自动对齐另一侧种子方便配对对比；否则随机新种子
+          const singleSeed =
+            lockedSeed > 0
+              ? lockedSeed
+              : otherSeed > 0 && selfSeed !== otherSeed
+                ? otherSeed
+                : makeSessionSeed();
+          await runSingleSideGen(key, side, target, singleSeed);
         }
       });
     });
 
-    // 点击试画图放大看图
+    // 点击试画图放大看图（浮于诊断弹窗之上；左右两张都已生成时支持直接左右切图对比，关闭后无缝回到诊断页）
     modal.querySelectorAll('.hm-ab-img-preview').forEach((imgEl) => {
       imgEl.addEventListener('click', () => {
         const key = imgEl.dataset.abZoom;
         const side = imgEl.dataset.side;
-        const st = testImgCache.get(key)?.[side];
-        if (st?.dataUrl && typeof openLightbox === 'function') {
-          openLightbox({ src: st.dataUrl, rawTag: imgEl.alt || '体检对比试画' });
+        const slot = testImgCache.get(key);
+        const st = slot?.[side];
+        if (!st?.dataUrl || typeof openLightbox !== 'function') return;
+
+        const buildViewerEntry = (sObj, fallbackLabel) => ({
+          ...(sObj.entry || {}),
+          md5: sObj.md5 || sObj.entry?.md5 || '',
+          date: sObj.entry?.date || Date.now(),
+          genParams: sObj.entry?.genParams || sObj.genParams || {
+            category: 'audit',
+            isAuditTest: true,
+            auditLabel: sObj.auditLabel || fallbackLabel,
+            styleName: sObj.styleLabel || fallbackLabel,
+            displayPrompt: testPromptText,
+            seed: sObj.seed,
+          },
+          _directSrc: sObj.dataUrl,
+        });
+
+        const compareList = [];
+        let initialIdx = 0;
+        if (slot?.left?.dataUrl) {
+          if (side === 'left') initialIdx = compareList.length;
+          compareList.push(buildViewerEntry(slot.left, '左侧原版'));
         }
+        if (slot?.right?.dataUrl) {
+          if (side === 'right') initialIdx = compareList.length;
+          compareList.push(buildViewerEntry(slot.right, '右侧对比版'));
+        }
+
+        const currentEntry = compareList[initialIdx] || buildViewerEntry(st, imgEl.alt || '体检对比试画');
+        openLightbox({
+          src: st.dataUrl,
+          rawTag: currentEntry.genParams?.displayPrompt || imgEl.alt || '体检对比试画',
+          md5: currentEntry.md5 || '',
+          entry: currentEntry,
+          galleryList: compareList.length > 0 ? compareList : null,
+          galleryIndex: initialIdx,
+        });
       });
     });
 
@@ -1044,18 +1197,25 @@ export function openPresetAuditModal({
     modal.querySelectorAll('.hm-issue-apply-right').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sName = btn.dataset.sname;
+        const abKey = btn.dataset.abKey || `issue::${sName}`;
         const orig = curCfg.styles.presets[sName];
         if (!orig) return;
         const draft = getOrInitIssueDraft(sName, orig);
-        orig.fixedPrompt = draft.fixedPrompt;
-        orig.fixedPromptEnd = draft.fixedPromptEnd;
-        orig.negativePrompt = draft.negativePrompt;
+        const scope = getAbScope(abKey);
+        if (scope !== 'neg_only') {
+          orig.fixedPrompt = draft.fixedPrompt;
+          orig.fixedPromptEnd = draft.fixedPromptEnd;
+        }
+        if (scope !== 'pos_only') {
+          orig.negativePrompt = draft.negativePrompt;
+        }
         commitPresetSnapshot('style', sName, curCfg);
         issueEditDrafts.delete(sName);
         expandedIssueNames.delete(sName);
         onDataChanged?.();
         renderInner();
-        showToast(`已采用右侧版本并保存画风「${sName}」`, 'success');
+        const scopeTxt = scope === 'pos_only' ? '（仅正面）' : scope === 'neg_only' ? '（仅负面）' : '';
+        showToast(`已采用右侧版本${scopeTxt}并保存画风「${sName}」`, 'success');
       });
     });
 
@@ -1211,31 +1371,45 @@ export function openPresetAuditModal({
       });
     });
 
-    modal.querySelector('#hm-pa-ai-apply-draft')?.addEventListener('click', () => {
+    modal.querySelector('#hm-pa-ai-apply-draft')?.addEventListener('click', (e) => {
       if (!aiSingleResult || !curCfg.styles.presets[aiSingleResult.styleName]) return;
       const targetName = aiSingleResult.styleName;
+      const abKey = e.currentTarget.dataset.abKey || `ai::${targetName}`;
+      const scope = getAbScope(abKey);
       const p = curCfg.styles.presets[targetName];
-      p.fixedPrompt = aiSingleResult.fixedPrompt;
-      p.fixedPromptEnd = aiSingleResult.fixedPromptEnd;
-      p.negativePrompt = aiSingleResult.negativePrompt;
+      if (scope !== 'neg_only') {
+        p.fixedPrompt = aiSingleResult.fixedPrompt;
+        p.fixedPromptEnd = aiSingleResult.fixedPromptEnd;
+      }
+      if (scope !== 'pos_only') {
+        p.negativePrompt = aiSingleResult.negativePrompt;
+      }
       curCfg.styles.activePresetId = targetName;
       onAppliedToDraft?.(targetName);
       closeActiveDropdown();
       modal.remove();
-      showToast(`已将 AI 修复结果填入「${targetName}」草稿，可继续微调后保存`, 'success');
+      const scopeTxt = scope === 'pos_only' ? '（仅正面）' : scope === 'neg_only' ? '（仅负面）' : '';
+      showToast(`已将 AI 修复结果${scopeTxt}填入「${targetName}」草稿`, 'success');
     });
 
-    modal.querySelector('#hm-pa-ai-apply-save')?.addEventListener('click', () => {
+    modal.querySelector('#hm-pa-ai-apply-save')?.addEventListener('click', (e) => {
       if (!aiSingleResult || !curCfg.styles.presets[aiSingleResult.styleName]) return;
       const targetName = aiSingleResult.styleName;
+      const abKey = e.currentTarget.dataset.abKey || `ai::${targetName}`;
+      const scope = getAbScope(abKey);
       const p = curCfg.styles.presets[targetName];
-      p.fixedPrompt = aiSingleResult.fixedPrompt;
-      p.fixedPromptEnd = aiSingleResult.fixedPromptEnd;
-      p.negativePrompt = aiSingleResult.negativePrompt;
+      if (scope !== 'neg_only') {
+        p.fixedPrompt = aiSingleResult.fixedPrompt;
+        p.fixedPromptEnd = aiSingleResult.fixedPromptEnd;
+      }
+      if (scope !== 'pos_only') {
+        p.negativePrompt = aiSingleResult.negativePrompt;
+      }
       commitPresetSnapshot('style', targetName, curCfg);
       onDataChanged?.();
       renderInner();
-      showToast(`已采用 AI 修复版并保存画风「${targetName}」`, 'success');
+      const scopeTxt = scope === 'pos_only' ? '（仅正面）' : scope === 'neg_only' ? '（仅负面）' : '';
+      showToast(`已采用 AI 修复版${scopeTxt}并保存画风「${targetName}」`, 'success');
     });
 
     const aiAskInput = modal.querySelector('#hm-pa-ask-input');

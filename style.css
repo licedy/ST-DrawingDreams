@@ -2132,7 +2132,7 @@
 .hm-viewer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 99995;
+  z-index: 99998;
   background: rgba(8, 10, 14, 0.94);
   backdrop-filter: blur(8px);
   display: flex;
@@ -4515,6 +4515,47 @@ body.hm-sync-resizing * {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.hm-ab-scope-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hm-ab-scope-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  gap: 2px;
+}
+
+.hm-ab-scope-btn {
+  border: 0;
+  background: transparent;
+  color: var(--hm-text-soft);
+  font-size: 11px;
+  font-weight: 500;
+  font-family: inherit;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.hm-ab-scope-btn.is-active {
+  background: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-weight: 600;
+}
+
+.hm-ab-scope-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .hm-ab-img-box {

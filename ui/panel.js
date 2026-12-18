@@ -48,6 +48,7 @@ import {
   formatBytes,
   loadLegacyStegoStorage,
   filterItemsByCurrentCharacter,
+  isAuditGalleryItem,
   deleteCachedImageWithUndo,
   deleteCachedImagesBatch,
   restoreDeletedImages,
@@ -3064,8 +3065,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     const quickDelete = Boolean(cfg.storage?.quickDelete);
     const packClean = Boolean(cfg.storage?.packClean);
     const currentCharName = getStContext().currentCharacterName?.() || '';
-    const currentCharItems = filterItemsByCurrentCharacter(galleryItems);
-    let filteredItems = galleryFilter === 'current' ? [...currentCharItems] : [...galleryItems];
+    const normalGalleryItems = galleryItems.filter((it) => !isAuditGalleryItem(it));
+    const auditGalleryItems = galleryItems.filter((it) => isAuditGalleryItem(it));
+    const currentCharItems = filterItemsByCurrentCharacter(normalGalleryItems);
+    let filteredItems =
+      galleryFilter === 'audit'
+        ? [...auditGalleryItems]
+        : galleryFilter === 'current'
+          ? [...currentCharItems]
+          : [...normalGalleryItems];
 
     if (gallerySourceFilter !== 'all') {
       if (gallerySourceFilter === 'db') {
@@ -3079,6 +3087,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     if (q) {
       filteredItems = filteredItems.filter((it) => {
         const hay = [
+          it.genParams?.displayPrompt || '',
+          it.genParams?.auditLabel || '',
           it.rawTag || '',
           it.genParams?.styleName || '',
           it.genParams?.model || '',
@@ -3207,9 +3217,9 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       <section class="hm-section">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
-            全部插图（${totalFiltered} 张）
+            ${galleryFilter === 'audit' ? `诊断对比专区（${totalFiltered} 张）` : `全部插图（${totalFiltered} 张）`}
             ${renderHelpBtn(
-              '· 单击图片打开全图库预览控制台，左右翻页会按当前筛选顺序连续翻阅图库里的所有图片。\n· 勾选「删除免确认」后，卡片右上角会出现快捷删除 ×，且预览/批量删除均无需二次确认直接删。\n· 点击「多选管理」可批量勾选图片，一键打包下载为 .zip（可选保留原图元数据或去元数据纯净图）或批量删除。',
+              '· 单击图片打开全图库预览控制台，左右翻页会按当前筛选顺序连续翻阅当前分区内的所有图片。\n· 「全部图片 / 仅当前角色」仅展示正常聊天插图；在「画风预设体检」里生成的对比试画图会自动归入独立的「诊断对比」专区，互不混杂。\n· 勾选「删除免确认」后，卡片右上角会出现快捷删除 ×，且预览/批量删除均无需二次确认直接删。\n· 点击「多选管理」可批量勾选图片，一键打包下载为 .zip（可选保留原图元数据或去元数据纯净图）或批量删除。',
               '图库整理功能说明'
             )}
           </h3>
@@ -3224,10 +3234,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           </div>
         </div>
 
-        <!-- 范围筛选：全部 vs 仅当前角色 -->
+        <!-- 范围筛选：全部插图 vs 仅当前角色 vs 诊断对比专区 -->
         <div class="hm-seg" id="hm-gal-filter" style="margin-bottom:8px;">
-          <button type="button" class="hm-seg-btn${galleryFilter === 'all' ? ' is-active' : ''}" data-filter="all">全部图片（${galleryItems.length}）</button>
+          <button type="button" class="hm-seg-btn${galleryFilter === 'all' ? ' is-active' : ''}" data-filter="all">全部图片（${normalGalleryItems.length}）</button>
           <button type="button" class="hm-seg-btn${galleryFilter === 'current' ? ' is-active' : ''}" data-filter="current">仅当前角色${currentCharName ? `·${escapeHtml(currentCharName.slice(0, 6))}` : ''}（${currentCharItems.length}）</button>
+          <button type="button" class="hm-seg-btn${galleryFilter === 'audit' ? ' is-active' : ''}" data-filter="audit">诊断对比（${auditGalleryItems.length}）</button>
         </div>
 
         <!-- 搜索 + 来源 + 排序 -->
@@ -3294,9 +3305,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               ? `<div class="hm-empty">${
                   q
                     ? '没有找到匹配关键词的图片，换个关键词试试。'
-                    : galleryFilter === 'current'
-                      ? '当前角色聊天里还没有匹配到缓存图片。<br/>可以切换到「全部图片」查看所有角色的历史插图。'
-                      : '图库里还没有缓存图片。<br/>去聊天里生成一张，或点「刷新图库」读取已有缓存。'
+                    : galleryFilter === 'audit'
+                      ? '还没有诊断对比图。<br/>在「画风预设体检」里生成左右对比测试图后，会自动归档到这里，不与正常聊天插图混在一起。'
+                      : galleryFilter === 'current'
+                        ? '当前角色聊天里还没有匹配到缓存图片。<br/>可以切换到「全部图片」查看所有角色的历史插图。'
+                        : '图库里还没有缓存图片。<br/>去聊天里生成一张，或点「刷新图库」读取已有缓存。'
                 }</div>`
               : `${renderPagerHtml('top')}
                  <div class="hm-gallery-grid" id="hm-gal-grid"></div>
@@ -3583,7 +3596,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             <span class="hm-thumb-loading" style="font-size:11px;color:var(--hm-text-muted);">加载中...</span>
           </div>
           <div class="hm-thumb-meta">
-            <span class="hm-thumb-prompt">${escapeHtml(item.rawTag || item.md5.slice(0, 10))}</span>
+            <span class="hm-thumb-prompt">${escapeHtml(
+              isAuditGalleryItem(item)
+                ? `[${item.genParams?.auditLabel || item.genParams?.styleName || '诊断'}] ${item.genParams?.displayPrompt || ''}`.trim()
+                : item.rawTag || item.md5.slice(0, 10)
+            )}</span>
             <span>${formatTime(item.date).slice(0, 11)} · ${item.size ? formatBytes(item.size) : item.source === 'legacy-server' ? '旧版图' : '图'}</span>
           </div>
         `;

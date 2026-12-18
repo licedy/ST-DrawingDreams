@@ -1023,13 +1023,14 @@ export function generateImageWithNovelAI(
 }
 
 /**
- * 体检与 A/B 对比专用内存试画接口：
+ * 体检与 A/B 对比专用试画接口：
  * - 支持传入指定画风对象与固定种子（便于同种子左右对比效果）；
- * - 走同一条串行队列与当前画室模型/Vibe 设置，但不写入聊天图库缓存、不覆盖画风自动预览图，避免污染图库。
+ * - 走同一条串行队列与当前画室模型/Vibe 设置；
+ * - 自动保存至图库独立的「诊断对比」专区（category: 'audit'），绝不混入正常聊天图库、也不覆盖画风自动预览图。
  */
 export function generateTestPreviewWithNovelAI(
   testPrompt,
-  { styleName = '测试画风', stylePresetOverride = null, seed = null, onQueueWait } = {}
+  { styleName = '测试画风', stylePresetOverride = null, seed = null, auditLabel = '', onQueueWait } = {}
 ) {
   const cleanTag = normalizeTagForKey(testPrompt);
   if (!cleanTag) {
@@ -1065,6 +1066,8 @@ export function generateTestPreviewWithNovelAI(
 
     const runCore = async () => {
       let base64Image = '';
+      let appliedVibeNames = [];
+      let appliedVibeCount = 0;
       if (cfg.novelai.client === 'jiuguan') {
         if (cfg.novelai.siteMode === 'custom') {
           throw new Error('酒馆后端模式暂不支持自定义反代站点，请切到「浏览器直连」');
@@ -1085,6 +1088,12 @@ export function generateTestPreviewWithNovelAI(
       } else {
         const vibePayload = await resolveVibePayloadForModel(req.actualModel, cfg, req.stylePreset);
         if (vibePayload && vibePayload.count > 0) {
+          appliedVibeCount = vibePayload.count;
+          appliedVibeNames = Array.isArray(vibePayload.appliedLabels) && vibePayload.appliedLabels.length > 0
+            ? vibePayload.appliedLabels
+            : Array.isArray(vibePayload.appliedNames)
+              ? vibePayload.appliedNames
+              : [];
           const { count: _c, appliedNames: _a, appliedLabels: _l, skippedReasons: _s, ...vibeFields } = vibePayload;
           Object.assign(req.directBody.parameters, vibeFields);
         }
@@ -1124,9 +1133,49 @@ export function generateTestPreviewWithNovelAI(
         throw new Error('接口已返回但未能解析出有效图片');
       }
 
+      const dataUrl = `data:image/png;base64,${base64Image}`;
+      const durationSec = Number(((Date.now() - startTs) / 1000).toFixed(1));
+      const storageTag = `audit_test::${cleanTag}::${req.styleName}::${req.seed}::${Date.now()}`;
+      const genParams = {
+        engine: 'NovelAI',
+        category: 'audit',
+        isAuditTest: true,
+        auditLabel: String(auditLabel || req.styleName || '诊断对比'),
+        displayPrompt: cleanTag,
+        model: req.actualModel,
+        width: req.width,
+        height: req.height,
+        steps: req.steps,
+        scale: req.scale,
+        cfgRescale: req.cfgRescale,
+        sampler: req.sampler,
+        noiseSchedule: req.noiseSchedule,
+        seed: req.seed,
+        styleName: req.styleName,
+        ucpPreset: req.ucpPreset,
+        aqtEnabled: req.aqtEnabled,
+        vibeCount: appliedVibeCount,
+        vibeNames: appliedVibeNames,
+        resolvedPrompt: req.finalPrompt,
+        negativePrompt: req.negativePrompt,
+        rawTag: storageTag,
+        characterName: '',
+      };
+
+      let saved = null;
+      try {
+        saved = await saveImageToCache(storageTag, dataUrl, { genParams });
+      } catch (saveErr) {
+        console.warn('[绘梦] 诊断对比图写入图库专区失败（仍保留当次预览）:', saveErr);
+      }
+
       return {
-        dataUrl: `data:image/png;base64,${base64Image}`,
-        durationSec: Number(((Date.now() - startTs) / 1000).toFixed(1)),
+        dataUrl: saved?.src || dataUrl,
+        rawDataUrl: dataUrl,
+        savedEntry: saved?.entry ? { ...saved.entry, md5: saved.md5, rawTag: storageTag } : null,
+        md5: saved?.md5 || '',
+        genParams,
+        durationSec,
         seed: req.seed,
         width: req.width,
         height: req.height,
