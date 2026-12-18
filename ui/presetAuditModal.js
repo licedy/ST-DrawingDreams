@@ -23,6 +23,9 @@ import {
   getLatestGenLogForStyle,
   analyzeStylePresetWithAI,
   askPresetLibraryAssistantWithAI,
+  getLocalTagTranslation,
+  translateAuditTagsWithAI,
+  followUpStyleDiagnosisWithAI,
 } from '../core/presetAuditor.js';
 import { generateTestPreviewWithNovelAI } from '../core/novelai.js';
 import { getAssistantProvider, getActiveAssistantModel } from '../core/assistant.js';
@@ -73,10 +76,47 @@ const SYMPTOM_CHIPS = [
   },
 ];
 
+const FOLLOWUP_CHIPS = [
+  {
+    label: '画风变了/变丑了，查元凶并还原',
+    text: '看对比图，整理后右图的画风和左图原版明显不一样了，还变丑了。请结合两张图和删改清单告诉我到底是哪几个改动造成了这么大的变化，并在解决我原本问题的基础上尽可能维持左图原来的画风。',
+  },
+  {
+    label: '逐项解释哪几个改动影响最大',
+    text: '请结合左右对比图和增删的标签，按影响程度从大到小告诉我具体是哪几个词导致画面差别这么明显，各自起什么作用？',
+  },
+  {
+    label: '只做最小化修复，死守原画风',
+    text: '请以左图原版为底稿做最小化修改：不要动决定画风的画师串、光影词和负面反推词，只精准剔除真正导致异常的极少数标签，给我一版最保真的方案。',
+  },
+  {
+    label: '细节崩了/过拟合，微调权重',
+    text: '右图有些过拟合/细节不自然，请结合对比图帮我微调相关权重或词条，让画面更自然且保留左图的质感。',
+  },
+];
+
+const FOLLOWUP_SIM_CHIPS = [
+  {
+    label: '对比两张图，留哪套更好？',
+    text: '请结合左右两张同种子对比图以及两套预设的差异词，告诉我这两套的画风/质感区别在哪里，分别适合什么场景，建议保留哪一套？',
+  },
+  {
+    label: '解释两套差异词的实际效果',
+    text: '请逐一解释这两套画风中不同的那些标签和画师串各自起什么作用，为什么两张图会呈现现在这样的差异？',
+  },
+];
+
 /**
- * 渲染单个字段（前置词/后置词/负面词）的左右异色标签对比块
+ * 渲染单个字段（前置词/后置词/负面词）的左右异色标签对比块（支持中英对照翻译）
  */
-function renderFieldDiffBlock(fieldLabel, leftText, rightText, leftColTitle, rightColTitle) {
+function renderFieldDiffBlock(
+  fieldLabel,
+  leftText,
+  rightText,
+  leftColTitle,
+  rightColTitle,
+  { showTrans = false, getTrans = null } = {}
+) {
   const lStr = String(leftText || '');
   const rStr = String(rightText || '');
   if (!lStr.trim() && !rStr.trim()) return '';
@@ -85,10 +125,16 @@ function renderFieldDiffBlock(fieldLabel, leftText, rightText, leftColTitle, rig
   const renderTokens = (tokens, diffClass) => {
     if (!tokens.length) return `<span class="hm-diff-empty">（空）</span>`;
     return tokens
-      .map(
-        (tk) =>
-          `<span class="hm-diff-tok ${tk.status === 'diff' ? diffClass : 'is-same'}">${escapeHtml(tk.raw)}</span>`
-      )
+      .map((tk) => {
+        const cls = tk.status === 'diff' ? diffClass : 'is-same';
+        if (showTrans && typeof getTrans === 'function') {
+          const zh = getTrans(tk.raw);
+          if (zh) {
+            return `<span class="hm-diff-tok has-zh ${cls}"><span class="hm-diff-en">${escapeHtml(tk.raw)}</span><span class="hm-diff-zh">${escapeHtml(zh)}</span></span>`;
+          }
+        }
+        return `<span class="hm-diff-tok ${cls}">${escapeHtml(tk.raw)}</span>`;
+      })
       .join('');
   };
 
@@ -162,6 +208,64 @@ export function openPresetAuditModal({
   const issueEditDrafts = new Map(); // styleName -> { fixedPrompt, fixedPromptEnd, negativePrompt }
   const testImgCache = new Map(); // compareKey -> { left: {...}, right: {...} }
   const abScopeMap = new Map(); // compareKey -> 'both' | 'pos_only' | 'neg_only'
+
+  // 提示词与画师串中英翻译缓存（优先本地 0 消耗词典秒翻，其余词条与画师风格交由副 AI 补全并缓存）
+  const tagTransCache = new Map(); // rawToken -> zh
+  const transEnabledKeys = new Set(); // compareKey
+  const transLoadingKeys = new Set(); // compareKey
+
+  // 带对比图多轮追问副 AI 状态 & 修订回退栈
+  const followUpMap = new Map(); // compareKey -> { open, input, attachImages, loading, error, history: [] }
+  const revisionUndoMap = new Map(); // compareKey -> [{ fixedPrompt, fixedPromptEnd, negativePrompt }]
+
+  const getTagZh = (rawToken) => {
+    const key = String(rawToken || '').trim();
+    if (!key) return '';
+    if (tagTransCache.has(key)) return tagTransCache.get(key) || '';
+    const local = getLocalTagTranslation(key);
+    return local.zh || '';
+  };
+
+  const collectMissingTransTokens = (leftPreset, rightPreset) => {
+    const lp = leftPreset || {};
+    const rp = rightPreset || {};
+    const fields = [
+      [lp.fixedPrompt, rp.fixedPrompt],
+      [lp.fixedPromptEnd, rp.fixedPromptEnd],
+      [lp.negativePrompt, rp.negativePrompt],
+    ];
+    const missing = [];
+    const seen = new Set();
+    for (const [l, r] of fields) {
+      const d = computeTagDiff(l || '', r || '');
+      for (const tk of [...(d.leftTokens || []), ...(d.rightTokens || [])]) {
+        const raw = String(tk.raw || '').trim();
+        if (!raw || seen.has(raw)) continue;
+        seen.add(raw);
+        if (tagTransCache.has(raw)) continue;
+        const local = getLocalTagTranslation(raw);
+        // 未知词或 artist: 画师串均纳入 AI 翻译，以补充画师风格说明
+        if (!local.isKnown) {
+          missing.push(raw);
+        }
+      }
+    }
+    return missing;
+  };
+
+  const getOrInitFollowUp = (key, { defaultOpen = false } = {}) => {
+    if (!followUpMap.has(key)) {
+      followUpMap.set(key, {
+        open: defaultOpen,
+        input: '',
+        attachImages: true,
+        loading: false,
+        error: '',
+        history: [],
+      });
+    }
+    return followUpMap.get(key);
+  };
 
   const getAbScope = (key) => abScopeMap.get(key) || 'both';
 
@@ -311,6 +415,170 @@ export function openPresetAuditModal({
           ${renderImgBox('left', leftLabel)}
           ${renderImgBox('right', rightLabel)}
         </div>
+      </div>
+    `;
+  };
+
+  const renderDiffLegendBar = (compareKey, leftDesc, rightDesc, sameDesc, leftPreset, rightPreset) => {
+    const transOn = transEnabledKeys.has(compareKey);
+    const transBusy = transLoadingKeys.has(compareKey);
+    const missingCount = transOn ? collectMissingTransTokens(leftPreset, rightPreset).length : 0;
+    return `
+      <div class="hm-diff-legend">
+        <span class="hm-diff-tok is-only-a">${escapeHtml(leftDesc)}</span>
+        <span class="hm-diff-tok is-only-b">${escapeHtml(rightDesc)}</span>
+        <span class="hm-diff-tok is-same">${escapeHtml(sameDesc)}</span>
+        <div class="hm-diff-legend-ops">
+          ${
+            transOn && !transBusy && missingCount > 0
+              ? `<button type="button" class="hm-btn hm-btn-xs hm-diff-trans-refresh" data-ab-key="${escapeHtml(compareKey)}" title="用副 AI 补全剩余英文词与画师风格说明">AI 补翻（${missingCount}）</button>`
+              : ''
+          }
+          <button type="button" class="hm-btn hm-btn-xs ${transOn ? 'hm-btn-primary' : ''} hm-diff-trans-btn" data-ab-key="${escapeHtml(compareKey)}" ${transBusy ? 'disabled' : ''}>
+            ${transBusy ? '翻译中...' : transOn ? '隐藏中文翻译' : '译 · 中文翻译'}
+          </button>
+        </div>
+      </div>
+    `;
+  };
+
+  const renderFollowUpWorkbench = (compareKey, { allowApplyPatch = true, isSim = false, defaultOpen = false } = {}) => {
+    const slot = getOrInitSlot(compareKey);
+    const hasLeftImg = Boolean(slot.left?.dataUrl);
+    const hasRightImg = Boolean(slot.right?.dataUrl);
+    const hasAnyImg = hasLeftImg || hasRightImg;
+    const fu = getOrInitFollowUp(compareKey, { defaultOpen: defaultOpen || hasAnyImg });
+    if (defaultOpen && hasAnyImg && fu.history.length === 0 && !fu._userToggled) {
+      fu.open = true;
+    }
+    const undoStack = revisionUndoMap.get(compareKey) || [];
+    const chips = isSim ? FOLLOWUP_SIM_CHIPS : FOLLOWUP_CHIPS;
+
+    if (!fu.open) {
+      return `
+        <div class="hm-fu-collapsed">
+          <span class="hm-hint" style="margin:0;">${
+            isSim
+              ? '拿不准这两套对比图的差别？可带上对比图与差异词问副 AI。'
+              : '觉得整理后画风变了、变丑或没解决？可带上对比图直接向副 AI 追问原因并迭代修复。'
+          }</span>
+          <button type="button" class="hm-btn hm-btn-xs hm-fu-toggle" data-ab-key="${escapeHtml(compareKey)}">
+            ${hasAnyImg ? '带对比图追问副 AI' : '向副 AI 追问改动原因'}
+          </button>
+        </div>
+      `;
+    }
+
+    const threadHtml =
+      fu.history.length > 0
+        ? `<div class="hm-fu-thread">
+            ${fu.history
+              .map((msg, idx) => {
+                if (msg.role === 'user') {
+                  const imgBadge =
+                    msg.attachedLeft && msg.attachedRight
+                      ? '已附带 左图 + 右图'
+                      : msg.attachedLeft
+                        ? '已附带 左图'
+                        : msg.attachedRight
+                          ? '已附带 右图'
+                          : '纯词条追问';
+                  return `
+                    <div class="hm-fu-msg is-user">
+                      <div class="hm-fu-msg-head">
+                        <strong>你的追问</strong>
+                        <span class="hm-fu-badge">${imgBadge}</span>
+                      </div>
+                      <div class="hm-fu-msg-body">${escapeHtml(msg.text)}</div>
+                    </div>
+                  `;
+                }
+                const modeBadge = msg.usedImages
+                  ? '已结合对比图分析'
+                  : msg.fallbackTextOnly
+                    ? '模型不支持识图 · 已按词条差异分析'
+                    : '按词条差异分析';
+                return `
+                  <div class="hm-fu-msg is-ai">
+                    <div class="hm-fu-msg-head">
+                      <strong>副 AI 分析与建议</strong>
+                      <span class="hm-fu-badge ${msg.usedImages ? 'is-vision' : ''}">${modeBadge}</span>
+                    </div>
+                    <div class="hm-fu-msg-body">${escapeHtml(msg.analysis)}</div>
+                    ${
+                      Array.isArray(msg.causeTags) && msg.causeTags.length > 0
+                        ? `<div class="hm-fu-causes">
+                             <span class="hm-fu-causes-lbl">关键元凶：</span>
+                             ${msg.causeTags.map((t) => `<span class="hm-fu-cause-pill">${escapeHtml(t)}</span>`).join('')}
+                           </div>`
+                        : ''
+                    }
+                    ${msg.summary ? `<div class="hm-fu-summary">修订思路：${escapeHtml(msg.summary)}</div>` : ''}
+                    ${
+                      allowApplyPatch && msg.hasPatch
+                        ? `<div class="hm-fu-patch-bar">
+                             <span class="hm-hint" style="margin:0;">已生成新一轮保真修订版：</span>
+                             <div class="hm-btn-group">
+                               <button type="button" class="hm-btn hm-btn-xs hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-mode="only">填入右侧对比</button>
+                               <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-mode="and-gen">采用并立即重画对比</button>
+                             </div>
+                           </div>`
+                        : ''
+                    }
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>`
+        : '';
+
+    return `
+      <div class="hm-fu-box">
+        <div class="hm-fu-head">
+          <span class="hm-fu-title">${isSim ? '带对比图咨询副 AI' : '带对比图追问副 AI · 查明画风变化 & 迭代调优'}</span>
+          <div class="hm-btn-group">
+            ${
+              allowApplyPatch && undoStack.length > 0
+                ? `<button type="button" class="hm-btn hm-btn-xs hm-fu-undo" data-ab-key="${escapeHtml(compareKey)}" title="恢复到上一次应用前的右侧版本">撤回上一版（${undoStack.length}）</button>`
+                : ''
+            }
+            <button type="button" class="hm-btn hm-btn-xs hm-fu-toggle" data-ab-key="${escapeHtml(compareKey)}">收起</button>
+          </div>
+        </div>
+        ${threadHtml}
+        <div class="hm-fu-attach-row">
+          <label class="hm-fu-attach-check">
+            <input type="checkbox" class="hm-fu-attach" data-ab-key="${escapeHtml(compareKey)}" ${fu.attachImages && hasAnyImg ? 'checked' : ''} ${!hasAnyImg ? 'disabled' : ''} />
+            <span>${
+              hasAnyImg
+                ? `附带当前对比图给副 AI 识图（${hasLeftImg && hasRightImg ? '左图 + 右图' : hasLeftImg ? '仅左图' : '仅右图'}）`
+                : '暂未生成对比图（可先点上方「同种子双图对比」后再带图追问，或直接按词条差异追问）'
+            }</span>
+          </label>
+          ${
+            hasAnyImg
+              ? `<div class="hm-fu-thumbs">
+                   ${hasLeftImg ? `<span class="hm-fu-thumb-pill"><img src="${escapeHtml(slot.left.dataUrl)}" alt="左图" /><span>左图</span></span>` : ''}
+                   ${hasRightImg ? `<span class="hm-fu-thumb-pill"><img src="${escapeHtml(slot.right.dataUrl)}" alt="右图" /><span>右图</span></span>` : ''}
+                 </div>`
+              : ''
+          }
+        </div>
+        <div class="hm-style-group-pills" style="margin-bottom:6px;">
+          ${chips
+            .map(
+              (c, cIdx) =>
+                `<button type="button" class="hm-style-group-pill hm-fu-chip" data-ab-key="${escapeHtml(compareKey)}" data-cidx="${cIdx}" data-sim="${isSim ? '1' : '0'}">${escapeHtml(c.label)}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="hm-fu-input-row">
+          <textarea class="hm-textarea hm-fu-input" data-ab-key="${escapeHtml(compareKey)}" style="min-height:54px;" placeholder="例如：整理后画风明显不一样了还变丑了，到底是哪几个词的改动造成的？怎么在去掉原问题的基础上保持左图的画风？">${escapeHtml(fu.input)}</textarea>
+          <button type="button" class="hm-btn hm-btn-sm hm-btn-primary hm-fu-send" data-ab-key="${escapeHtml(compareKey)}" ${fu.loading ? 'disabled' : ''}>
+            ${fu.loading ? '分析中...' : hasAnyImg && fu.attachImages ? '带图追问' : '发送追问'}
+          </button>
+        </div>
+        ${fu.error ? `<div class="hm-notice hm-notice-err" style="margin-top:6px;">${escapeHtml(fu.error)}</div>` : ''}
       </div>
     `;
   };
@@ -509,15 +777,19 @@ export function openPresetAuditModal({
                                  ${pair.negOnlyB?.length ? `<span>负面仅「${escapeHtml(pair.b)}」有：${escapeHtml(pair.negOnlyB.join(', '))}</span>` : ''}
                                </div>`
                             : `<div class="hm-ab-panel">
-                                 <div class="hm-diff-legend">
-                                   <span class="hm-diff-tok is-only-a">橙底 = 仅「${escapeHtml(pair.a)}」有</span>
-                                   <span class="hm-diff-tok is-only-b">青底 = 仅「${escapeHtml(pair.b)}」有</span>
-                                   <span class="hm-diff-tok is-same">灰底 = 两者共有</span>
-                                 </div>
-                                 ${renderFieldDiffBlock('前置画风词', pA.fixedPrompt, pB.fixedPrompt, pair.a, pair.b)}
-                                 ${renderFieldDiffBlock('后置补充词', pA.fixedPromptEnd, pB.fixedPromptEnd, pair.a, pair.b)}
-                                 ${renderFieldDiffBlock('负面提示词', pA.negativePrompt, pB.negativePrompt, pair.a, pair.b)}
+                                 ${renderDiffLegendBar(
+                                   pairKey,
+                                   `橙底 = 仅「${pair.a}」有`,
+                                   `青底 = 仅「${pair.b}」有`,
+                                   '灰底 = 两者共有',
+                                   pA,
+                                   pB
+                                 )}
+                                 ${renderFieldDiffBlock('前置画风词', pA.fixedPrompt, pB.fixedPrompt, pair.a, pair.b, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
+                                 ${renderFieldDiffBlock('后置补充词', pA.fixedPromptEnd, pB.fixedPromptEnd, pair.a, pair.b, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
+                                 ${renderFieldDiffBlock('负面提示词', pA.negativePrompt, pB.negativePrompt, pair.a, pair.b, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
                                  ${renderAbTestImageSection(pairKey, pair.a, pair.b, { isSim: true })}
+                                 ${renderFollowUpWorkbench(pairKey, { allowApplyPatch: false, isSim: true })}
                                  <div class="hm-ab-decision-bar">
                                    <span class="hm-hint" style="margin:0;">看完对比直接决定：</span>
                                    <div class="hm-btn-group">
@@ -603,15 +875,18 @@ export function openPresetAuditModal({
                         ${
                           isExpanded && draft
                             ? `<div class="hm-ab-panel" data-issue-panel="${escapeHtml(it.name)}">
-                                 <div class="hm-diff-legend">
-                                   <span class="hm-diff-tok is-only-a">橙底 = 原版将被删/改动的词</span>
-                                   <span class="hm-diff-tok is-only-b">青底 = 右侧新版本保留/改后的词</span>
-                                   <span class="hm-diff-tok is-same">灰底 = 两侧一致</span>
-                                 </div>
+                                 ${renderDiffLegendBar(
+                                   issueKey,
+                                   '橙底 = 原版将被删/改动的词',
+                                   '青底 = 右侧新版本保留/改后的词',
+                                   '灰底 = 两侧一致',
+                                   orig,
+                                   draft
+                                 )}
                                  <div class="hm-issue-diff-wrap" data-issue-diff="${escapeHtml(it.name)}">
-                                   ${renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版')}
-                                   ${renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版')}
-                                   ${renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版')}
+                                   ${renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
+                                   ${renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
+                                   ${renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
                                  </div>
                                  <details class="hm-ab-edit-details">
                                    <summary>手动微调右侧版本（前置 / 后置 / 负面词，改完可直接出图对比）</summary>
@@ -635,6 +910,7 @@ export function openPresetAuditModal({
                                    </div>
                                  </details>
                                  ${renderAbTestImageSection(issueKey, '原版', '右侧修改版')}
+                                 ${renderFollowUpWorkbench(issueKey, { allowApplyPatch: true, isSim: false })}
                                  <div class="hm-ab-decision-bar">
                                    <span class="hm-hint" style="margin:0;">确认出图效果后再决定：</span>
                                    <div class="hm-btn-group">
@@ -803,15 +1079,20 @@ export function openPresetAuditModal({
                        </ul>`
                     : ''
                 }
-                <div class="hm-diff-legend" style="margin-top:8px;">
-                  <span class="hm-diff-tok is-only-a">橙底 = 原版被删/改动的词</span>
-                  <span class="hm-diff-tok is-only-b">青底 = AI 修复后新增/改后的词</span>
-                  <span class="hm-diff-tok is-same">灰底 = 两侧一致</span>
+                <div style="margin-top:8px;">
+                  ${renderDiffLegendBar(
+                    aiCompareKey,
+                    '橙底 = 原版被删/改动的词',
+                    '青底 = AI 修复后新增/改后的词',
+                    '灰底 = 两侧一致',
+                    targetPreset,
+                    aiSingleResult
+                  )}
                 </div>
                 <div id="hm-pa-ai-diff-wrap">
-                  ${renderFieldDiffBlock('前置画风词', targetPreset.fixedPrompt, aiSingleResult.fixedPrompt, '原版', 'AI 修复版')}
-                  ${renderFieldDiffBlock('后置补充词', targetPreset.fixedPromptEnd, aiSingleResult.fixedPromptEnd, '原版', 'AI 修复版')}
-                  ${renderFieldDiffBlock('负面提示词', targetPreset.negativePrompt, aiSingleResult.negativePrompt, '原版', 'AI 修复版')}
+                  ${renderFieldDiffBlock('前置画风词', targetPreset.fixedPrompt, aiSingleResult.fixedPrompt, '原版', 'AI 修复版', { showTrans: transEnabledKeys.has(aiCompareKey), getTrans: getTagZh })}
+                  ${renderFieldDiffBlock('后置补充词', targetPreset.fixedPromptEnd, aiSingleResult.fixedPromptEnd, '原版', 'AI 修复版', { showTrans: transEnabledKeys.has(aiCompareKey), getTrans: getTagZh })}
+                  ${renderFieldDiffBlock('负面提示词', targetPreset.negativePrompt, aiSingleResult.negativePrompt, '原版', 'AI 修复版', { showTrans: transEnabledKeys.has(aiCompareKey), getTrans: getTagZh })}
                 </div>
                 <details class="hm-ab-edit-details">
                   <summary>手动微调 AI 修复后的正/后/负面词</summary>
@@ -831,6 +1112,7 @@ export function openPresetAuditModal({
                   </div>
                 </details>
                 ${renderAbTestImageSection(aiCompareKey, '原版', 'AI 修复版')}
+                ${renderFollowUpWorkbench(aiCompareKey, { allowApplyPatch: true, isSim: false, defaultOpen: true })}
                 <div class="hm-ab-decision-bar">
                   <span class="hm-hint" style="margin:0;">确认对比效果后再决定：</span>
                   <div class="hm-btn-group">
@@ -1151,10 +1433,11 @@ export function openPresetAuditModal({
         });
         const diffWrap = modal.querySelector(`.hm-issue-diff-wrap[data-issue-diff="${CSS.escape(sName)}"]`);
         if (diffWrap) {
+          const tOpt = { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh };
           diffWrap.innerHTML =
-            renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版') +
-            renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版') +
-            renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版');
+            renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版', tOpt) +
+            renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版', tOpt) +
+            renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版', tOpt);
         }
       });
     });
@@ -1363,10 +1646,12 @@ export function openPresetAuditModal({
         });
         const diffWrap = modal.querySelector('#hm-pa-ai-diff-wrap');
         if (diffWrap) {
+          const aiKey = `ai::${aiSingleResult.styleName}`;
+          const tOpt = { showTrans: transEnabledKeys.has(aiKey), getTrans: getTagZh };
           diffWrap.innerHTML =
-            renderFieldDiffBlock('前置画风词', orig.fixedPrompt, aiSingleResult.fixedPrompt, '原版', 'AI 修复版') +
-            renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, aiSingleResult.fixedPromptEnd, '原版', 'AI 修复版') +
-            renderFieldDiffBlock('负面提示词', orig.negativePrompt, aiSingleResult.negativePrompt, '原版', 'AI 修复版');
+            renderFieldDiffBlock('前置画风词', orig.fixedPrompt, aiSingleResult.fixedPrompt, '原版', 'AI 修复版', tOpt) +
+            renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, aiSingleResult.fixedPromptEnd, '原版', 'AI 修复版', tOpt) +
+            renderFieldDiffBlock('负面提示词', orig.negativePrompt, aiSingleResult.negativePrompt, '原版', 'AI 修复版', tOpt);
         }
       });
     });
@@ -1442,6 +1727,291 @@ export function openPresetAuditModal({
         aiAskLoading = false;
         if (modal.isConnected) renderInner();
       }
+    });
+
+    // ---------- 提示词 & 画师串中英对照翻译事件 ----------
+    const triggerTranslateForKey = async (abKey) => {
+      const target = compareTargetMap.get(abKey);
+      if (!target) return;
+      const missing = collectMissingTransTokens(target.leftPreset, target.rightPreset);
+      if (missing.length === 0) {
+        if (modal.isConnected) renderInner();
+        return;
+      }
+      transLoadingKeys.add(abKey);
+      if (modal.isConnected) renderInner();
+      try {
+        const mapped = await translateAuditTagsWithAI(missing, curCfg);
+        for (const [k, v] of Object.entries(mapped || {})) {
+          if (v) tagTransCache.set(k, v);
+        }
+      } catch (err) {
+        showToast(`副 AI 补全翻译失败（已保留本地词典翻译）：${err?.message || '请检查副 AI 配置'}`, 'error');
+      } finally {
+        transLoadingKeys.delete(abKey);
+        if (modal.isConnected) renderInner();
+      }
+    };
+
+    modal.querySelectorAll('.hm-diff-trans-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const abKey = btn.dataset.abKey;
+        if (!abKey || transLoadingKeys.has(abKey)) return;
+        if (transEnabledKeys.has(abKey)) {
+          transEnabledKeys.delete(abKey);
+          renderInner();
+          return;
+        }
+        transEnabledKeys.add(abKey);
+        renderInner();
+        await triggerTranslateForKey(abKey);
+      });
+    });
+
+    modal.querySelectorAll('.hm-diff-trans-refresh').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const abKey = btn.dataset.abKey;
+        if (!abKey || transLoadingKeys.has(abKey)) return;
+        await triggerTranslateForKey(abKey);
+      });
+    });
+
+    // ---------- 带对比图多轮追问副 AI & 保真迭代事件 ----------
+    modal.querySelectorAll('.hm-fu-toggle').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const abKey = btn.dataset.abKey;
+        if (!abKey) return;
+        const fu = getOrInitFollowUp(abKey);
+        fu.open = !fu.open;
+        fu._userToggled = true;
+        renderInner();
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-attach').forEach((chk) => {
+      chk.addEventListener('change', (e) => {
+        const abKey = chk.dataset.abKey;
+        if (!abKey) return;
+        const fu = getOrInitFollowUp(abKey);
+        fu.attachImages = Boolean(e.target.checked);
+        renderInner();
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-input').forEach((ta) => {
+      ta.addEventListener('input', (e) => {
+        const abKey = ta.dataset.abKey;
+        if (!abKey) return;
+        const fu = getOrInitFollowUp(abKey);
+        fu.input = e.target.value;
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const abKey = btn.dataset.abKey;
+        const cIdx = Number(btn.dataset.cidx);
+        const isSim = btn.dataset.sim === '1';
+        const list = isSim ? FOLLOWUP_SIM_CHIPS : FOLLOWUP_CHIPS;
+        const chip = list[cIdx];
+        if (!abKey || !chip) return;
+        const fu = getOrInitFollowUp(abKey);
+        fu.input = chip.text;
+        const ta = modal.querySelector(`.hm-fu-input[data-ab-key="${CSS.escape(abKey)}"]`);
+        if (ta) {
+          ta.value = chip.text;
+          ta.focus();
+        }
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-send').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const abKey = btn.dataset.abKey;
+        const target = compareTargetMap.get(abKey);
+        if (!abKey || !target) return;
+        const fu = getOrInitFollowUp(abKey);
+        if (fu.loading) return;
+        const q = String(fu.input || '').trim();
+        if (!q) {
+          showToast('请先输入追问内容，或点上方快捷问题', 'error');
+          return;
+        }
+
+        const slot = getOrInitSlot(abKey);
+        const scope = getAbScope(abKey);
+        const effectiveRight = buildScopedRightPreset(target.leftPreset, target.rightPreset, scope);
+        const leftSrc = slot.left?.dataUrl || '';
+        const rightSrc = slot.right?.dataUrl || '';
+        const wantImg = Boolean(fu.attachImages && (leftSrc || rightSrc));
+        const usedSeed = Number(slot.right?.seed || slot.left?.seed || lockedSeed || 0);
+        const prevHistory = fu.history.slice();
+
+        fu.history.push({
+          role: 'user',
+          text: q,
+          attachedLeft: Boolean(wantImg && leftSrc),
+          attachedRight: Boolean(wantImg && rightSrc),
+        });
+        fu.input = '';
+        fu.error = '';
+        fu.loading = true;
+        renderInner();
+
+        try {
+          const isAiCard = abKey.startsWith('ai::');
+          const res = await followUpStyleDiagnosisWithAI({
+            styleName: isAiCard ? abKey.slice(4) : abKey.startsWith('issue::') ? abKey.slice(7) : `${target.leftName} vs ${target.rightName}`,
+            leftLabel: target.leftName,
+            rightLabel: target.rightName,
+            leftPreset: target.leftPreset,
+            rightPreset: effectiveRight,
+            scope,
+            testPrompt: testPromptText,
+            seed: usedSeed,
+            leftImageSrc: wantImg ? leftSrc : '',
+            rightImageSrc: wantImg ? rightSrc : '',
+            attachImages: wantImg,
+            history: prevHistory,
+            userMessage: q,
+            initialRootCause: isAiCard && aiSingleResult ? aiSingleResult.rootCause : '',
+            initialSummary: isAiCard && aiSingleResult ? aiSingleResult.summary : '',
+            cfg: curCfg,
+          });
+          fu.history.push({
+            role: 'assistant',
+            analysis: res.analysis,
+            causeTags: res.causeTags,
+            summary: res.summary,
+            hasPatch: res.hasPatch,
+            fixedPrompt: res.fixedPrompt,
+            fixedPromptEnd: res.fixedPromptEnd,
+            negativePrompt: res.negativePrompt,
+            usedImages: res.usedImages,
+            fallbackTextOnly: res.fallbackTextOnly,
+          });
+          if (res.fallbackTextOnly) {
+            showToast('当前副 AI 模型不支持识图，已自动按词条差异完成分析', 'info');
+          }
+        } catch (err) {
+          // 发送失败时撤回刚压入的用户气泡并恢复输入框文本
+          fu.history.pop();
+          fu.input = q;
+          fu.error = err?.message || '追问副 AI 失败，请检查副 AI 配置';
+        } finally {
+          fu.loading = false;
+          if (modal.isConnected) renderInner();
+        }
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-apply').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const abKey = btn.dataset.abKey;
+        const msgIdx = Number(btn.dataset.msgIdx);
+        const mode = btn.dataset.mode || 'only';
+        const fu = followUpMap.get(abKey);
+        const msg = fu?.history?.[msgIdx];
+        if (!abKey || !msg || msg.role !== 'assistant' || !msg.hasPatch) return;
+
+        const pushUndo = (prev) => {
+          if (!revisionUndoMap.has(abKey)) revisionUndoMap.set(abKey, []);
+          revisionUndoMap.get(abKey).push({
+            fixedPrompt: String(prev.fixedPrompt || ''),
+            fixedPromptEnd: String(prev.fixedPromptEnd || ''),
+            negativePrompt: String(prev.negativePrompt || ''),
+          });
+        };
+
+        let updatedTarget = null;
+        if (abKey.startsWith('ai::') && aiSingleResult) {
+          const sName = abKey.slice(4);
+          pushUndo(aiSingleResult);
+          aiSingleResult.fixedPrompt = msg.fixedPrompt;
+          aiSingleResult.fixedPromptEnd = msg.fixedPromptEnd;
+          aiSingleResult.negativePrompt = msg.negativePrompt;
+          const orig = curCfg.styles.presets[sName] || {};
+          updatedTarget = {
+            leftName: `${sName}（原版）`,
+            leftPreset: orig,
+            rightName: `${sName}（AI 修复版）`,
+            rightPreset: {
+              ...orig,
+              fixedPrompt: aiSingleResult.fixedPrompt,
+              fixedPromptEnd: aiSingleResult.fixedPromptEnd,
+              negativePrompt: aiSingleResult.negativePrompt,
+            },
+          };
+          compareTargetMap.set(abKey, updatedTarget);
+        } else if (abKey.startsWith('issue::')) {
+          const sName = abKey.slice(7);
+          const orig = curCfg.styles.presets[sName];
+          if (!orig) return;
+          const curDraft = getOrInitIssueDraft(sName, orig);
+          pushUndo(curDraft);
+          issueEditDrafts.set(sName, {
+            fixedPrompt: msg.fixedPrompt,
+            fixedPromptEnd: msg.fixedPromptEnd,
+            negativePrompt: msg.negativePrompt,
+          });
+          updatedTarget = {
+            leftName: `${sName}（原版）`,
+            leftPreset: orig,
+            rightName: `${sName}（修改版）`,
+            rightPreset: {
+              ...orig,
+              fixedPrompt: msg.fixedPrompt,
+              fixedPromptEnd: msg.fixedPromptEnd,
+              negativePrompt: msg.negativePrompt,
+            },
+          };
+          compareTargetMap.set(abKey, updatedTarget);
+        }
+
+        if (!updatedTarget) return;
+        renderInner();
+        if (mode === 'and-gen') {
+          if (!String(testPromptText || '').trim()) {
+            showToast('已填入新一轮修订版，请先在顶部填写体检试画提示词', 'info');
+            return;
+          }
+          const slot = getOrInitSlot(abKey);
+          const existingLeftSeed = Number(slot.left?.seed) || 0;
+          if (existingLeftSeed > 0 && slot.left?.dataUrl) {
+            // 左图原版已有：直接复用左图同种子重画右侧，省一次生图且 100% 同种子对比！
+            showToast(`已采用修订版，正使用左图同种子 ${existingLeftSeed} 重画右侧...`, 'success');
+            await runSingleSideGen(abKey, 'right', updatedTarget, existingLeftSeed);
+          } else {
+            const roundSeed = lockedSeed > 0 ? lockedSeed : makeSessionSeed();
+            showToast('已采用修订版，开始同种子双图对比...', 'success');
+            await runSingleSideGen(abKey, 'left', updatedTarget, roundSeed);
+            if (modal.isConnected) {
+              await runSingleSideGen(abKey, 'right', updatedTarget, roundSeed);
+            }
+          }
+        } else {
+          showToast('已填入新一轮修订版到右侧对比区，可核对差异或点击试画', 'success');
+        }
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-undo').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const abKey = btn.dataset.abKey;
+        const stack = revisionUndoMap.get(abKey);
+        if (!stack || stack.length === 0) return;
+        const prev = stack.pop();
+        if (abKey.startsWith('ai::') && aiSingleResult) {
+          aiSingleResult.fixedPrompt = prev.fixedPrompt;
+          aiSingleResult.fixedPromptEnd = prev.fixedPromptEnd;
+          aiSingleResult.negativePrompt = prev.negativePrompt;
+        } else if (abKey.startsWith('issue::')) {
+          const sName = abKey.slice(7);
+          issueEditDrafts.set(sName, { ...prev });
+        }
+        renderInner();
+        showToast('已撤回到上一版右侧提示词');
+      });
     });
 
     enhanceSelectDropdowns(modal);

@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.10`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.11`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,10 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.11` 带对比图多轮追问副 AI 迭代调优 + 体检全场景词条/画师串中英翻译对照 + 最小改动保真规则**：
+  - `core/assistant.js` 升级支持全通路多模态识图（含 Gemini 原生 `inline_data` 转换、`prepareVisionImageDataUrl` 轻量压缩与不支持识图时的 `stripImagesFromMessages` 自动纯文本降级）。
+  - `core/presetAuditor.js` 强化首轮 AI 诊断的画风保真与负面画师反推词保护，新增本地秒翻词典 `getLocalTagTranslation`、副 AI 批量词条/画师翻译 `translateAuditTagsWithAI`，以及多轮多模态视觉追问引擎 `followUpStyleDiagnosisWithAI`。
+  - `ui/presetAuditModal.js` 与 `style.css` 在全部对比工作台加入「译 · 中文翻译」中英双行芯片切换与「带对比图追问副 AI」多轮交互面板（支持快捷追问、一键采用修订版并复左图同种子重画对比、撤回上一版）。
 - **`v0.4.10` 诊断对比图自动归档至图库独立「诊断对比」专区 + 修复看图器被诊断弹窗遮挡的层级顺序**：
   - `core/storage.js` 新增 `isAuditGalleryItem` 与独立服务端目录 `drawing_dreams_audit`，`core/novelai.js` `generateTestPreviewWithNovelAI` 生成诊断图后自动写入 `category: 'audit'` 缓存且不触碰画风自动预览；`ui/panel.js` 图库页将正常插图与诊断对比图严格分流，新增独立「诊断对比」分区标签。
   - 提升 `style.css` 中 `.hm-viewer-backdrop` 层级至 `99998`（高于 `.hm-modal-backdrop` `99996`），并在 `ui/presetAuditModal.js` 与 `ui/imageViewerModal.js` 支持从诊断页直接全屏放大并按 `←/→` 秒切左右对比图，关闭看图器无缝返回诊断弹窗。

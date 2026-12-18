@@ -14,7 +14,13 @@
  */
 
 import { getConfig, normalizeStyleVibeOverride } from './config.js';
-import { callAssistantChat, getActiveAssistantModel, getAssistantProvider } from './assistant.js';
+import {
+  callAssistantChat,
+  getActiveAssistantModel,
+  getAssistantProvider,
+  prepareVisionImageDataUrl,
+  stripImagesFromMessages,
+} from './assistant.js';
 
 const FULLWIDTH_MAP = {
   '，': ',',
@@ -894,7 +900,10 @@ export async function analyzeStylePresetWithAI(
 请结合用户提供的画风预设（前置词、后置词、负面词）、本地线索以及最近一次真实出图记录，逐项深度排查：
 1. **异常根因定位（rootCause）**：直接点名导致画面跑偏/性别错乱/过拟合的元凶词（例如：乙游/男团 IP 标签如 love and deepspace / nijisanji、强制同身高同体型 same height / similar build / mature face、严重偏男性向的画师串、极端权重如 5:: / -5:: / 4:: 碾压正文提示词、重复堆叠质量词、或正反面矛盾词）。
 2. **语法与格式修复**：修正未闭合括号、奇数 "::"、SD 风格 (tag:1.2) 权重、首尾残留引号（如 "nsfw）、大写 Artist:、异常废词如 artist:xxx (delete)、全角标点与冲突年份（如同时写 year 2025 和 year 2026）。
-3. **整理与提纯**：在尽量保留用户原本想要的画风质感前提下，压低极端权重到合理区间（通常 0.5~2.0）、去除重复词、剔除会带偏性别/人数/角色外貌的污染词，给出干净好用的前置词、后置词与负面词。
+3. **最小改动与画风保真原则（极其重要）**：
+   - **严禁破坏用户原本的画风质感**：只精准移除真正引发问题的元凶词、去重重复词和修语法错误；不要大刀阔斧重写整套正面/负面词，也不要擅自把原本在前置词里的光影/皮肤/材质词大量挪到后置词！
+   - **特别保护 NovelAI 负面画师反推词**：很多写实/半厚涂画风会故意在负面词里放入 \`artist:xxx\`（如 \`0.4::artist:nameo...::\`）来排斥二次元平涂画风，它们是决定画风的核心定型词，**切勿当成多余词删除**！
+   - 负面词里原有的质量/风格排斥词尽量原样保留（仅去重与修格式），不要擅自删光或替换成一套完全不同的通用负面模板。
 
 必须严格只输出一个合法 JSON 对象（不要在 JSON 外输出解释；请保持内部思考简短直接，尽快输出最终 JSON），格式如下：
 {
@@ -1035,3 +1044,559 @@ ${q}`;
     model: getActiveAssistantModel(cfg),
   };
 }
+
+/**
+ * 常见 NovelAI / Danbooru 提示词本地秒翻词典（0 消耗即时展示；未知词与画师风格再交由副 AI 补全）
+ */
+const LOCAL_TAG_ZH_DICT = {
+  masterpiece: '杰作',
+  'best quality': '最佳画质',
+  'amazing quality': '绝佳画质',
+  'great quality': '高画质',
+  'high quality': '高质量',
+  'very aesthetic': '极具美感',
+  aesthetic: '美感',
+  absurdres: '超高分辨率',
+  highres: '高分辨率',
+  'ultra detailed': '极致细节',
+  'highly detailed': '高度精细',
+  'intricate details': '繁复细节',
+  'detailed background': '精细背景',
+  'detailed shading': '精细光影',
+  'detailed eyes': '精致眼眸',
+  'detailed face': '精致五官',
+  'detailed skin': '细腻皮肤',
+  'detailed hair': '精细发丝',
+  'highly detailed hair': '高度精细发丝',
+  'fluffy hair': '蓬松发丝',
+  'realistic skin texture': '写实皮肤质感',
+  'smooth skin': '细腻光滑皮肤',
+  'natural skin texture': '自然皮肤纹理',
+  'pale skin': '白皙皮肤',
+  'unified artstyle': '统一画风',
+  'modern anime style': '现代日漫风',
+  'anime style': '二次元动漫风',
+  'anime coloring': '日系平涂上色',
+  'cel shading': '赛璐璐平涂',
+  impasto: '厚涂肌理',
+  'oil painting': '油画质感',
+  watercolor: '水彩画风',
+  'semi-realistic': '半写实画风',
+  realistic: '写实风格',
+  photorealistic: '照片级写实',
+  '3d': '3D立体感',
+  sketch: '草图线稿',
+  lineart: '线条画',
+  monochrome: '黑白单色',
+  greyscale: '灰度图',
+  'cinematic lighting': '电影级光影',
+  'volumetric lighting': '体积光/丁达尔光',
+  'rim lighting': '轮廓逆光',
+  'soft lighting': '柔和光线',
+  'dramatic lighting': '戏剧强光影',
+  'natural lighting': '自然光',
+  'warm lighting': '暖色调光影',
+  'warm colors': '暖色调',
+  'cool colors': '冷色调',
+  'depth of field': '景深虚化',
+  bokeh: '焦外光斑',
+  'lens flare': '镜头光晕',
+  'ray tracing': '光线追踪感',
+  bloom: '柔光泛光',
+  'soft focus': '柔焦',
+  'sharp focus': '清晰对焦',
+  'no text': '无文字',
+  'blush lines': '害羞斜线',
+  'blush stickers': '腮红贴纸',
+  feet: '脚部',
+  chibi: 'Q版小人',
+  'artist collaboration': '画师合作/多人画风',
+  nsfw: '限制级/成人向',
+  sfw: '全年龄/安全向',
+  '1girl': '1名女性',
+  '1boy': '1名男性',
+  '2girls': '2名女性',
+  '2boys': '2名男性',
+  'multiple girls': '多名女性',
+  'multiple boys': '多名男性',
+  solo: '单人',
+  couple: '情侣/双人',
+  'looking at viewer': '直视镜头',
+  'upper body': '上半身',
+  'cowboy shot': '七分身镜头',
+  'full body': '全身',
+  portrait: '肖像特写',
+  'close-up': '近景特写',
+  'from side': '侧面视角',
+  'from behind': '背影视角',
+  'from above': '俯视视角',
+  'from below': '仰视视角',
+  indoor: '室内场景',
+  outdoor: '室外场景',
+  // 常见负面词
+  lowres: '低分辨率',
+  'worst quality': '最差画质',
+  'bad quality': '差画质',
+  'low quality': '低画质',
+  'normal quality': '普通画质',
+  'very displeasing': '观感极差',
+  displeasing: '观感差',
+  'artistic error': '作画失误',
+  'bad anatomy': '解剖结构错误',
+  'distorted anatomy': '人体结构扭曲',
+  disfigured: '畸形走样',
+  'bad hands': '手部画崩',
+  'missing finger': '少手指',
+  'missing fingers': '少手指',
+  'extra digits': '多手指',
+  'extra fingers': '多手指',
+  'fused fingers': '手指粘连',
+  'too many fingers': '手指过多',
+  mutation: '畸变',
+  mutated: '畸变',
+  'mutated hands': '畸形手',
+  'extra arms': '多手臂',
+  'extra legs': '多腿',
+  'extra limbs': '多余肢体',
+  'long neck': '长脖子',
+  'bad feet': '脚部画崩',
+  'misplaced limbs': '肢体错位',
+  'intersecting body parts': '身体穿模交错',
+  'merged bodies': '身体融合粘连',
+  'overlapping figures': '人物重叠穿模',
+  'extra person': '多余路人',
+  'undetailed eyes': '眼睛缺细节',
+  'mismatched pupils': '瞳孔不对称',
+  'glowing eyes': '发光眼睛',
+  blurry: '画面模糊',
+  upscaled: '放大涂抹感',
+  'film grain': '胶片颗粒',
+  'scan artifacts': '扫描噪点',
+  'jpeg artifacts': 'JPEG压缩伪影',
+  'chromatic aberration': '色差/红蓝偏边',
+  dithering: '抖动噪点',
+  halftone: '半色调网点',
+  screentone: '漫画网点',
+  'disorganized colors': '色彩杂乱',
+  'multiple views': '多视图拼接',
+  'variant set': '差分合集图',
+  'large variant set': '大型差分合集',
+  '4koma': '四格漫画',
+  '2koma': '二格漫画',
+  comic: '漫画分格',
+  oekaki: '简笔涂鸦',
+  'negative space': '大面积留白',
+  'blank page': '空白页',
+  text: '文字',
+  logo: '标志/Logo',
+  signature: '画师签名',
+  watermark: '水印',
+  username: '用户名水印',
+  'web address': '网址水印',
+  'too many watermarks': '过多水印',
+  cropped: '画面裁切',
+  error: '错误',
+  ugly: '丑陋',
+  aliasing: '锯齿边缘',
+  'jaggy lines': '锯齿线条',
+  'bad proportions': '人体比例失调',
+  'poorly drawn face': '面部画崩',
+  'poorly drawn hands': '手部画崩',
+  'out of frame': '超出画框',
+  'duplicate': '重复元素',
+  'abstract': '抽象杂乱',
+  'flat color': '平涂无立体感',
+  'thick outline': '粗黑描边',
+  'dark outline': '黑描边',
+  'same height': '强制同身高',
+  'similar build': '强制同体型',
+  'mature face': '成熟脸型偏置',
+  'love and deepspace': '恋与深空(乙游IP偏置)',
+  nijisanji: '彩虹社(男团/VTuber偏置)',
+  'one arms': '单臂(语法错拼)',
+  'one legs': '单腿(语法错拼)',
+  'lots of hands': '过多手部',
+  'lots of arms': '过多手臂',
+};
+
+/**
+ * 本地 0 消耗解析单个词条的中文释义（支持权重块、{} / [] 括号、artist:、year 2025 与词典直查）
+ */
+export function getLocalTagTranslation(rawToken) {
+  const raw = String(rawToken || '').trim();
+  if (!raw) return { zh: '', isKnown: true, isArtist: false };
+
+  let inner = raw;
+  let weightSuffix = '';
+
+  // 解析 NAI V4/V5 数值权重块：0.4::...:: 或 -1.2::...::
+  const numWeightMatch = inner.match(/^(-?\d+(?:\.\d+)?)\s*::([\s\S]*?)::\s*$/);
+  if (numWeightMatch) {
+    const w = numWeightMatch[1];
+    inner = numWeightMatch[2].trim();
+    weightSuffix = w.startsWith('-') ? ` (反向 ${w})` : ` (×${w})`;
+  } else if (/^\{+[\s\S]*?\}+$/.test(inner)) {
+    const depth = (inner.match(/^\{+/)?.[0] || '').length;
+    inner = inner.replace(/^\{+|\}+$/g, '').trim();
+    weightSuffix = depth > 1 ? ` (强×${depth})` : ' (强化)';
+  } else if (/^\[+[\s\S]*?\]+$/.test(inner)) {
+    const depth = (inner.match(/^\[+/)?.[0] || '').length;
+    inner = inner.replace(/^\[+|\]+$/g, '').trim();
+    weightSuffix = depth > 1 ? ` (弱×${depth})` : ' (弱化)';
+  }
+
+  // 检查是否包含多个逗号分隔的 artist: 块（如 0.4::artist:a, artist:b::）
+  if (/\bartist\s*:/i.test(inner)) {
+    const subParts = inner
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const artistNames = subParts.map((s) => s.replace(/^artist\s*:\s*/i, '').trim()).filter(Boolean);
+    const label =
+      artistNames.length > 1
+        ? `画师串：${artistNames.slice(0, 3).join(' / ')}${artistNames.length > 3 ? ' 等' : ''}`
+        : `画师：${artistNames[0] || inner}`;
+    return {
+      zh: `${label}${weightSuffix}`,
+      isKnown: false, // 标记 isKnown: false，方便点击翻译时再请副 AI 补充画师风格特征
+      isArtist: true,
+    };
+  }
+
+  // 年份标签
+  const yearMatch = inner.match(/^year\s*(20\d{2})$/i);
+  if (yearMatch) {
+    return {
+      zh: `${yearMatch[1]}年画风${weightSuffix}`,
+      isKnown: true,
+      isArtist: false,
+    };
+  }
+
+  // 词典直查（同时兼容下划线与空格）
+  const norm = inner.toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  if (LOCAL_TAG_ZH_DICT[norm]) {
+    return {
+      zh: `${LOCAL_TAG_ZH_DICT[norm]}${weightSuffix}`,
+      isKnown: true,
+      isArtist: false,
+    };
+  }
+
+  // 多词组合权重块（如 1.2::soft lighting, warm colors::）尝试逐个本地翻译
+  if (inner.includes(',')) {
+    const subs = inner
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const translated = subs.map((s) => {
+      const k = s.toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+      return LOCAL_TAG_ZH_DICT[k] || '';
+    });
+    if (translated.length > 0 && translated.every(Boolean)) {
+      return {
+        zh: `${translated.join('、')}${weightSuffix}`,
+        isKnown: true,
+        isArtist: false,
+      };
+    }
+  }
+
+  return {
+    zh: '',
+    isKnown: false,
+    isArtist: false,
+  };
+}
+
+/**
+ * 调用副 AI 批量翻译英文提示词与画师串（含简要画风特征说明），返回 { 原词: 中文翻译 }
+ */
+export async function translateAuditTagsWithAI(rawTokens, cfg = getConfig()) {
+  const unique = Array.from(
+    new Set(
+      (rawTokens || [])
+        .map((t) => String(t || '').trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 140);
+  if (unique.length === 0) return {};
+
+  const sysPrompt = `你是精通 NovelAI / Danbooru 英文提示词与画师串的中文翻译助手。
+请把用户提供的词条数组逐一翻译为简洁易懂的中文对照，严格只输出一个 JSON 对象，key 必须与输入原词逐字完全一致，value 为简明中文：
+1. 普通画质/光影/构图/负面词：给 2~10 字的准确中文意思；若原词带权重（如 1.3::...:: / -1.2::...:: / {tag}），在括号里标出权重作用，例如 "写实皮肤质感 (×1.3)"、"害羞斜线 (反向-1.2)"。
+2. 画师标签（artist:xxx 或多个 artist: 组合）：格式如 "画师名（简要画风特点，如厚涂/日系平涂/写实/水彩等，不认识的冷门画师只写 画师名·风格词，切勿瞎编）"；若带权重如 0.4::artist:...::，在末尾标出 "(×0.4)"。
+3. 严禁漏词、改 key 或输出 JSON 之外的任何说明文字，内部思考尽量简短。`;
+
+  const userMsg = `请翻译以下 ${unique.length} 条提示词/画师串：\n${JSON.stringify(unique, null, 2)}`;
+
+  const maxTokens = Math.max(Number(cfg?.assistant?.maxTokens) || 0, 8192);
+  const raw = await callAssistantChat(
+    [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: userMsg },
+    ],
+    cfg,
+    { maxTokens }
+  );
+
+  const parsed = extractJsonBlock(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('副 AI 返回的翻译格式无效，请重试');
+  }
+
+  const out = {};
+  for (const tok of unique) {
+    if (typeof parsed[tok] === 'string' && parsed[tok].trim()) {
+      out[tok] = parsed[tok].trim();
+    } else {
+      // 宽松小写匹配兜底
+      const lower = tok.toLowerCase();
+      const matchedKey = Object.keys(parsed).find((k) => k.trim().toLowerCase() === lower);
+      if (matchedKey && typeof parsed[matchedKey] === 'string' && parsed[matchedKey].trim()) {
+        out[tok] = parsed[matchedKey].trim();
+      }
+    }
+  }
+  return out;
+}
+
+function summarizeDiffChangesForAI(label, textA, textB) {
+  const diff = computeTagDiff(textA, textB);
+  const removed = (diff.leftTokens || []).filter((x) => x.status === 'diff').map((x) => x.raw);
+  const added = (diff.rightTokens || []).filter((x) => x.status === 'diff').map((x) => x.raw);
+  if (removed.length === 0 && added.length === 0) {
+    return `【${label}】两侧完全一致（无改动）`;
+  }
+  return [
+    `【${label}】`,
+    `- 左侧被删/改动的词（${removed.length} 项）：${removed.length ? removed.slice(0, 80).join(', ') : '(无)'}`,
+    `- 右侧新增/改后的词（${added.length} 项）：${added.length ? added.slice(0, 80).join(', ') : '(无)'}`,
+  ].join('\n');
+}
+
+function isVisionUnsupportedError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    /(image|vision|multimodal|image_url|inline_data|media|picture|attachment)/i.test(msg) &&
+    /(not support|unsupported|invalid|cannot|doesn't support|does not support|400|422|unrecognized|unknown)/i.test(msg)
+  );
+}
+
+/**
+ * 带左右对比图与完整词条差异，向副 AI 发起多轮追问与保真迭代修复
+ * - 自动将对比图压缩为轻量 JPEG 发给多模态副 AI（兼容 OpenAI 兼容 / Gemini 原生 / 酒馆后端转发）
+ * - 若目标副 AI 模型不支持识图，自动无痛回退纯文本差异分析并标明 `fallbackTextOnly: true`
+ */
+export async function followUpStyleDiagnosisWithAI({
+  styleName = '当前画风',
+  leftLabel = '左侧原版',
+  rightLabel = '右侧修改版',
+  leftPreset = {},
+  rightPreset = {},
+  scope = 'both',
+  testPrompt = '',
+  seed = 0,
+  leftImageSrc = '',
+  rightImageSrc = '',
+  attachImages = true,
+  history = [],
+  userMessage = '',
+  initialRootCause = '',
+  initialSummary = '',
+  cfg = getConfig(),
+} = {}) {
+  const q = String(userMessage || '').trim();
+  if (!q) {
+    throw new Error('请先输入你想追问的问题（或点上方快捷问题）');
+  }
+
+  const lp = leftPreset || {};
+  const rp = rightPreset || {};
+  const scopeDesc =
+    scope === 'pos_only'
+      ? '本次仅修改了正面提示词（负面沿用左侧）'
+      : scope === 'neg_only'
+        ? '本次仅修改了负面提示词（正面沿用左侧）'
+        : '本次同时修改了正面与负面提示词';
+
+  const diffSummary = [
+    summarizeDiffChangesForAI('前置画风词', lp.fixedPrompt, rp.fixedPrompt),
+    summarizeDiffChangesForAI('后置补充词', lp.fixedPromptEnd, rp.fixedPromptEnd),
+    summarizeDiffChangesForAI('负面提示词', lp.negativePrompt, rp.negativePrompt),
+  ].join('\n\n');
+
+  const sysPrompt = `你是精通 NovelAI（V3 / V4 / V4.5 / V5）画风调校、对比图视觉诊断与画师串保真微调的专家助手。
+用户刚刚对画风预设做了整理/修改，并用相同种子生成了「左侧（原版）」与「右侧（修改版）」的对比测试图，现在带着对比图（或词条差异）向你追问原因并希望迭代改进。
+
+核心诊断经验（请务必牢记）：
+1. **看图说话 + 对照精确改动列表**：如果附带了图1（左图/原版）与图2（右图/修改版），请先肉眼观察两张图的画风差异（如厚涂写实变成二次元平涂、立体感/皮肤质感丢失、色调发灰、人物脸崩、构图跑偏等），再严格结合下方【精确删改清单】，一针见血找出**具体是哪几个词的删/增/挪动**导致了画风剧变！
+2. **特别排查 NovelAI 高发画风漂移元凶**：
+   - 删掉了负面词里的「负面画师反推词」（如 \`0.4::artist:nameo...::\` 这类专门用来排斥二次元/平涂、把画面拉向厚涂/写实的核心定型词）；
+   - 把原本在前置词的画风/材质/皮肤词挪到了后置词，或凭空新增了大量 \`cinematic lighting / realistic skin texture / smooth skin / pale skin\` 破坏了原有质感平衡；
+   - 删掉了负面词中原本压制漫画网点、平涂、涂鸦或重复强化的词，导致画风回弹成默认二次元；
+   - 过度削弱核心画师权重，或误改了原本起化学反应的标签顺序/括号强度。
+3. **保真迭代原则**：给出新一版修订方案时，务必**以左侧原版为底稿做最小外科手术式修改**——把造成画风跑偏的误改全部恢复原样，只精准动导致用户原始问题（如语法错/性别偏置/特定崩坏）的那极少数标签！
+
+必须严格只输出一个合法 JSON 对象（不要在 JSON 外输出解释；请保持内部思考简短直接），格式如下：
+{
+  "analysis": "用大白话详细回答用户的追问（3~8句）：1) 先描述左图与右图的画面/画风差别；2) 明确点名具体是哪几个标签的删除/新增/挪动造成了画风变丑或跑偏，并解释它们在 NovelAI 里的真实作用；3) 给出如何在解决原问题的基础上保住左图原画风的方案。",
+  "causeTags": ["关键元凶改动1（简短中文+原标签）", "关键元凶改动2"],
+  "summary": "1句话总结本次修订思路",
+  "hasPatch": true,
+  "fixedPrompt": "新一轮保真修订后的完整前置画风词（英文逗号分隔；若无需改动可与左侧原版一致）",
+  "fixedPromptEnd": "新一轮保真修订后的完整后置补充词（英文逗号分隔；原版为空且不需要时请留空）",
+  "negativePrompt": "新一轮保真修订后的完整负面提示词（英文逗号分隔；务必保留对画风起反推定型作用的词）"
+}`;
+
+  const contextBlock = [
+    `画风名称：${styleName}`,
+    `左侧标签：${leftLabel} ｜ 右侧标签：${rightLabel}`,
+    `当前对比范围：${scopeDesc}`,
+    testPrompt ? `试画测试主体词：${testPrompt}` : '',
+    seed ? `对比种子：${seed}` : '',
+    initialRootCause ? `上一轮诊断结论：${initialRootCause}` : '',
+    initialSummary ? `上一轮整理摘要：${initialSummary}` : '',
+    `\n=== 左侧（${leftLabel}）完整词条 ===`,
+    `前置词：${lp.fixedPrompt || '(空)'}`,
+    `后置词：${lp.fixedPromptEnd || '(空)'}`,
+    `负面词：${lp.negativePrompt || '(空)'}`,
+    `\n=== 右侧（${rightLabel}）当前完整词条 ===`,
+    `前置词：${rp.fixedPrompt || '(空)'}`,
+    `后置词：${rp.fixedPromptEnd || '(空)'}`,
+    `负面词：${rp.negativePrompt || '(空)'}`,
+    `\n=== 左右精确删改清单 ===`,
+    diffSummary,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  // 准备多模态图片（仅附带当前这一轮的最新对比图，控制请求体积）
+  let leftDataUrl = '';
+  let rightDataUrl = '';
+  if (attachImages) {
+    if (leftImageSrc) {
+      leftDataUrl = await prepareVisionImageDataUrl(leftImageSrc, { maxSide: 768, quality: 0.85 });
+    }
+    if (rightImageSrc) {
+      rightDataUrl = await prepareVisionImageDataUrl(rightImageSrc, { maxSide: 768, quality: 0.85 });
+    }
+  }
+  const hasImages = Boolean(leftDataUrl || rightDataUrl);
+
+  const messages = [{ role: 'system', content: sysPrompt }];
+
+  // 附加历史追问上下文（最多保留最近 6 轮，纯文本摘要防止 token 爆炸）
+  const recentHistory = Array.isArray(history) ? history.slice(-12) : [];
+  if (recentHistory.length > 0) {
+    messages.push({
+      role: 'user',
+      content: `以下是当前画风预设与前后版本的基准信息：\n${contextBlock}`,
+    });
+    messages.push({
+      role: 'assistant',
+      content: '已了解左右版本的完整词条与删改差异，请发送你的追问。',
+    });
+    for (const h of recentHistory) {
+      if (!h) continue;
+      if (h.role === 'user' && h.text) {
+        messages.push({ role: 'user', content: String(h.text) });
+      } else if (h.role === 'assistant' && (h.analysis || h.summary)) {
+        messages.push({
+          role: 'assistant',
+          content: JSON.stringify({
+            analysis: h.analysis || '',
+            summary: h.summary || '',
+            fixedPrompt: h.fixedPrompt ?? '',
+            fixedPromptEnd: h.fixedPromptEnd ?? '',
+            negativePrompt: h.negativePrompt ?? '',
+          }),
+        });
+      }
+    }
+  }
+
+  const finalTextPrompt =
+    recentHistory.length > 0
+      ? `【最新一次对比基准与删改清单】\n${contextBlock}\n\n【用户追问】\n${q}`
+      : `${contextBlock}\n\n【用户追问】\n${q}`;
+
+  if (hasImages) {
+    const contentParts = [{ type: 'text', text: finalTextPrompt }];
+    if (leftDataUrl) {
+      contentParts.push({ type: 'text', text: `【图 1（左侧：${leftLabel}）】` });
+      contentParts.push({ type: 'image_url', image_url: { url: leftDataUrl } });
+    }
+    if (rightDataUrl) {
+      contentParts.push({ type: 'text', text: `【图 2（右侧：${rightLabel}）】` });
+      contentParts.push({ type: 'image_url', image_url: { url: rightDataUrl } });
+    }
+    messages.push({ role: 'user', content: contentParts });
+  } else {
+    messages.push({ role: 'user', content: finalTextPrompt });
+  }
+
+  const maxTokens = Math.max(Number(cfg?.assistant?.maxTokens) || 0, 8192);
+  let raw = '';
+  let usedImages = hasImages;
+  let fallbackTextOnly = false;
+
+  try {
+    raw = await callAssistantChat(messages, cfg, { maxTokens });
+  } catch (err) {
+    if (hasImages && isVisionUnsupportedError(err)) {
+      usedImages = false;
+      fallbackTextOnly = true;
+      raw = await callAssistantChat(stripImagesFromMessages(messages), cfg, { maxTokens });
+    } else {
+      throw err;
+    }
+  }
+
+  const parsed = extractJsonBlock(raw);
+  if (!parsed || typeof parsed !== 'object') {
+    const cleanText = String(raw || '')
+      .replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '')
+      .trim();
+    return {
+      analysis: cleanText || '副 AI 已回复但未能解析结构化内容。',
+      causeTags: [],
+      summary: '',
+      hasPatch: false,
+      fixedPrompt: String(rp.fixedPrompt || ''),
+      fixedPromptEnd: String(rp.fixedPromptEnd || ''),
+      negativePrompt: String(rp.negativePrompt || ''),
+      usedImages,
+      fallbackTextOnly,
+      provider: getAssistantProvider(cfg),
+      model: getActiveAssistantModel(cfg),
+    };
+  }
+
+  const nextPos = typeof parsed.fixedPrompt === 'string' ? parsed.fixedPrompt.trim() : String(rp.fixedPrompt || '');
+  const nextEnd =
+    typeof parsed.fixedPromptEnd === 'string' ? parsed.fixedPromptEnd.trim() : String(rp.fixedPromptEnd || '');
+  const nextNeg =
+    typeof parsed.negativePrompt === 'string' ? parsed.negativePrompt.trim() : String(rp.negativePrompt || '');
+  const patchDiffers =
+    nextPos !== String(rp.fixedPrompt || '').trim() ||
+    nextEnd !== String(rp.fixedPromptEnd || '').trim() ||
+    nextNeg !== String(rp.negativePrompt || '').trim();
+
+  return {
+    analysis: String(parsed.analysis || parsed.rootCause || parsed.summary || '已完成对比原因分析').trim(),
+    causeTags: Array.isArray(parsed.causeTags)
+      ? parsed.causeTags.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
+      : [],
+    summary: String(parsed.summary || '').trim(),
+    hasPatch: parsed.hasPatch !== false && (patchDiffers || typeof parsed.fixedPrompt === 'string'),
+    fixedPrompt: nextPos,
+    fixedPromptEnd: nextEnd,
+    negativePrompt: nextNeg,
+    usedImages,
+    fallbackTextOnly,
+    provider: getAssistantProvider(cfg),
+    model: getActiveAssistantModel(cfg),
+  };
+}
+

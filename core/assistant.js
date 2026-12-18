@@ -587,6 +587,105 @@ export async function fetchAssistantModels(cfg = getConfig()) {
   return ids;
 }
 
+function parseDataUrl(url) {
+  const m = String(url || '').match(/^data:([^;]+);base64,([\s\S]+)$/i);
+  if (!m) return null;
+  return { mimeType: m[1].trim(), data: m[2].trim() };
+}
+
+function convertOpenAiContentToGeminiParts(content) {
+  if (typeof content === 'string') {
+    return content ? [{ text: content }] : [];
+  }
+  if (!Array.isArray(content)) {
+    const s = String(content || '');
+    return s ? [{ text: s }] : [];
+  }
+  const parts = [];
+  for (const item of content) {
+    if (!item) continue;
+    if (typeof item === 'string') {
+      if (item) parts.push({ text: item });
+      continue;
+    }
+    if (item.type === 'text' && typeof item.text === 'string' && item.text) {
+      parts.push({ text: item.text });
+      continue;
+    }
+    if (item.type === 'image_url') {
+      const rawUrl = typeof item.image_url === 'string' ? item.image_url : item.image_url?.url || '';
+      const parsed = parseDataUrl(rawUrl);
+      if (parsed) {
+        parts.push({
+          inline_data: {
+            mime_type: parsed.mimeType,
+            data: parsed.data,
+          },
+        });
+      }
+    }
+  }
+  return parts;
+}
+
+/**
+ * 将多模态消息列表降级为纯文本消息（当目标副 AI 模型不支持识图时自动回退）
+ */
+export function stripImagesFromMessages(messages) {
+  return (messages || []).map((m) => {
+    if (!m || !Array.isArray(m.content)) return m;
+    const textOnly = m.content
+      .filter((p) => p && (typeof p === 'string' || p.type === 'text'))
+      .map((p) => (typeof p === 'string' ? p : p.text || ''))
+      .join('\n')
+      .trim();
+    return { ...m, content: textOnly };
+  });
+}
+
+/**
+ * 将任意图片地址（data URL / blob URL / 酒馆服务端路径）压缩转为轻量 JPEG Data URL，
+ * 以便稳定附带给副 AI 识图（避免 PNG 过大触发反代/接口请求体超限）
+ */
+export async function prepareVisionImageDataUrl(src, { maxSide = 768, quality = 0.86 } = {}) {
+  const raw = String(src || '').trim();
+  if (!raw) return '';
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return raw.startsWith('data:image/') ? raw : '';
+  }
+
+  return await new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width || 1;
+        const h = img.naturalHeight || img.height || 1;
+        const scale = Math.min(1, maxSide / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(raw.startsWith('data:image/') ? raw : '');
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, tw, th);
+        ctx.drawImage(img, 0, 0, tw, th);
+        const out = canvas.toDataURL('image/jpeg', quality);
+        resolve(out && out.startsWith('data:image/') ? out : raw.startsWith('data:image/') ? raw : '');
+      } catch {
+        resolve(raw.startsWith('data:image/') ? raw : '');
+      }
+    };
+    img.onerror = () => resolve(raw.startsWith('data:image/') ? raw : '');
+    img.src = raw;
+  });
+}
+
 /**
  * 调用复用酒馆当前 API（100% 复刻酒馆聊天补全后端通路）
  */
@@ -654,7 +753,7 @@ async function callGeminiNative(messages, cfg, { maxTokens = 1024 } = {}) {
     return await postStChatGenerate(payload);
   }
 
-  // 浏览器直连原生 Gemini REST API
+  // 浏览器直连原生 Gemini REST API（完整支持纯文本与多模态 image_url 识图消息）
   const base = normalizeGeminiBaseUrl(rawUrl);
   const url = buildGeminiUrl(base, `/models/${encodeURIComponent(model)}:generateContent`, keyOrPwd);
 
@@ -663,12 +762,24 @@ async function callGeminiNative(messages, cfg, { maxTokens = 1024 } = {}) {
   for (const m of messages || []) {
     if (!m || !m.content) continue;
     if (m.role === 'system') {
-      sysTexts.push(String(m.content));
+      if (typeof m.content === 'string') {
+        sysTexts.push(m.content);
+      } else if (Array.isArray(m.content)) {
+        const txt = m.content
+          .filter((p) => p && (typeof p === 'string' || p.type === 'text'))
+          .map((p) => (typeof p === 'string' ? p : p.text || ''))
+          .join('\n')
+          .trim();
+        if (txt) sysTexts.push(txt);
+      }
     } else {
-      contents.push({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(m.content) }],
-      });
+      const parts = convertOpenAiContentToGeminiParts(m.content);
+      if (parts.length > 0) {
+        contents.push({
+          role: m.role === 'assistant' ? 'model' : 'user',
+          parts,
+        });
+      }
     }
   }
   if (contents.length === 0) {
