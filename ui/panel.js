@@ -2210,29 +2210,29 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                   .join('')}
               </select>
             </div>
-            <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '更换预览图' : '上传预览图'}</button>
+            <div class="hm-btn-group hm-style-prev-btns">
+              <button type="button" class="hm-btn hm-btn-sm" id="hm-s-upload-style-prev">${stylePreset.previewImageId ? '换图' : '传图'}</button>
               ${stylePreset.previewImageId && stylePreset.previewSource === 'auto' ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-s-lock-style-prev" title="锁定当前自动预览图，以后新出图不再覆盖">锁定</button>` : ''}
               ${stylePreset.previewImageId ? `<button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-s-clear-style-prev">清除</button>` : ''}
               <input type="file" id="hm-s-style-prev-file" accept="image/*" style="display:none;" />
             </div>
-            <div class="hm-hint" id="hm-style-preview-hint" style="margin-top:2px;">${
+            <div class="hm-hint" id="hm-style-preview-hint" style="margin-top:0;">${
               stylePreset.previewImageId
                 ? stylePreset.previewSource === 'auto'
-                  ? '自动跟随最新出图 · 点「锁定」或上传/推送后不再覆盖'
-                  : '已手动锁定预览图 · 点击左侧高清图可放大查看'
+                  ? '自动跟图 · 锁定或换图后固定'
+                  : '已锁定 · 点左侧图可放大'
                 : cfg.styles.autoPreviewFromGen !== false
-                  ? '暂无预览 · 使用本画风出图将自动设为预览，传图后锁定'
-                  : '传图后按原图清晰度保存，不糊脸'
+                  ? '暂无预览 · 出图自动生成'
+                  : '传图后按原图清晰度保存'
             }</div>
             ${(() => {
               const curIdx = Math.max(0, visibleStyleNames.indexOf(styleId));
               const canStep = visibleStyleNames.length > 1;
               return `
                 <div class="hm-style-preview-pager">
-                  <button type="button" class="hm-btn hm-btn-xs hm-style-pager-btn" id="hm-s-prev-style"${canStep ? '' : ' disabled'} title="切换到上一个画风预设">‹ 上一个</button>
+                  <button type="button" class="hm-btn hm-btn-xs hm-style-pager-btn" id="hm-s-prev-style"${canStep ? '' : ' disabled'} title="上一个画风预设" aria-label="上一个画风预设"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></button>
                   <span class="hm-style-pager-pos">${curIdx + 1} / ${visibleStyleNames.length}</span>
-                  <button type="button" class="hm-btn hm-btn-xs hm-style-pager-btn" id="hm-s-next-style"${canStep ? '' : ' disabled'} title="切换到下一个画风预设">下一个 ›</button>
+                  <button type="button" class="hm-btn hm-btn-xs hm-style-pager-btn" id="hm-s-next-style"${canStep ? '' : ' disabled'} title="下一个画风预设" aria-label="下一个画风预设"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></button>
                 </div>
               `;
             })()}
@@ -3061,8 +3061,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       const hintEl = contentEl.querySelector('#hm-style-preview-hint');
       if (hintEl && !stylePreset.previewImageId) {
         hintEl.textContent = e.target.checked
-          ? '暂无预览 · 使用本画风出图将自动设为预览，传图后锁定'
-          : '传图后按原图清晰度保存，不糊脸';
+          ? '暂无预览 · 出图自动生成'
+          : '传图后按原图清晰度保存';
       }
     });
     const syncFixedPre = (e) => {
@@ -4304,7 +4304,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         prevBox.onclick = () => openLightbox({ src: url, rawTag: curStyleId });
         const hintEl = contentEl.querySelector('#hm-style-preview-hint');
         if (hintEl && curPreset.previewSource === 'auto') {
-          hintEl.textContent = '自动跟随最新出图 · 点「锁定」或上传/推送后不再覆盖';
+          hintEl.textContent = '自动跟图 · 锁定或换图后固定';
         }
       })
       .catch(() => {});

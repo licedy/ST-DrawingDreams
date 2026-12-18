@@ -5467,18 +5467,35 @@ body.hm-sync-resizing * {
   min-width: 0;
 }
 
+.hm-style-prev-btns {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 5px;
+}
+
+.hm-style-prev-btns .hm-btn {
+  padding: 0 9px;
+  white-space: nowrap;
+}
+
 .hm-style-preview-pager {
   margin-top: auto;
-  padding-top: 6px;
+  padding-top: 4px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .hm-style-pager-btn {
-  min-width: 66px;
-  padding: 0 9px;
+  width: 30px;
+  min-width: 30px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .hm-style-pager-pos {
