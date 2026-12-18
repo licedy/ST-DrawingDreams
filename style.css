@@ -4953,6 +4953,460 @@ body.hm-sync-resizing * {
   background: var(--hm-surface);
 }
 
+/* 独立「当前对比」动态页签与专注对比顶栏 */
+.hm-audit-tabs {
+  flex-wrap: wrap;
+}
+
+.hm-audit-tab-compare-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  overflow: hidden;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.hm-audit-tab-compare-wrap.is-active {
+  background: var(--hm-accent);
+  border-color: var(--hm-accent);
+  color: var(--hm-accent-text);
+}
+
+.hm-audit-tab-compare-btn {
+  min-height: 30px;
+  padding: 0 6px 0 11px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.hm-audit-tab-compare-x {
+  width: 24px;
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.78;
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 0.14s ease, background 0.14s ease;
+}
+
+.hm-audit-tab-compare-x:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.12);
+}
+
+.hm-compare-focus-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-compare-focus-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hm-ab-panel-focus {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* v0.4.14 体检对比工作台：3 模式测试词栏、维度筛选、自选 PK、每组测试词与胜负标记、双方案实时编辑、AI 重新生成 */
+.hm-pa-testbar-v2 {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hm-pa-testbar-top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hm-pa-mode-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.hm-pa-dim-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hm-pa-scene-preview {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+}
+
+.hm-pa-scene-preview-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.hm-pa-scene-en,
+.hm-pa-scene-zh {
+  font-size: 12px;
+  line-height: 1.48;
+  word-break: break-word;
+}
+
+.hm-pa-scene-en {
+  color: var(--hm-text);
+}
+
+.hm-pa-scene-zh {
+  color: var(--hm-text-muted);
+}
+
+.hm-pa-manual-wrap,
+.hm-pa-queue-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-pa-manual-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hm-pa-manual-zh {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--hm-text-muted);
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--hm-surface);
+  border: 1px dashed var(--hm-border-strong);
+}
+
+.hm-pa-queue-idea-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.hm-pa-queue-idea-row .hm-input {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.hm-pa-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.hm-pa-queue-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface);
+}
+
+.hm-pa-queue-fields {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hm-pa-queue-fields .hm-input {
+  font-size: 12px;
+  padding: 5px 8px;
+  min-height: 28px;
+}
+
+/* 自选任意两套 PK 对比条 */
+.hm-scan-custom-cmp {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+}
+
+.hm-scan-custom-cmp .hm-select {
+  max-width: 210px;
+}
+
+/* 对比组头部：维度标签、胜负打分、移除单组按钮与下方测试词中英对照 */
+.hm-ab-dim-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  border: 1px solid var(--hm-accent-border);
+}
+
+.hm-ab-scoreboard {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  border: 1px solid var(--hm-accent-border);
+}
+
+.hm-ab-verdict-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+}
+
+.hm-ab-verdict-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--hm-border-strong);
+  background: var(--hm-surface);
+  color: var(--hm-text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.hm-ab-verdict-btn:hover {
+  border-color: var(--hm-accent-border);
+  color: var(--hm-text);
+}
+
+.hm-ab-verdict-btn.is-active {
+  background: var(--hm-accent);
+  border-color: var(--hm-accent);
+  color: var(--hm-accent-text);
+  font-weight: 600;
+}
+
+.hm-ab-verdict-btn.is-active.is-left {
+  background: #c86d27;
+  border-color: #c86d27;
+  color: #fff;
+}
+
+.hm-ab-verdict-btn.is-active.is-right {
+  background: #1b8a7a;
+  border-color: #1b8a7a;
+  color: #fff;
+}
+
+.hm-ab-pair-del {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--hm-border);
+  background: transparent;
+  color: var(--hm-text-muted);
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.hm-ab-pair-head .hm-ab-pair-del:first-of-type {
+  margin-left: auto;
+}
+
+.hm-ab-verdict-group + .hm-ab-pair-del {
+  margin-left: 4px;
+}
+
+.hm-ab-pair-del:hover {
+  background: rgba(214, 72, 72, 0.14);
+  border-color: rgba(214, 72, 72, 0.45);
+  color: #d64848;
+}
+
+.hm-ab-pair-prompt {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--hm-border);
+  background: var(--hm-surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hm-ab-pair-prompt-en {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--hm-text);
+  word-break: break-word;
+}
+
+.hm-ab-pair-prompt-zh {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--hm-text-muted);
+  word-break: break-word;
+}
+
+/* 双方案实时左右并排编辑面板 */
+.hm-sim-edit-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+@media (max-width: 720px) {
+  .hm-sim-edit-cols {
+    grid-template-columns: 1fr;
+  }
+}
+
+.hm-sim-edit-col {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hm-border-strong);
+  background: var(--hm-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hm-sim-edit-col.is-left {
+  border-top: 2px solid #d47a32;
+}
+
+.hm-sim-edit-col.is-right {
+  border-top: 2px solid #1f9483;
+}
+
+.hm-sim-edit-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hm-sim-edit-col-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--hm-text);
+  min-width: 0;
+}
+
+/* AI 回答/报错卡片内的「重新生成 / 重试」头栏与错误态 */
+.hm-fu-head-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hm-fu-msg.is-api-err {
+  border-color: rgba(214, 72, 72, 0.48);
+  background: rgba(214, 72, 72, 0.06);
+}
+
+.hm-fu-badge.is-err {
+  background: rgba(214, 72, 72, 0.14);
+  color: #c93b3b;
+  border-color: rgba(214, 72, 72, 0.4);
+}
+
+.hm-notice-inline-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.hm-audit-rootcause-head,
+.hm-audit-reply-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 5px;
+}
+
+.hm-audit-ai-reply-wrap {
+  margin-top: 8px;
+}
+
+.hm-audit-badge.is-ok {
+  background: rgba(34, 154, 88, 0.14);
+  color: #1f8a50;
+  border-color: rgba(34, 154, 88, 0.35);
+}
+
 
 
 

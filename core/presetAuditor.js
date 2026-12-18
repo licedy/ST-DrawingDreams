@@ -80,7 +80,7 @@ const NEGATIVE_ACCIDENTAL_RULES = [
 ];
 
 /**
- * 按顶层逗号切分提示词，同时保护 `weight::...::` 块内部不被拆碎
+ * 按顶层逗号切分提示词，同时智能识别 `weight::...::` 权重块（即使遇到孤立/奇数 "::" 也不会把后续整段吞并错乱）
  */
 export function splitPromptTokensPreserveWeights(rawText) {
   const working = String(rawText || '');
@@ -88,13 +88,37 @@ export function splitPromptTokensPreserveWeights(rawText) {
   const parts = [];
   let buf = '';
   let inWeightBlock = false;
-  for (let i = 0; i < working.length; i++) {
+  let i = 0;
+
+  while (i < working.length) {
+    // 检测权重开启标记：(-?\d+(?:\.\d+)?)::
+    const openerMatch = working.slice(i).match(/^(-?\d+(?:\.\d+)?)\s*::/);
+    if (openerMatch) {
+      const prevChar = i > 0 ? working[i - 1] : '';
+      const isBoundary = !prevChar || /[\s,，、\n\r:]/.test(prevChar);
+      if (isBoundary) {
+        if (inWeightBlock && buf.trim()) {
+          // 上一个权重块缺少闭合 "::"，在此切开以免后续全部粘连
+          parts.push(buf.trim());
+          buf = '';
+        }
+        buf += openerMatch[0];
+        i += openerMatch[0].length;
+        inWeightBlock = true;
+        continue;
+      }
+    }
+
+    // 检测闭合/孤立 "::"
     if (working[i] === ':' && working[i + 1] === ':') {
       buf += '::';
-      i++;
-      inWeightBlock = !inWeightBlock;
+      i += 2;
+      if (inWeightBlock) {
+        inWeightBlock = false;
+      }
       continue;
     }
+
     const ch = working[i];
     if ((ch === ',' || ch === '\n' || ch === '\r' || ch === '，' || ch === '、') && !inWeightBlock) {
       const t = buf.trim();
@@ -103,6 +127,7 @@ export function splitPromptTokensPreserveWeights(rawText) {
     } else {
       buf += ch;
     }
+    i++;
   }
   const tail = buf.trim();
   if (tail) parts.push(tail);
@@ -207,14 +232,26 @@ export function splitPromptSegments(text) {
 }
 
 /**
- * 提取一段提示词中所有有效标签原子
+ * 提取一段提示词中所有有效标签原子（自动记录是否处于负权重块 `-w::...::` 内，避免正面负权重抑制词被误报为正反冲突）
  */
 export function extractTagAtoms(text) {
-  const segs = splitPromptSegments(text);
+  const blocks = splitPromptTokensPreserveWeights(text);
   const atoms = [];
-  for (const seg of segs) {
-    const atom = normalizeTagAtom(seg);
-    if (atom) atoms.push({ raw: seg, norm: atom });
+  for (const blk of blocks) {
+    let inner = String(blk || '').trim();
+    if (!inner) continue;
+    let isNegWeight = false;
+    const wm = inner.match(/^(-?\d+(?:\.\d+)?)\s*::([\s\S]*?)(?:::\s*)?$/);
+    if (wm) {
+      const wVal = Number(wm[1]);
+      if (Number.isFinite(wVal) && wVal < 0) isNegWeight = true;
+      inner = wm[2];
+    }
+    const segs = splitPromptSegments(inner);
+    for (const seg of segs) {
+      const atom = normalizeTagAtom(seg);
+      if (atom) atoms.push({ raw: seg, norm: atom, isNegWeight });
+    }
   }
   return atoms;
 }
@@ -245,22 +282,158 @@ function checkBracketBalance(text) {
   return issues;
 }
 
+/**
+ * 确定性修复 NovelAI V4/V4.5/V5 的权重语法错误：
+ * - SD 风格 `(tag:1.4)` → `1.4::tag::`
+ * - 缺失闭合 `::`（如 `1.5::a, 1.3::b::` → `1.5::a::, 1.3::b::`）
+ * - 孤立残余 `::`（如 `::, 1.35::iuui`、`::dopey_(dopq)::`）
+ * - 相邻权重块缺逗号（如 `1.2::a:: 1.8::b::` → `1.2::a::, 1.8::b::`）
+ * - 权重块内末尾多余逗号与冗余空格（如 `0.1::foo,::` → `0.1::foo::`）
+ * - 可选将极端数值权重（|w| ≥ 3）温和限幅到安全区间（±2.0 内）
+ */
+function repairNaiWeightSyntaxAndClamp(rawText, { clampExtreme = true } = {}) {
+  let working = String(rawText || '');
+  let convertedSdCount = 0;
+  let repairedWeightBlocks = 0;
+  let clampedExtremeCount = 0;
+
+  // 1. 将 SD 风格 `(tag:1.4)` 转为 NAI V4 标准 `1.4::tag::`
+  working = working.replace(/\(([^()]+?)\s*:\s*(-?\d+(?:\.\d+)?)\)/g, (_, innerTag, weightStr) => {
+    const cleanInner = String(innerTag || '').trim().replace(/^,+|,+$/g, '').trim();
+    const wNum = Number(weightStr);
+    if (!cleanInner || !Number.isFinite(wNum)) return _;
+    convertedSdCount++;
+    return `${weightStr}::${cleanInner}::`;
+  });
+
+  // 2. 状态机精确修复 "::" 开闭配对、孤立 "::"、缺失逗号与块内首尾多余逗号/空格
+  const hasAnyDoubleColon = working.includes('::');
+  if (hasAnyDoubleColon) {
+    let out = '';
+    let inBlock = false;
+    let blockWeight = '';
+    let blockBody = '';
+    let i = 0;
+
+    const flushBlock = (wasAutoClosed = false) => {
+      let body = blockBody
+        .replace(/^[\s,]+|[\s,]+$/g, '')
+        .replace(/\s*,\s*/g, ', ')
+        .replace(/,\s*,+/g, ',')
+        .trim();
+      if (wasAutoClosed || body !== blockBody) {
+        repairedWeightBlocks++;
+      }
+      if (!body) {
+        // 空权重块直接丢弃
+        repairedWeightBlocks++;
+        inBlock = false;
+        blockWeight = '';
+        blockBody = '';
+        return;
+      }
+      let wStr = blockWeight;
+      const wNum = Number(wStr);
+      if (clampExtreme && Number.isFinite(wNum) && Math.abs(wNum) >= 3) {
+        wStr = wNum > 0 ? '2' : '-2';
+        clampedExtremeCount++;
+      }
+      if (out.trim() && !/,\s*$/.test(out)) {
+        out = `${out.replace(/\s+$/, '')}, `;
+      }
+      out += `${wStr}::${body}::`;
+      inBlock = false;
+      blockWeight = '';
+      blockBody = '';
+    };
+
+    while (i < working.length) {
+      // 匹配数值权重开启：(-?\d+(?:\.\d+)?)::
+      const opener = working.slice(i).match(/^(-?\d+(?:\.\d+)?)\s*::/);
+      if (opener) {
+        const prevChar = i > 0 ? working[i - 1] : '';
+        const isBoundary = !prevChar || /[\s,，、\n\r:]/.test(prevChar);
+        if (isBoundary) {
+          if (inBlock) {
+            // 前一块没闭合就来了新权重块 → 自动补闭合 "::"
+            flushBlock(true);
+          }
+          if (opener[0].includes(' ')) repairedWeightBlocks++;
+          inBlock = true;
+          blockWeight = opener[1];
+          blockBody = '';
+          i += opener[0].length;
+          continue;
+        }
+      }
+
+      // 匹配独立 "::"
+      if (working[i] === ':' && working[i + 1] === ':') {
+        i += 2;
+        if (inBlock) {
+          flushBlock(false);
+          // 闭合后若紧跟非逗号非结尾内容，自动补逗号分隔
+          const rest = working.slice(i);
+          if (rest.trim() && !/^\s*,/.test(rest)) {
+            out += ', ';
+            repairedWeightBlocks++;
+          }
+        } else {
+          // 块外出现孤立 "::" → 直接清理
+          repairedWeightBlocks++;
+        }
+        continue;
+      }
+
+      if (inBlock) {
+        blockBody += working[i];
+      } else {
+        out += working[i];
+      }
+      i++;
+    }
+
+    if (inBlock) {
+      // 结尾仍未闭合 → 自动补齐 "::"
+      flushBlock(true);
+    }
+    working = out;
+  }
+
+  return {
+    text: working,
+    convertedSdCount,
+    repairedWeightBlocks,
+    clampedExtremeCount,
+  };
+}
+
 function checkNaiWeightSyntax(text) {
   const s = String(text || '');
   const issues = [];
   const matches = s.match(/::/g);
   const count = matches ? matches.length : 0;
+  // 除了检测总数为奇数，也检测是否有孤立 "::"、未闭合嵌套开块或块间缺逗号
+  const syntaxProbe = repairNaiWeightSyntaxAndClamp(s, { clampExtreme: false });
   if (count % 2 !== 0) {
     issues.push({
       severity: 'error',
       code: 'weight_syntax',
       detail: `检测到奇数个权重分隔符 "::"（共 ${count} 处），缺少闭合 "::" 会导致后续全部提示词被错误加权`,
+      autoFixable: true,
+    });
+  } else if (syntaxProbe.repairedWeightBlocks > 0) {
+    issues.push({
+      severity: 'warn',
+      code: 'weight_syntax',
+      detail: `检测到 ${syntaxProbe.repairedWeightBlocks} 处 "::" 权重格式不规范（如孤立 "::"、权重块间缺少逗号或块内首尾多余逗号/空格）`,
+      autoFixable: true,
     });
   }
 
   // 检测极端数值权重（|weight| >= 3，NAI V4/V4.5/V5 正常推荐 0.5 ~ 2.0）
   const extremeHits = [];
-  const weightPrefixRe = /(?:^|[,\s\n])(-?\d+(?:\.\d+)?)::\s*([^,:]{1,42})/g;
+  const weightPrefixRe = /(?:^|[,\s\n:])(-?\d+(?:\.\d+)?)\s*::\s*([^,:]{1,42})/g;
   let m;
   while ((m = weightPrefixRe.exec(s)) !== null) {
     const w = Number(m[1]);
@@ -273,7 +446,8 @@ function checkNaiWeightSyntax(text) {
     issues.push({
       severity: 'warn',
       code: 'extreme_weight',
-      detail: `包含 ${extremeHits.length} 处过高/过激数值权重（|权重| ≥ 3）：${sample}${extremeHits.length > 4 ? ' 等' : ''}。NAI 权重过高极易碾压正文人物/剧情词，引发性别错乱、过拟合或崩图（通常建议控制在 0.5~2.0 内）`,
+      detail: `包含 ${extremeHits.length} 处过高/过激数值权重（|权重| ≥ 3）：${sample}${extremeHits.length > 4 ? ' 等' : ''}。NAI 权重过高极易碾压正文人物/剧情词，引发性别错乱、过拟合或崩图（本地清洗可自动温和回调至 ±2.0 内）`,
+      autoFixable: true,
     });
   }
 
@@ -284,7 +458,8 @@ function checkNaiWeightSyntax(text) {
     issues.push({
       severity: 'warn',
       code: 'sd_weight_hint',
-      detail: `包含 SD 风格权重语法 ${sample}（NovelAI 推荐使用 {tag} 或 1.2::tag::）`,
+      detail: `包含 ${sdWeights.length} 处 SD 风格权重语法如 ${sample}（NovelAI 推荐使用 1.2::tag::，本地清洗可一键自动转换）`,
+      autoFixable: true,
     });
   }
   return issues;
@@ -357,7 +532,9 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
         field: f.key,
         fieldLabel: f.label,
         detail: wIss.detail,
+        autoFixable: Boolean(wIss.autoFixable),
       });
+      if (wIss.autoFixable) hasAutoFixable = true;
     }
 
     // 3. 全角中文标点检查
@@ -475,24 +652,27 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
           }
         }
       } else {
-        if (posSeenMap.has(a.norm) && posSeenMap.get(a.norm) !== f.label) {
-          localDupes.add(`${a.norm}（与${posSeenMap.get(a.norm)}重复）`);
-        } else if (!posSeenMap.has(a.norm)) {
-          posSeenMap.set(a.norm, f.label);
-        }
-        posAtomSet.add(a.norm);
+        // 正面词里的负权重块（如 -0.7::deformed::、-2::text::）属于“反向抑制词”，不算正向断言，不触发正反冲突或正向偏置误报
+        if (!a.isNegWeight) {
+          if (posSeenMap.has(a.norm) && posSeenMap.get(a.norm) !== f.label) {
+            localDupes.add(`${a.norm}（与${posSeenMap.get(a.norm)}重复）`);
+          } else if (!posSeenMap.has(a.norm)) {
+            posSeenMap.set(a.norm, f.label);
+          }
+          posAtomSet.add(a.norm);
 
-        // 收集年份标签（兼容 year 2025 与 year2025）
-        const ym = a.norm.match(/^year\s*(20\d{2})$/);
-        if (ym) foundYears.add(`year ${ym[1]}`);
+          // 收集年份标签（兼容 year 2025 与 year2025）
+          const ym = a.norm.match(/^year\s*(20\d{2})$/);
+          if (ym) foundYears.add(`year ${ym[1]}`);
 
-        // 检查性别/体型/特定 IP 偏置污染词
-        for (const rule of SUBJECT_BIAS_RULES) {
-          if (rule.re.test(a.norm)) {
-            if (!biasHits.some((h) => h.tag === a.norm)) {
-              biasHits.push({ tag: a.norm, reason: rule.reason, fieldLabel: f.label });
+          // 检查性别/体型/特定 IP 偏置污染词
+          for (const rule of SUBJECT_BIAS_RULES) {
+            if (rule.re.test(a.norm)) {
+              if (!biasHits.some((h) => h.tag === a.norm)) {
+                biasHits.push({ tag: a.norm, reason: rule.reason, fieldLabel: f.label });
+              }
+              break;
             }
-            break;
           }
         }
       }
@@ -745,12 +925,23 @@ export function auditAllStylePresets(cfg = getConfig()) {
 }
 
 /**
- * 清洗单段提示词（去首尾残留引号 + 全角标点转半角 + 规范 Artist: + 去多余空逗号 + 顺序去重）
+ * 清洗单段提示词（去首尾残留引号 + 全角标点转半角 + 规范 Artist:/year 空格 + SD 权重转 NAI 权重 + 修复 "::" 权重配对与闭合 + 温和回调极端权重 + 去多余空逗号 + 顺序去重）
  */
 function cleanPromptField(rawText, externalSeenPos = null) {
   const orig = String(rawText || '');
   if (!orig.trim()) {
-    return { text: '', changed: false, removedDupes: 0, fixedPunct: false, strippedQuotes: false, fixedArtistCase: false };
+    return {
+      text: '',
+      changed: false,
+      removedDupes: 0,
+      fixedPunct: false,
+      strippedQuotes: false,
+      fixedArtistCase: false,
+      fixedYearSpace: false,
+      convertedSdCount: 0,
+      repairedWeightBlocks: 0,
+      clampedExtremeCount: 0,
+    };
   }
 
   let strippedQuotes = false;
@@ -778,34 +969,19 @@ function cleanPromptField(rawText, externalSeenPos = null) {
     fixedYearSpace = true;
   }
 
-  // 按逗号切分时跟踪是否正处于 `weight::...::` 块内部，块内部不乱拆以保护权重结构
-  const parts = [];
-  let buf = '';
-  let inWeightBlock = false;
-  for (let i = 0; i < working.length; i++) {
-    if (working[i] === ':' && working[i + 1] === ':') {
-      buf += '::';
-      i++;
-      inWeightBlock = !inWeightBlock;
-      continue;
-    }
-    const ch = working[i];
-    if ((ch === ',' || ch === '\n' || ch === '\r') && !inWeightBlock) {
-      parts.push(buf);
-      buf = '';
-    } else {
-      buf += ch;
-    }
-  }
-  if (buf) parts.push(buf);
+  // 修复 SD 权重 `(tag:1.4)` → `1.4::tag::`、修复奇数/孤立/缺逗号 "::" 权重块，并将极端权重(|w|>=3)温和回调到 ±2.0
+  const weightFix = repairNaiWeightSyntaxAndClamp(working, { clampExtreme: true });
+  working = weightFix.text;
 
+  // 智能切分顶层标签并顺序去重
+  const parts = splitPromptTokensPreserveWeights(working);
   const seen = externalSeenPos || new Set();
   const kept = [];
   let removedDupes = 0;
 
   for (const part of parts) {
     const trimmed = part.trim().replace(/\s+/g, ' ');
-    if (!trimmed) continue;
+    if (!trimmed || trimmed === '::') continue;
     const norm = trimmed.includes('::') ? trimmed.toLowerCase().replace(/\s+/g, ' ') : normalizeTagAtom(trimmed);
     if (!norm) continue;
     if (seen.has(norm)) {
@@ -818,11 +994,22 @@ function cleanPromptField(rawText, externalSeenPos = null) {
 
   const cleaned = kept.join(', ');
   const changed = cleaned !== orig.trim();
-  return { text: cleaned, changed, removedDupes, fixedPunct, strippedQuotes, fixedArtistCase, fixedYearSpace };
+  return {
+    text: cleaned,
+    changed,
+    removedDupes,
+    fixedPunct,
+    strippedQuotes,
+    fixedArtistCase,
+    fixedYearSpace,
+    convertedSdCount: weightFix.convertedSdCount,
+    repairedWeightBlocks: weightFix.repairedWeightBlocks,
+    clampedExtremeCount: weightFix.clampedExtremeCount,
+  };
 }
 
 /**
- * 对单套画风预设执行纯本地安全无损清洗（不改动原对象，返回预览结果）
+ * 对单套画风预设执行纯本地确定性语法/权重/格式清洗（不改动原对象，返回预览结果与具体修复摘要）
  */
 export function localCleanStylePreset(preset) {
   const p = preset && typeof preset === 'object' ? preset : {};
@@ -832,11 +1019,18 @@ export function localCleanStylePreset(preset) {
   const rNeg = cleanPromptField(p.negativePrompt || '', new Set());
 
   const changes = [];
+  const totalRepairedWeights = rPre.repairedWeightBlocks + rEnd.repairedWeightBlocks + rNeg.repairedWeightBlocks;
+  const totalSdConverted = rPre.convertedSdCount + rEnd.convertedSdCount + rNeg.convertedSdCount;
+  const totalClamped = rPre.clampedExtremeCount + rEnd.clampedExtremeCount + rNeg.clampedExtremeCount;
+  const totalDupes = rPre.removedDupes + rEnd.removedDupes + rNeg.removedDupes;
+
+  if (totalRepairedWeights > 0) changes.push(`修复 ${totalRepairedWeights} 处 NAI "::" 权重配对/闭合与分隔格式`);
+  if (totalSdConverted > 0) changes.push(`转换 ${totalSdConverted} 处 SD 权重 (tag:w) → w::tag::`);
+  if (totalClamped > 0) changes.push(`温和回调 ${totalClamped} 处极端权重至 ±2.0 安全区间`);
   if (rPre.strippedQuotes || rEnd.strippedQuotes || rNeg.strippedQuotes) changes.push('移除首尾残留引号');
   if (rPre.fixedPunct || rEnd.fixedPunct || rNeg.fixedPunct) changes.push('全角标点转半角英文');
   if (rPre.fixedArtistCase || rEnd.fixedArtistCase || rNeg.fixedArtistCase) changes.push('规范 Artist: 小写');
   if (rPre.fixedYearSpace || rEnd.fixedYearSpace || rNeg.fixedYearSpace) changes.push('规范年份空格');
-  const totalDupes = rPre.removedDupes + rEnd.removedDupes + rNeg.removedDupes;
   if (totalDupes > 0) changes.push(`去重 ${totalDupes} 处重复标签`);
   if ((rPre.changed || rEnd.changed || rNeg.changed) && changes.length === 0) {
     changes.push('清理多余空逗号与首尾空白');
@@ -953,6 +1147,11 @@ export async function analyzeStylePresetWithAI(
     { maxTokens: diagMaxTokens }
   );
 
+  const rawClean = String(raw || '').trim();
+  if (looksLikeApiErrorText(rawClean)) {
+    throw new Error(rawClean);
+  }
+
   const parsed = extractJsonBlock(raw);
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('副 AI 返回格式不是有效 JSON，请重试或换一个指令遵循更好的模型');
@@ -1038,8 +1237,13 @@ ${q}`;
     { maxTokens: advisorMaxTokens }
   );
 
+  const cleanReply = String(reply || '').trim();
+  if (looksLikeApiErrorText(cleanReply)) {
+    throw new Error(cleanReply);
+  }
+
   return {
-    reply: String(reply || '').trim(),
+    reply: cleanReply,
     provider: getAssistantProvider(cfg),
     model: getActiveAssistantModel(cfg),
   };
@@ -1388,6 +1592,14 @@ function isVisionUnsupportedError(err) {
  * - 自动将对比图压缩为轻量 JPEG 发给多模态副 AI（兼容 OpenAI 兼容 / Gemini 原生 / 酒馆后端转发）
  * - 若目标副 AI 模型不支持识图，自动无痛回退纯文本差异分析并标明 `fallbackTextOnly: true`
  */
+function looksLikeApiErrorText(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return /^\[API\s*错误\]|endpoint failed with status\s*[45]\d\d|status\s*(?:429|50[0234])|experiencing high demand|rate limit exceeded|service unavailable|bad gateway/i.test(
+    s
+  );
+}
+
 export async function followUpStyleDiagnosisWithAI({
   styleName = '当前画风',
   leftLabel = '左侧原版',
@@ -1399,6 +1611,7 @@ export async function followUpStyleDiagnosisWithAI({
   seed = 0,
   leftImageSrc = '',
   rightImageSrc = '',
+  imagePairs = null,
   attachImages = true,
   history = [],
   userMessage = '',
@@ -1426,35 +1639,61 @@ export async function followUpStyleDiagnosisWithAI({
     summarizeDiffChangesForAI('负面提示词', lp.negativePrompt, rp.negativePrompt),
   ].join('\n\n');
 
+  // 归一化多组对比图输入（兼容旧版单组 leftImageSrc/rightImageSrc 参数）
+  const rawPairs =
+    Array.isArray(imagePairs) && imagePairs.length > 0
+      ? imagePairs.filter((p) => p && (p.leftImageSrc || p.rightImageSrc))
+      : leftImageSrc || rightImageSrc
+        ? [{ label: '第 1 组', seed, leftImageSrc, rightImageSrc }]
+        : [];
+
   const sysPrompt = `你是精通 NovelAI（V3 / V4 / V4.5 / V5）画风调校、对比图视觉诊断与画师串保真微调的专家助手。
-用户刚刚对画风预设做了整理/修改，并用相同种子生成了「左侧（原版）」与「右侧（修改版）」的对比测试图，现在带着对比图（或词条差异）向你追问原因并希望迭代改进。
+用户刚刚对画风预设做了对比或整理，并用相同种子生成了「左侧」与「右侧」的一组或多组对比测试图，现在带着对比图（或词条差异）向你追问原因并希望迭代改进或做去留决策。
 
 核心诊断经验（请务必牢记）：
-1. **看图说话 + 对照精确改动列表**：如果附带了图1（左图/原版）与图2（右图/修改版），请先肉眼观察两张图的画风差异（如厚涂写实变成二次元平涂、立体感/皮肤质感丢失、色调发灰、人物脸崩、构图跑偏等），再严格结合下方【精确删改清单】，一针见血找出**具体是哪几个词的删/增/挪动**导致了画风剧变！
-2. **特别排查 NovelAI 高发画风漂移元凶**：
+1. **看图说话 + 对照精确改动列表**：如果附带了一组或多组对比图，请逐组观察每组左图与右图的画面/画风差别（如厚涂写实变成二次元平涂、立体感/皮肤质感丢失、色调发灰、人物脸崩、构图跑偏、或者“有的种子 A 好看、有的种子 B 好看”的稳定性波动），再严格结合下方【精确删改清单】，一针见血找出**具体是哪几个词的差异**导致了这种表现！
+2. **多组对比特别分析**：当用户发来多组不同种子的对比图时，请综合全部组别判断哪一侧整体更稳定、为什么某些组呈现明显差异（例如某些词加重了随机波动、特定构图/光影下容易过拟合或泛化能力不同），并给出明确的取舍或平衡调优建议。
+3. **特别排查 NovelAI 高发画风漂移元凶**：
    - 删掉了负面词里的「负面画师反推词」（如 \`0.4::artist:nameo...::\` 这类专门用来排斥二次元/平涂、把画面拉向厚涂/写实的核心定型词）；
    - 把原本在前置词的画风/材质/皮肤词挪到了后置词，或凭空新增了大量 \`cinematic lighting / realistic skin texture / smooth skin / pale skin\` 破坏了原有质感平衡；
    - 删掉了负面词中原本压制漫画网点、平涂、涂鸦或重复强化的词，导致画风回弹成默认二次元；
    - 过度削弱核心画师权重，或误改了原本起化学反应的标签顺序/括号强度。
-3. **保真迭代原则**：给出新一版修订方案时，务必**以左侧原版为底稿做最小外科手术式修改**——把造成画风跑偏的误改全部恢复原样，只精准动导致用户原始问题（如语法错/性别偏置/特定崩坏）的那极少数标签！
+4. **保真迭代原则**：给出新一版修订方案时，务必**以左侧原版为底稿做最小外科手术式修改**——把造成画风跑偏的误改全部恢复原样，只精准动导致用户原始问题（如语法错/性别偏置/特定崩坏）的那极少数标签！
 
 必须严格只输出一个合法 JSON 对象（不要在 JSON 外输出解释；请保持内部思考简短直接），格式如下：
 {
-  "analysis": "用大白话详细回答用户的追问（3~8句）：1) 先描述左图与右图的画面/画风差别；2) 明确点名具体是哪几个标签的删除/新增/挪动造成了画风变丑或跑偏，并解释它们在 NovelAI 里的真实作用；3) 给出如何在解决原问题的基础上保住左图原画风的方案。",
+  "analysis": "用大白话详细回答用户的追问（3~10句）：1) 先逐组或综合描述左图与右图的画面/画风差别；2) 明确点名具体是哪几个标签的差异/删改造成了画风变化或波动，并解释它们在 NovelAI 里的真实作用；3) 给出明确的取舍建议或在解决原问题基础上保住原画风的方案。",
   "causeTags": ["关键元凶改动1（简短中文+原标签）", "关键元凶改动2"],
-  "summary": "1句话总结本次修订思路",
+  "summary": "1句话总结本次核心结论或修订思路",
   "hasPatch": true,
   "fixedPrompt": "新一轮保真修订后的完整前置画风词（英文逗号分隔；若无需改动可与左侧原版一致）",
   "fixedPromptEnd": "新一轮保真修订后的完整后置补充词（英文逗号分隔；原版为空且不需要时请留空）",
   "negativePrompt": "新一轮保真修订后的完整负面提示词（英文逗号分隔；务必保留对画风起反推定型作用的词）"
 }`;
 
+  const seedDesc =
+    rawPairs.length > 1
+      ? rawPairs
+          .map((p, idx) => {
+            const parts = [`种子 ${p.seed || '未知'}`];
+            if (p.dimLabel) parts.push(`维度:${p.dimLabel}`);
+            if (p.verdict) parts.push(`用户评价:${p.verdict}`);
+            if (p.testPrompt) parts.push(`测试词:${p.testPrompt}`);
+            return `${p.label || `第 ${idx + 1} 组`}(${parts.join(' · ')})`;
+          })
+          .join('；')
+      : rawPairs[0]
+        ? `${rawPairs[0].label || '第 1 组'}(种子 ${rawPairs[0].seed || seed || '未知'}${rawPairs[0].dimLabel ? ` · 维度:${rawPairs[0].dimLabel}` : ''}${rawPairs[0].verdict ? ` · 用户评价:${rawPairs[0].verdict}` : ''})`
+        : seed
+          ? String(seed)
+          : '';
+
   const contextBlock = [
     `画风名称：${styleName}`,
     `左侧标签：${leftLabel} ｜ 右侧标签：${rightLabel}`,
     `当前对比范围：${scopeDesc}`,
     testPrompt ? `试画测试主体词：${testPrompt}` : '',
-    seed ? `对比种子：${seed}` : '',
+    seedDesc ? `本次附带对比组、测试维度与用户评价：${seedDesc}` : '',
     initialRootCause ? `上一轮诊断结论：${initialRootCause}` : '',
     initialSummary ? `上一轮整理摘要：${initialSummary}` : '',
     `\n=== 左侧（${leftLabel}）完整词条 ===`,
@@ -1471,24 +1710,66 @@ export async function followUpStyleDiagnosisWithAI({
     .filter(Boolean)
     .join('\n');
 
-  // 准备多模态图片（仅附带当前这一轮的最新对比图，控制请求体积）
-  let leftDataUrl = '';
-  let rightDataUrl = '';
-  if (attachImages) {
-    if (leftImageSrc) {
-      leftDataUrl = await prepareVisionImageDataUrl(leftImageSrc, { maxSide: 768, quality: 0.85 });
-    }
-    if (rightImageSrc) {
-      rightDataUrl = await prepareVisionImageDataUrl(rightImageSrc, { maxSide: 768, quality: 0.85 });
+  // 准备多模态图片（支持一次附带多组对比图，按图片总张数自适应压缩以控制请求体积）
+  const preparedPairs = [];
+  let totalImages = 0;
+  if (attachImages && rawPairs.length > 0) {
+    const rawImageCount = rawPairs.reduce(
+      (sum, p) => sum + (p.leftImageSrc ? 1 : 0) + (p.rightImageSrc ? 1 : 0),
+      0
+    );
+    const compressOpt =
+      rawImageCount >= 6
+        ? { maxSide: 576, quality: 0.76 }
+        : rawImageCount >= 3
+          ? { maxSide: 672, quality: 0.8 }
+          : { maxSide: 768, quality: 0.85 };
+
+    for (let i = 0; i < rawPairs.length; i++) {
+      const p = rawPairs[i];
+      const leftDataUrl = p.leftImageSrc
+        ? await prepareVisionImageDataUrl(p.leftImageSrc, compressOpt)
+        : '';
+      const rightDataUrl = p.rightImageSrc
+        ? await prepareVisionImageDataUrl(p.rightImageSrc, compressOpt)
+        : '';
+      if (leftDataUrl || rightDataUrl) {
+        if (leftDataUrl) totalImages++;
+        if (rightDataUrl) totalImages++;
+        preparedPairs.push({
+          label: p.label || `第 ${i + 1} 组`,
+          seed: p.seed || 0,
+          dimLabel: String(p.dimLabel || '').trim(),
+          verdict: String(p.verdict || '').trim(),
+          testPrompt: String(p.testPrompt || '').trim(),
+          testPromptZh: String(p.testPromptZh || '').trim(),
+          leftDataUrl,
+          rightDataUrl,
+        });
+      }
     }
   }
-  const hasImages = Boolean(leftDataUrl || rightDataUrl);
+  const hasImages = totalImages > 0;
 
   const messages = [{ role: 'system', content: sysPrompt }];
 
-  // 附加历史追问上下文（最多保留最近 6 轮，纯文本摘要防止 token 爆炸）
-  const recentHistory = Array.isArray(history) ? history.slice(-12) : [];
-  if (recentHistory.length > 0) {
+  // 附加历史追问上下文（最多保留最近 6 轮，自动跳过 API 异常报错气泡，防止污染上下文）
+  const rawHistory = Array.isArray(history) ? history.slice(-12) : [];
+  const cleanHistory = [];
+  for (let i = 0; i < rawHistory.length; i++) {
+    const h = rawHistory[i];
+    if (!h) continue;
+    if (h.role === 'assistant' && (h.isApiError || looksLikeApiErrorText(h.analysis))) {
+      // 如果上一条是对应的用户提问且后面跟的是报错气泡，避免孤立错误问答污染上下文
+      if (cleanHistory.length > 0 && cleanHistory[cleanHistory.length - 1].role === 'user') {
+        cleanHistory.pop();
+      }
+      continue;
+    }
+    cleanHistory.push(h);
+  }
+
+  if (cleanHistory.length > 0) {
     messages.push({
       role: 'user',
       content: `以下是当前画风预设与前后版本的基准信息：\n${contextBlock}`,
@@ -1497,8 +1778,7 @@ export async function followUpStyleDiagnosisWithAI({
       role: 'assistant',
       content: '已了解左右版本的完整词条与删改差异，请发送你的追问。',
     });
-    for (const h of recentHistory) {
-      if (!h) continue;
+    for (const h of cleanHistory) {
       if (h.role === 'user' && h.text) {
         messages.push({ role: 'user', content: String(h.text) });
       } else if (h.role === 'assistant' && (h.analysis || h.summary)) {
@@ -1517,19 +1797,39 @@ export async function followUpStyleDiagnosisWithAI({
   }
 
   const finalTextPrompt =
-    recentHistory.length > 0
+    cleanHistory.length > 0
       ? `【最新一次对比基准与删改清单】\n${contextBlock}\n\n【用户追问】\n${q}`
       : `${contextBlock}\n\n【用户追问】\n${q}`;
 
   if (hasImages) {
     const contentParts = [{ type: 'text', text: finalTextPrompt }];
-    if (leftDataUrl) {
-      contentParts.push({ type: 'text', text: `【图 1（左侧：${leftLabel}）】` });
-      contentParts.push({ type: 'image_url', image_url: { url: leftDataUrl } });
-    }
-    if (rightDataUrl) {
-      contentParts.push({ type: 'text', text: `【图 2（右侧：${rightLabel}）】` });
-      contentParts.push({ type: 'image_url', image_url: { url: rightDataUrl } });
+    let imgNo = 0;
+    const multiPair = preparedPairs.length > 1;
+    for (const p of preparedPairs) {
+      const metaBits = [];
+      if (multiPair) metaBits.push(`${p.label}${p.seed ? `·种子${p.seed}` : ''}`);
+      if (p.dimLabel) metaBits.push(p.dimLabel);
+      if (p.verdict) metaBits.push(`用户评价:${p.verdict}`);
+      const grpPrefix = metaBits.length > 0 ? `${metaBits.join(' · ')} · ` : '';
+      const promptNote = p.testPrompt
+        ? `（测试词：${p.testPrompt}${p.testPromptZh ? ` / ${p.testPromptZh}` : ''}）`
+        : '';
+      if (p.leftDataUrl) {
+        imgNo++;
+        contentParts.push({
+          type: 'text',
+          text: `【图 ${imgNo}（${grpPrefix}左侧：${leftLabel}）${promptNote}】`,
+        });
+        contentParts.push({ type: 'image_url', image_url: { url: p.leftDataUrl } });
+      }
+      if (p.rightDataUrl) {
+        imgNo++;
+        contentParts.push({
+          type: 'text',
+          text: `【图 ${imgNo}（${grpPrefix}右侧：${rightLabel}）${promptNote}】`,
+        });
+        contentParts.push({ type: 'image_url', image_url: { url: p.rightDataUrl } });
+      }
     }
     messages.push({ role: 'user', content: contentParts });
   } else {
@@ -1558,16 +1858,20 @@ export async function followUpStyleDiagnosisWithAI({
     const cleanText = String(raw || '')
       .replace(/<(?:think|thinking|thought)>[\s\S]*?<\/(?:think|thinking|thought)>/gi, '')
       .trim();
+    const isApiError = looksLikeApiErrorText(cleanText);
     return {
       analysis: cleanText || '副 AI 已回复但未能解析结构化内容。',
       causeTags: [],
       summary: '',
       hasPatch: false,
+      isApiError,
       fixedPrompt: String(rp.fixedPrompt || ''),
       fixedPromptEnd: String(rp.fixedPromptEnd || ''),
       negativePrompt: String(rp.negativePrompt || ''),
-      usedImages,
+      usedImages: isApiError ? false : usedImages,
       fallbackTextOnly,
+      attachedPairCount: preparedPairs.length,
+      attachedImageCount: totalImages,
       provider: getAssistantProvider(cfg),
       model: getActiveAssistantModel(cfg),
     };
@@ -1590,13 +1894,96 @@ export async function followUpStyleDiagnosisWithAI({
       : [],
     summary: String(parsed.summary || '').trim(),
     hasPatch: parsed.hasPatch !== false && (patchDiffers || typeof parsed.fixedPrompt === 'string'),
+    isApiError: false,
     fixedPrompt: nextPos,
     fixedPromptEnd: nextEnd,
     negativePrompt: nextNeg,
     usedImages,
     fallbackTextOnly,
+    attachedPairCount: preparedPairs.length,
+    attachedImageCount: totalImages,
     provider: getAssistantProvider(cfg),
     model: getActiveAssistantModel(cfg),
   };
 }
+
+/**
+ * 根据用户的中文想法，调用当前已配置的「副 AI」批量生成 N 组具体、差异化的 NovelAI 英文测试提示词及中文对照
+ * - 仅在用户主动点击「副 AI 生成测试组」时调用，不走任何额外第三方接口
+ */
+export async function generateAuditTestScenesWithAI(chineseIdea, count = 4, cfg = getConfig()) {
+  const idea = String(chineseIdea || '').trim();
+  const n = Math.max(1, Math.min(6, Math.floor(Number(count) || 4)));
+
+  const sysPrompt = `你是精通 NovelAI V4/V4.5 英文 Danbooru Tag 的试画场景设计师。
+用户正在测试对比画风预设的画风还原度、构图准确度与人物/动作/光影控制力，需要你生成 ${n} 组**彼此明显不同、画面要素非常具体**的英文测试提示词（仅包含主体人物、性别人数、外貌发色瞳色、服装细节、具体手部/肢体动作、道具、景别、具体场景与光影氛围，**严禁混入任何画风词、画师词或 masterpiece / best quality 等画质词**，以免干扰画风预设对比）。
+
+要求：
+1. 每组英文提示词用英文逗号分隔，包含 8~15 个清晰具体的 NovelAI / Danbooru 常用英文标签（如人物数量 1girl / 1boy / 1girl, 1boy、具体发色瞳色、服装、动作、道具、场景、光线、景别 upper body / cowboy shot 等）。
+2. 如果用户指定了想测的方向（如“男女双人互动”、“古风长发男生”、“雨夜和阳光对比”等），务必紧扣用户需求并在 ${n} 组间拉开姿势、构图、光线与场景变化；如果用户未写具体方向，则均衡覆盖单女、单男、1女1男双人互动与不同光线场景。
+3. 每组同时给出简洁准确、逐要素对应的中文翻译（zh），方便用户对照出图检查准确度。
+4. 严格只输出一个合法 JSON 对象，禁止输出任何多余解释：
+{
+  "scenes": [
+    {
+      "prompt": "1girl, long silver hair, blue eyes, white collared shirt, holding an open book, sunlit cafe window, upper body, gentle smile",
+      "zh": "1名女孩，长银发，蓝眼，白翻领衬衫，手捧打开的书，阳光咖啡馆窗边，上半身，温柔微笑"
+    }
+  ]
+}`;
+
+  const userMsg = idea
+    ? `请根据以下中文需求，为我生成 ${n} 组彼此不同的具体测试提示词与中文对照：\n${idea}`
+    : `请为我生成 ${n} 组彼此不同、适合检验画风预设准确度与稳定性的具体测试提示词与中文对照（涵盖人物性别、服装、动作手部、光影与场景）。`;
+
+  const maxTokens = Math.max(Number(cfg?.assistant?.maxTokens) || 0, 4096);
+  const raw = await callAssistantChat(
+    [
+      { role: 'system', content: sysPrompt },
+      { role: 'user', content: userMsg },
+    ],
+    cfg,
+    { maxTokens }
+  );
+
+  const rawClean = String(raw || '').trim();
+  if (looksLikeApiErrorText(rawClean)) {
+    throw new Error(rawClean);
+  }
+
+  const parsed = extractJsonBlock(raw);
+  const arr = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.scenes)
+      ? parsed.scenes
+      : Array.isArray(parsed?.items)
+        ? parsed.items
+        : null;
+
+  if (!arr || arr.length === 0) {
+    throw new Error('副 AI 未能返回有效的测试词队列，请点击重试');
+  }
+
+  const scenes = arr
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null;
+      const prompt = String(item.prompt || item.en || item.tags || '').trim();
+      const zh = String(item.zh || item.cn || item.desc || item.translation || '').trim();
+      if (!prompt) return null;
+      return { prompt, zh };
+    })
+    .filter(Boolean)
+    .slice(0, n);
+
+  if (scenes.length === 0) {
+    throw new Error('副 AI 生成的测试词为空，请点击重试');
+  }
+
+  return {
+    scenes,
+    provider: getAssistantProvider(cfg),
+    model: getActiveAssistantModel(cfg),
+  };
+}
+
 

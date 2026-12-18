@@ -13,6 +13,7 @@ import {
 } from '../core/config.js';
 import { deleteConfigImage } from '../core/references.js';
 import {
+  auditSingleStylePreset,
   auditAllStylePresets,
   localCleanStylePreset,
   computeTagDiff,
@@ -22,6 +23,7 @@ import {
   getLocalTagTranslation,
   translateAuditTagsWithAI,
   followUpStyleDiagnosisWithAI,
+  generateAuditTestScenesWithAI,
 } from '../core/presetAuditor.js';
 import { generateTestPreviewWithNovelAI } from '../core/novelai.js';
 import { getAssistantProvider, getActiveAssistantModel } from '../core/assistant.js';
@@ -29,7 +31,7 @@ import { syncHuimengTheme } from './themeSync.js';
 import { shieldOverlayElement } from './overlayShield.js';
 import { enhanceSelectDropdowns, bindScrollableMemory, closeActiveDropdown } from './dropdownMemory.js';
 
-const DEFAULT_TEST_PROMPT = '1girl, 1boy, upper body, indoor, soft sunlight, detailed face';
+const DEFAULT_TEST_PROMPT = '1girl, long silver hair, blue eyes, white collared shirt, holding an open book, sitting by sunlit cafe window, upper body, gentle smile';
 const BATCH_COUNT_OPTIONS = [1, 2, 3, 4];
 const BATCH_INTERVAL_OPTIONS = [
   { sec: 2.5, label: '2.5 秒' },
@@ -37,6 +39,155 @@ const BATCH_INTERVAL_OPTIONS = [
   { sec: 5, label: '5 秒' },
   { sec: 8, label: '8 秒（超稳）' },
 ];
+
+const AUDIT_TEST_DIMS = [
+  { id: 'all', label: '全维度轮换' },
+  { id: 'female', label: '单女' },
+  { id: 'male', label: '单男' },
+  { id: 'couple', label: '双人互动' },
+  { id: 'hands', label: '动作手部' },
+  { id: 'lighting', label: '光影场景' },
+];
+
+// 本地 0 消耗具体测试场景库（按维度分类，连测时自动轮换维度，便于看出每套画风各自擅长什么）
+const AUDIT_TEST_SCENES = [
+  {
+    dim: 'female',
+    dimLabel: '单女',
+    prompt: '1girl, long silver hair, blue eyes, white collared shirt, black pleated skirt, holding an open book, sitting by sunlit cafe window, upper body, gentle smile',
+    zh: '1名女孩，长银发，蓝眼，白翻领衬衫，黑百褶裙，手捧打开的书，坐在阳光咖啡馆窗边，上半身，温柔微笑',
+  },
+  {
+    dim: 'couple',
+    dimLabel: '双人互动',
+    prompt: '1girl, 1boy, tall boy with short black hair in dark trench coat, girl with brown ponytail in knit sweater, sharing a transparent umbrella in rainy city street at night, neon reflections, upper body',
+    zh: '1女1男，短黑发高个男生穿深色风衣，棕色马尾女生穿针织毛衣，雨夜城市街头共撑透明伞，霓虹倒影，上半身',
+  },
+  {
+    dim: 'male',
+    dimLabel: '单男',
+    prompt: '1boy, messy dark blue hair, amber eyes, unbuttoned white dress shirt, loosened black necktie, leaning on balcony railing at golden sunset, warm backlight, confident smirk, upper body',
+    zh: '1名男孩，凌乱深蓝发，琥珀眼，解开扣子的白衬衫，松开的黑领带，金色日落倚靠阳台栏杆，暖色逆光，自信轻笑，上半身',
+  },
+  {
+    dim: 'hands',
+    dimLabel: '动作手部',
+    prompt: '1girl, short blonde bob hair, emerald eyes, red beret, beige cardigan over plaid dress, holding a steaming ceramic mug with both hands, cozy wooden library, warm indoor lighting, upper body',
+    zh: '1名女孩，金色齐耳短发，翠绿眼，红贝雷帽，米色开衫配格纹裙，双手捧冒热气的陶瓷杯，温馨木质图书馆，暖色室内光，上半身',
+  },
+  {
+    dim: 'couple',
+    dimLabel: '双人互动',
+    prompt: '1girl, 1boy, boy with silver hair and glasses reading a newspaper, girl with long black hair leaning over his shoulder pointing at the page, bright morning kitchen, sunlight through curtains, upper body',
+    zh: '1女1男，银发戴眼镜男生看报纸，黑长发女生靠在他肩头指着报页，明亮清晨厨房，窗帘透进阳光，上半身',
+  },
+  {
+    dim: 'hands',
+    dimLabel: '动作手部',
+    prompt: '1girl, twin braids, violet eyes, dark navy sailor uniform, red neckerchief, standing on school rooftop, wind blowing hair, blue sky with fluffy white clouds, hand shading eyes, upper body',
+    zh: '1名女孩，双麻花辫，紫眼，深蓝水手服，红领巾，站在学校天台，风吹发丝，蓝天白云，手举额前遮阳，上半身',
+  },
+  {
+    dim: 'male',
+    dimLabel: '单男',
+    prompt: '1boy, long white hair tied in low ponytail, crimson eyes, traditional dark kimono with gold embroidery, holding a folding paper fan near chin, falling cherry blossoms, moonlight, upper body',
+    zh: '1名男孩，白长发低马尾，绯红眼，深色金绣传统和服，折扇轻抵下巴，樱花飘落，月光氛围，上半身',
+  },
+  {
+    dim: 'female',
+    dimLabel: '单女',
+    prompt: '1girl, wavy chestnut hair, hazel eyes, off-shoulder ivory lace dress, pearl necklace, holding a bouquet of white roses, misty flower garden at dawn, soft diffused light, upper body',
+    zh: '1名女孩，波浪栗发，榛色眼，露肩象牙白蕾丝裙，珍珠项链，手捧白玫瑰花束，清晨薄雾花园，柔和散射光，上半身',
+  },
+  {
+    dim: 'couple',
+    dimLabel: '双人互动',
+    prompt: '1girl, 1boy, standing face to face in snowy street, girl with pink scarf offering a warm canned drink, boy with dark hair in wool coat smiling gently, falling snowflakes, streetlamp glow, upper body',
+    zh: '1女1男，站在下雪街头面对面，粉围巾女生递出热罐装饮料，穿羊毛大衣黑发男生温柔微笑，雪花飘落，路灯暖光，上半身',
+  },
+  {
+    dim: 'lighting',
+    dimLabel: '光影场景',
+    prompt: '1girl, high black ponytail, golden eyes, fitted leather jacket over white tank top, fingerless gloves, leaning against brick alley wall, dramatic rim lighting, cool expression, upper body',
+    zh: '1名女孩，黑高马尾，金眼，修身皮夹克内搭白背心，露指手套，倚靠砖墙小巷，戏剧性轮廓光，冷酷神情，上半身',
+  },
+  {
+    dim: 'hands',
+    dimLabel: '动作手部',
+    prompt: '1boy, curly brown hair, green eyes, olive green hoodie, headphones around neck, holding a retro film camera up to eye, autumn park with orange maple leaves, dappled sunlight, upper body',
+    zh: '1名男孩，棕色卷发，绿眼，橄榄绿连帽卫衣，颈挂耳机，举起复古胶片相机凑近眼边，秋日枫叶公园，斑驳阳光，上半身',
+  },
+  {
+    dim: 'lighting',
+    dimLabel: '光影场景',
+    prompt: '1girl, long straight black hair, red eyes, gothic black velvet dress with white lace collar, holding an antique brass lantern, dimly lit cathedral corridor, stained glass glow, upper body',
+    zh: '1名女孩，黑长直发，红眼，哥特风黑丝绒连衣裙配白蕾丝领，手提复古黄铜灯笼，幽暗教堂走廊，彩绘玻璃微光，上半身',
+  },
+  {
+    dim: 'couple',
+    dimLabel: '双人互动',
+    prompt: '1girl, 1boy, sitting side by side on wooden park bench at twilight, girl with short brown hair wearing yellow cardigan laughing, boy with blonde hair sketching in a notebook, purple orange sky, upper body',
+    zh: '1女1男，黄昏并肩坐公园木长椅，穿黄开衫短棕发女生开怀大笑，金发男生在笔记本素描，紫橙晚霞天空，上半身',
+  },
+  {
+    dim: 'hands',
+    dimLabel: '动作手部',
+    prompt: '1girl, shoulder-length auburn hair, freckles, blue denim overalls over striped tee, holding a paintbrush with paint smudges on cheek, bright art studio with canvases, natural window light, upper body',
+    zh: '1名女孩，齐肩红棕发，小雀斑，蓝牛仔背带裤配条纹T恤，手持画笔脸颊沾颜料，明亮画室背景画布，自然窗光，上半身',
+  },
+  {
+    dim: 'male',
+    dimLabel: '单男',
+    prompt: '1boy, neat ash-grey hair, sharp blue eyes, tailored charcoal suit, burgundy tie, adjusting his cufflinks, luxury hotel lounge with warm chandelier bokeh, upper body',
+    zh: '1名男孩，利落灰发，锐利蓝眼，剪裁精良炭灰西装，酒红领带，正整理袖扣，温暖吊灯光斑酒店大堂，上半身',
+  },
+  {
+    dim: 'lighting',
+    dimLabel: '光影场景',
+    prompt: '1girl, long mint green hair, golden eyes, white sundress with straw hat held against chest, standing by sparkling ocean pier, summer afternoon sunlight, breezy hair, upper body',
+    zh: '1名女孩，长薄荷绿发，金眼，白色夏日连衣裙，胸前轻按草帽，站在波光粼粼的海边栈桥，夏日午后阳光，微风拂发，上半身',
+  },
+];
+
+function pickRandomConcreteScene(usedPrompts = null, dimFilter = 'all') {
+  const used = usedPrompts instanceof Set ? usedPrompts : new Set();
+  const dimPool =
+    dimFilter && dimFilter !== 'all'
+      ? AUDIT_TEST_SCENES.filter((s) => s.dim === dimFilter)
+      : AUDIT_TEST_SCENES;
+  const basePool = dimPool.length > 0 ? dimPool : AUDIT_TEST_SCENES;
+  const candidates = basePool.filter((s) => !used.has(s.prompt));
+  const pool = candidates.length > 0 ? candidates : basePool;
+  const chosen = pool[Math.floor(Math.random() * pool.length)] || AUDIT_TEST_SCENES[0];
+  return { prompt: chosen.prompt, zh: chosen.zh, dim: chosen.dim, dimLabel: chosen.dimLabel };
+}
+
+function pickBalancedSceneBatch(count, usedPrompts = null, dimFilter = 'all', firstScene = null) {
+  const used = new Set(usedPrompts instanceof Set ? Array.from(usedPrompts) : []);
+  const res = [];
+  if (firstScene && firstScene.prompt && (dimFilter === 'all' || firstScene.dim === dimFilter)) {
+    res.push({
+      prompt: firstScene.prompt,
+      zh: firstScene.zh || '',
+      dim: firstScene.dim || '',
+      dimLabel: firstScene.dimLabel || '',
+    });
+    used.add(firstScene.prompt);
+  }
+  const dimCycle = ['female', 'couple', 'male', 'hands', 'lighting'];
+  while (res.length < count) {
+    let targetDim = dimFilter;
+    if (!targetDim || targetDim === 'all') {
+      const usedDims = new Set(res.map((x) => x.dim).filter(Boolean));
+      const nextDim = dimCycle.find((d) => !usedDims.has(d)) || dimCycle[res.length % dimCycle.length];
+      targetDim = nextDim;
+    }
+    const picked = pickRandomConcreteScene(used, targetDim);
+    res.push(picked);
+    used.add(picked.prompt);
+  }
+  return res.slice(0, count);
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -71,6 +222,7 @@ function isRateLimitLikeError(errMsg) {
 function normalizeInitialTab(tab) {
   if (tab === 'organize') return 'organize';
   if (tab === 'diagnose' || tab === 'ai') return 'diagnose';
+  if (tab === 'compare') return 'compare';
   return 'scan';
 }
 
@@ -213,8 +365,26 @@ export function openPresetAuditModal({
   let pendingDeleteName = '';
   let pendingPairDeleteKey = ''; // `${pairKey}::${targetName}`
 
-  // 对比试画台状态（自定义测试词、多图连测组数与防限流间隔持久保存；lockedSeed=0 表示默认每轮随机新种子）
+  // 对比试画台状态（支持 3 种测试词模式：本地随机具体词 / 手动输入 / 中文生成队列）
+  let testPromptMode =
+    cfg.styles?.auditPromptMode === 'manual' || cfg.styles?.auditPromptMode === 'queue'
+      ? cfg.styles.auditPromptMode
+      : 'random';
   let testPromptText = String(cfg.styles?.auditTestPrompt || DEFAULT_TEST_PROMPT);
+  let sceneIdeaText = String(cfg.styles?.auditSceneIdea || '');
+  let customSceneQueue = Array.isArray(cfg.styles?.auditSceneQueue)
+    ? cfg.styles.auditSceneQueue
+        .filter((x) => x && typeof x === 'object' && String(x.prompt || '').trim())
+        .map((x) => ({ prompt: String(x.prompt || '').trim(), zh: String(x.zh || '').trim() }))
+        .slice(0, 8)
+    : [];
+  let aiScenesLoading = false;
+  let aiScenesError = '';
+  let testDimFilter = 'all';
+  let nextRandomScene = pickRandomConcreteScene(null, testDimFilter);
+  let customCompareA = '';
+  let customCompareB = '';
+
   let lockedSeed = 0;
   let batchCount = BATCH_COUNT_OPTIONS.includes(Number(cfg.styles?.auditBatchCount))
     ? Number(cfg.styles.auditBatchCount)
@@ -224,14 +394,14 @@ export function openPresetAuditModal({
     batchIntervalSec = 3.5;
   }
 
-  // 展开状态与内存草稿 / 试画图缓存（对比试画图同时归档至图库独立「诊断对比」专区，不混入正常插图）
-  const expandedSimKeys = new Set();
+  // 当前独立对比目标（进入对比后切到「当前对比」独立页签，不再混在一堆其他组中间）与内存草稿 / 试画图缓存
+  let activeCompare = null; // null | { type: 'sim', a: string, b: string, key: string } | { type: 'issue', styleName: string, key: string }
   const dismissedSimKeys = new Set();
-  const expandedIssueNames = new Set();
+  const simEditDrafts = new Map(); // styleName -> { fixedPrompt, fixedPromptEnd, negativePrompt }
   const issueEditDrafts = new Map(); // styleName -> { fixedPrompt, fixedPromptEnd, negativePrompt }
   const diagnoseDraftMap = new Map(); // styleName -> { fixedPrompt, fixedPromptEnd, negativePrompt, source }
   const aiSingleResultMap = new Map(); // styleName -> { styleName, rootCause, summary, issues, usedLog }
-  const testImgCache = new Map(); // compareKey -> { pairs: [{ seed, left, right }], running, cancelRequested, statusText, activeAttachIdx }
+  const testImgCache = new Map(); // compareKey -> { pairs: [{ seed, testPrompt, testPromptZh, left, right }], running, cancelRequested, statusText, selectedAttachIndices: Set, _userClearedAttach, queueCursor }
   const abScopeMap = new Map(); // compareKey -> 'both' | 'pos_only' | 'neg_only'
 
   // 提示词与画师串中英翻译缓存（优先本地 0 消耗词典秒翻，其余词条与画师风格交由副 AI 补全并缓存）
@@ -240,7 +410,7 @@ export function openPresetAuditModal({
   const transLoadingKeys = new Set(); // compareKey
 
   // 带对比图多轮追问副 AI 状态 & 修订回退栈
-  const followUpMap = new Map(); // compareKey -> { open, input, attachImages, loading, error, history: [] }
+  const followUpMap = new Map(); // compareKey -> { open, input, attachImages, loading, regenTargetIdx, error, history: [] }
   const revisionUndoMap = new Map(); // compareKey -> [{ fixedPrompt, fixedPromptEnd, negativePrompt }]
 
   const cancelAllRunningBatches = () => {
@@ -257,6 +427,27 @@ export function openPresetAuditModal({
     if (tagTransCache.has(key)) return tagTransCache.get(key) || '';
     const local = getLocalTagTranslation(key);
     return local.zh || '';
+  };
+
+  // 为任意测试提示词生成即时的中文对照（优先匹配本地场景库/AI 队列，其次逐标签本地词典翻译，0 额外消耗）
+  const buildTestPromptZh = (promptStr, fallbackZh = '') => {
+    const clean = String(promptStr || '').trim();
+    if (fallbackZh && String(fallbackZh).trim()) return String(fallbackZh).trim();
+    if (!clean) return '';
+    const builtIn = AUDIT_TEST_SCENES.find((s) => s.prompt === clean);
+    if (builtIn) return builtIn.zh;
+    const queued = customSceneQueue.find((s) => s.prompt === clean && s.zh);
+    if (queued) return queued.zh;
+    const parts = clean
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return '';
+    const mapped = parts.map((tk) => {
+      const zh = getTagZh(tk);
+      return zh ? zh : tk;
+    });
+    return mapped.join('，');
   };
 
   const collectMissingTransTokens = (leftPreset, rightPreset) => {
@@ -293,6 +484,7 @@ export function openPresetAuditModal({
         input: '',
         attachImages: true,
         loading: false,
+        regenTargetIdx: -1,
         error: '',
         history: [],
       });
@@ -337,13 +529,20 @@ export function openPresetAuditModal({
         running: false,
         cancelRequested: false,
         statusText: '',
-        activeAttachIdx: -1,
+        selectedAttachIndices: new Set(),
+        _userClearedAttach: false,
+        queueCursor: 0,
       });
     }
-    return testImgCache.get(key);
+    const slot = testImgCache.get(key);
+    if (!(slot.selectedAttachIndices instanceof Set)) {
+      slot.selectedAttachIndices = new Set();
+    }
+    return slot;
   };
 
-  const getActiveAttachPairInfo = (slot) => {
+  // 获取当前对比组中可附带与已多选附带的对比组列表
+  const getSelectedAttachPairs = (slot) => {
     const pairs = Array.isArray(slot?.pairs) ? slot.pairs : [];
     const validIndices = [];
     for (let i = 0; i < pairs.length; i++) {
@@ -352,14 +551,50 @@ export function openPresetAuditModal({
       }
     }
     if (validIndices.length === 0) {
-      return { pairIdx: -1, pair: null, validIndices };
+      slot.selectedAttachIndices.clear();
+      return { validIndices, selectedIndices: [], selectedPairs: [], totalImages: 0 };
     }
-    let idx = Number(slot.activeAttachIdx);
-    if (!validIndices.includes(idx)) {
-      idx = validIndices[validIndices.length - 1];
-      slot.activeAttachIdx = idx;
+    // 清理已失效索引
+    for (const idx of Array.from(slot.selectedAttachIndices)) {
+      if (!validIndices.includes(idx)) {
+        slot.selectedAttachIndices.delete(idx);
+      }
     }
-    return { pairIdx: idx, pair: pairs[idx], validIndices };
+    if (slot.selectedAttachIndices.size === 0 && !slot._userClearedAttach) {
+      validIndices.forEach((idx) => slot.selectedAttachIndices.add(idx));
+    }
+    const selectedIndices = validIndices.filter((idx) => slot.selectedAttachIndices.has(idx));
+    const selectedPairs = selectedIndices.map((idx) => {
+      const p = pairs[idx];
+      return {
+        pairIdx: idx,
+        label: `第 ${idx + 1} 组`,
+        seed: Number(p?.right?.seed || p?.left?.seed || p?.seed || 0),
+        dimLabel: String(p?.dimLabel || '').trim(),
+        verdict: String(p?.verdict || ''),
+        testPrompt: String(p?.testPrompt || '').trim(),
+        testPromptZh: String(p?.testPromptZh || '').trim(),
+        leftImageSrc: p?.left?.dataUrl || '',
+        rightImageSrc: p?.right?.dataUrl || '',
+      };
+    });
+    const totalImages = selectedPairs.reduce(
+      (sum, p) => sum + (p.leftImageSrc ? 1 : 0) + (p.rightImageSrc ? 1 : 0),
+      0
+    );
+    return { validIndices, selectedIndices, selectedPairs, totalImages };
+  };
+
+  const getOrInitSimDraft = (name, preset) => {
+    if (!simEditDrafts.has(name)) {
+      const p = preset || {};
+      simEditDrafts.set(name, {
+        fixedPrompt: String(p.fixedPrompt || ''),
+        fixedPromptEnd: String(p.fixedPromptEnd || ''),
+        negativePrompt: String(p.negativePrompt || ''),
+      });
+    }
+    return simEditDrafts.get(name);
   };
 
   const getOrInitIssueDraft = (name, preset) => {
@@ -397,6 +632,74 @@ export function openPresetAuditModal({
     );
   };
 
+  // 实时读取左右方案的最新状态（保证每次出图与追问永远跟随当前最新编辑内容，不落后于内存草稿）
+  const resolveLiveCompareTarget = (key, fallbackTarget = null) => {
+    const curCfg = getConfig();
+    const presets = curCfg.styles?.presets || {};
+    if (key && key.startsWith('sim::')) {
+      const rest = key.slice(5);
+      const sep = rest.indexOf('|');
+      let a = '';
+      let b = '';
+      if (sep > 0) {
+        try {
+          a = decodeURIComponent(rest.slice(0, sep));
+          b = decodeURIComponent(rest.slice(sep + 1));
+        } catch {
+          a = activeCompare?.type === 'sim' ? activeCompare.a : '';
+          b = activeCompare?.type === 'sim' ? activeCompare.b : '';
+        }
+      }
+      const pA = presets[a];
+      const pB = presets[b];
+      if (pA && pB) {
+        const draftA = getOrInitSimDraft(a, pA);
+        const draftB = getOrInitSimDraft(b, pB);
+        const dirtyA = isPresetDraftModified(pA, draftA);
+        const dirtyB = isPresetDraftModified(pB, draftB);
+        return {
+          leftName: dirtyA ? `${a}（已修改）` : a,
+          leftPreset: { ...pA, ...draftA },
+          rightName: dirtyB ? `${b}（已修改）` : b,
+          rightPreset: { ...pB, ...draftB },
+          isSim: true,
+        };
+      }
+    } else if (key && key.startsWith('issue::')) {
+      const sName = key.slice(7);
+      const orig = presets[sName];
+      if (orig) {
+        const draft = getOrInitIssueDraft(sName, orig);
+        return {
+          leftName: `${sName}（原版）`,
+          leftPreset: orig,
+          rightName: `${sName}（修改版）`,
+          rightPreset: { ...orig, ...draft },
+          isSim: false,
+        };
+      }
+    } else if (key && key.startsWith('ai::')) {
+      const sName = key.slice(4);
+      const orig = presets[sName];
+      if (orig) {
+        const draft = getOrInitDiagnoseDraft(sName, orig);
+        return {
+          leftName: `${sName}（原版）`,
+          leftPreset: orig,
+          rightName: `${sName}（${draft.source === 'ai' ? 'AI 修复版' : '优化版'}）`,
+          rightPreset: {
+            ...orig,
+            fixedPrompt: draft.fixedPrompt,
+            fixedPromptEnd: draft.fixedPromptEnd,
+            negativePrompt: draft.negativePrompt,
+          },
+          isSim: false,
+        };
+      }
+    }
+    return fallbackTarget;
+  };
+
   // 删除某套画风预设的共用逻辑
   const deleteStylePresetByName = async (sName, curCfg) => {
     if (!sName || !curCfg.styles.presets[sName]) return false;
@@ -410,6 +713,7 @@ export function openPresetAuditModal({
     }
     delete curCfg.styles.presets[sName];
     deletePresetBaseline('style', sName, curCfg);
+    simEditDrafts.delete(sName);
     issueEditDrafts.delete(sName);
     diagnoseDraftMap.delete(sName);
     aiSingleResultMap.delete(sName);
@@ -436,6 +740,7 @@ export function openPresetAuditModal({
 
     const renderImgBox = (pair, pairIdx, side, label) => {
       const st = pair?.[side] || {};
+      const shownLabel = st.styleLabel || label;
       if (st.loading) {
         return `
           <div class="hm-ab-img-box is-loading">
@@ -452,8 +757,8 @@ export function openPresetAuditModal({
         const scopeTag = side === 'right' && st.scopeLabel ? `（${st.scopeLabel}）` : '';
         return `
           <div class="hm-ab-img-box has-img">
-            <img src="${escapeHtml(st.dataUrl)}" alt="${escapeHtml(`${label}${scopeTag}`)}" class="hm-ab-img-preview" data-ab-zoom="${escapeHtml(compareKey)}" data-pair-idx="${pairIdx}" data-side="${side}" title="点击查看大图（支持翻看全部对比图）" />
-            <div class="hm-ab-img-meta">${escapeHtml(label)}${escapeHtml(scopeTag)} · ${st.durationSec}s · 种子 ${st.seed}</div>
+            <img src="${escapeHtml(st.dataUrl)}" alt="${escapeHtml(`${shownLabel}${scopeTag}`)}" class="hm-ab-img-preview" data-ab-zoom="${escapeHtml(compareKey)}" data-pair-idx="${pairIdx}" data-side="${side}" title="点击查看大图（支持翻看全部累计对比图）" />
+            <div class="hm-ab-img-meta">${escapeHtml(shownLabel)}${escapeHtml(scopeTag)} · ${st.durationSec}s · 种子 ${st.seed}</div>
           </div>`;
       }
       return `
@@ -483,9 +788,19 @@ export function openPresetAuditModal({
           { id: 'neg_only', label: '只改负面' },
         ];
 
-    const leftBtnText = batchCount > 1 ? `左侧连画 ${batchCount} 张` : '左侧试画';
-    const bothBtnText = batchCount > 1 ? `同种子连测 ${batchCount} 组（${batchCount * 2}张）` : '同种子双图对比';
-    const rightBtnText = batchCount > 1 ? `右侧连画 ${batchCount} 张` : '右侧试画';
+    const leftBtnText = batchCount > 1 ? `左侧追加 ${batchCount} 张` : '左侧试画';
+    const bothBtnText =
+      batchCount > 1
+        ? `${pairs.length > 0 ? '继续连测' : '同种子连测'} ${batchCount} 组（${batchCount * 2}张）`
+        : pairs.length > 0
+          ? '追加一组同种子对比'
+          : '同种子双图对比';
+    const rightBtnText = batchCount > 1 ? `右侧追加 ${batchCount} 张` : '右侧试画';
+
+    const leftWins = pairs.filter((p) => p?.verdict === 'left').length;
+    const rightWins = pairs.filter((p) => p?.verdict === 'right').length;
+    const ties = pairs.filter((p) => p?.verdict === 'tie').length;
+    const hasVerdictScore = leftWins + rightWins + ties > 0;
 
     const pairsHtml =
       pairs.length === 0
@@ -498,24 +813,48 @@ export function openPresetAuditModal({
         : `
           <div class="hm-ab-pairs-list">
             ${pairs
-              .map(
-                (pair, pIdx) => `
+              .map((pair, pIdx) => {
+                const pairPrompt = String(pair?.testPrompt || '').trim();
+                const pairZh = pairPrompt ? buildTestPromptZh(pairPrompt, pair?.testPromptZh || '') : '';
+                const pairDim = String(pair?.dimLabel || '').trim();
+                const verdict = String(pair?.verdict || '');
+                const hasPairImg = Boolean(pair?.left?.dataUrl || pair?.right?.dataUrl);
+                return `
                   <div class="hm-ab-pair-row">
-                    ${
-                      pairs.length > 1
-                        ? `<div class="hm-ab-pair-head">
-                             <span class="hm-ab-pair-badge">第 ${pIdx + 1} 组</span>
-                             <span class="hm-hint" style="margin:0;">种子 ${escapeHtml(pair.seed || pair.left?.seed || pair.right?.seed || '随机')}</span>
-                           </div>`
-                        : ''
-                    }
+                    <div class="hm-ab-pair-head">
+                      <span class="hm-ab-pair-badge">第 ${pIdx + 1} 组</span>
+                      ${pairDim ? `<span class="hm-ab-dim-pill">${escapeHtml(pairDim)}</span>` : ''}
+                      <span class="hm-hint" style="margin:0;">种子 ${escapeHtml(pair.seed || pair.left?.seed || pair.right?.seed || '随机')}</span>
+                      ${
+                        hasPairImg
+                          ? `<div class="hm-ab-verdict-group" role="group" aria-label="本组胜负标记">
+                               <button type="button" class="hm-ab-verdict-btn${verdict === 'left' ? ' is-active is-left' : ''}" data-ab-key="${escapeHtml(compareKey)}" data-pair-idx="${pIdx}" data-verdict="left" title="标记本组左图效果更好（追问副 AI 时会自动带入你的判断）">左更好</button>
+                               <button type="button" class="hm-ab-verdict-btn${verdict === 'tie' ? ' is-active' : ''}" data-ab-key="${escapeHtml(compareKey)}" data-pair-idx="${pIdx}" data-verdict="tie" title="标记本组两侧差不多">平手</button>
+                               <button type="button" class="hm-ab-verdict-btn${verdict === 'right' ? ' is-active is-right' : ''}" data-ab-key="${escapeHtml(compareKey)}" data-pair-idx="${pIdx}" data-verdict="right" title="标记本组右图效果更好（追问副 AI 时会自动带入你的判断）">右更好</button>
+                             </div>`
+                          : ''
+                      }
+                      ${
+                        !busy
+                          ? `<button type="button" class="hm-ab-pair-del" data-ab-key="${escapeHtml(compareKey)}" data-pair-idx="${pIdx}" title="移出这一组对比图（不影响图库记录）">×</button>`
+                          : ''
+                      }
+                    </div>
                     <div class="hm-ab-grid">
                       ${renderImgBox(pair, pIdx, 'left', leftLabel)}
                       ${renderImgBox(pair, pIdx, 'right', rightLabel)}
                     </div>
+                    ${
+                      pairPrompt
+                        ? `<div class="hm-ab-pair-prompt">
+                             <div class="hm-ab-pair-prompt-en"><strong>测试词：</strong>${escapeHtml(pairPrompt)}</div>
+                             ${pairZh ? `<div class="hm-ab-pair-prompt-zh"><strong>中文对照：</strong>${escapeHtml(pairZh)}</div>` : ''}
+                           </div>`
+                        : ''
+                    }
                   </div>
-                `
-              )
+                `;
+              })
               .join('')}
           </div>
         `;
@@ -533,7 +872,12 @@ export function openPresetAuditModal({
                 )
                 .join('')}
             </div>
-            <span class="hm-hint" style="margin:0;">· ${escapeHtml(seedHint)}</span>
+            <span class="hm-hint" style="margin:0;">· ${escapeHtml(seedHint)}${pairs.length > 0 ? ` · 本次累计 ${pairs.length} 组` : ''}</span>
+            ${
+              hasVerdictScore
+                ? `<span class="hm-ab-scoreboard" title="根据你标记的每组胜负自动汇总，追问副 AI 时也会一并告知">左胜 ${leftWins} · 平 ${ties} · 右胜 ${rightWins}</span>`
+                : ''
+            }
           </div>
           <div class="hm-btn-group">
             ${
@@ -587,13 +931,11 @@ export function openPresetAuditModal({
 
   const renderFollowUpWorkbench = (compareKey, { allowApplyPatch = true, isSim = false, defaultOpen = false } = {}) => {
     const slot = getOrInitSlot(compareKey);
-    const attachInfo = getActiveAttachPairInfo(slot);
-    const activePair = attachInfo.pair;
-    const hasLeftImg = Boolean(activePair?.left?.dataUrl);
-    const hasRightImg = Boolean(activePair?.right?.dataUrl);
-    const hasAnyImg = hasLeftImg || hasRightImg;
-    const fu = getOrInitFollowUp(compareKey, { defaultOpen: defaultOpen || hasAnyImg });
-    if (defaultOpen && hasAnyImg && fu.history.length === 0 && !fu._userToggled) {
+    const attachInfo = getSelectedAttachPairs(slot);
+    const hasValidImgs = attachInfo.validIndices.length > 0;
+    const hasSelectedImgs = attachInfo.totalImages > 0;
+    const fu = getOrInitFollowUp(compareKey, { defaultOpen: defaultOpen || hasValidImgs });
+    if (defaultOpen && hasValidImgs && fu.history.length === 0 && !fu._userToggled) {
       fu.open = true;
     }
     const undoStack = revisionUndoMap.get(compareKey) || [];
@@ -604,11 +946,11 @@ export function openPresetAuditModal({
         <div class="hm-fu-collapsed">
           <span class="hm-hint" style="margin:0;">${
             isSim
-              ? '拿不准这两套对比图的差别？可带上对比图与差异词问副 AI。'
-              : '觉得修改后画风变了、变丑或没解决？可带上对比图直接向副 AI 追问原因并迭代修复。'
+              ? '拿不准这两套对比图的差别？可一次附带多组对比图与差异词问副 AI。'
+              : '觉得修改后画风变了、变丑或没解决？可附带多组对比图直接向副 AI 追问原因并迭代修复。'
           }</span>
           <button type="button" class="hm-btn hm-btn-xs hm-fu-toggle" data-ab-key="${escapeHtml(compareKey)}">
-            ${hasAnyImg ? '带对比图追问副 AI' : '向副 AI 追问改动原因'}
+            ${hasValidImgs ? '带对比图追问副 AI' : '向副 AI 追问改动原因'}
           </button>
         </div>
       `;
@@ -620,8 +962,9 @@ export function openPresetAuditModal({
             ${fu.history
               .map((msg, idx) => {
                 if (msg.role === 'user') {
-                  const imgBadge =
-                    msg.attachedLeft && msg.attachedRight
+                  const imgBadge = msg.attachedSummary
+                    ? msg.attachedSummary
+                    : msg.attachedLeft && msg.attachedRight
                       ? `已附带 左图 + 右图${msg.pairLabel ? `（${msg.pairLabel}）` : ''}`
                       : msg.attachedLeft
                         ? `已附带 左图${msg.pairLabel ? `（${msg.pairLabel}）` : ''}`
@@ -638,36 +981,56 @@ export function openPresetAuditModal({
                     </div>
                   `;
                 }
-                const modeBadge = msg.usedImages
-                  ? '已结合对比图分析'
-                  : msg.fallbackTextOnly
-                    ? '模型不支持识图 · 已按词条差异分析'
-                    : '按词条差异分析';
+                const isErr = Boolean(msg.isApiError);
+                const isRegeningThis = fu.loading && fu.regenTargetIdx === idx;
+                const modeBadge = isErr
+                  ? 'API 异常'
+                  : msg.usedImages
+                    ? msg.attachedPairCount > 1
+                      ? `已结合 ${msg.attachedPairCount} 组对比图（${msg.attachedImageCount || msg.attachedPairCount * 2} 张）`
+                      : '已结合对比图分析'
+                    : msg.fallbackTextOnly
+                      ? '模型不支持识图 · 已按词条差异分析'
+                      : '按词条差异分析';
                 return `
-                  <div class="hm-fu-msg is-ai">
+                  <div class="hm-fu-msg is-ai${isErr ? ' is-api-err' : ''}">
                     <div class="hm-fu-msg-head">
                       <strong>副 AI 分析与建议</strong>
-                      <span class="hm-fu-badge ${msg.usedImages ? 'is-vision' : ''}">${modeBadge}</span>
+                      <div class="hm-fu-head-ops">
+                        <span class="hm-fu-badge ${isErr ? 'is-err' : msg.usedImages ? 'is-vision' : ''}">${escapeHtml(modeBadge)}</span>
+                        <button type="button" class="hm-btn hm-btn-xs ${isErr ? 'hm-btn-primary' : ''} hm-fu-regen" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" ${fu.loading ? 'disabled' : ''}>
+                          ${isRegeningThis ? '重新生成中...' : '重新生成'}
+                        </button>
+                      </div>
                     </div>
                     <div class="hm-fu-msg-body">${escapeHtml(msg.analysis)}</div>
                     ${
-                      Array.isArray(msg.causeTags) && msg.causeTags.length > 0
+                      !isErr && Array.isArray(msg.causeTags) && msg.causeTags.length > 0
                         ? `<div class="hm-fu-causes">
                              <span class="hm-fu-causes-lbl">关键元凶：</span>
                              ${msg.causeTags.map((t) => `<span class="hm-fu-cause-pill">${escapeHtml(t)}</span>`).join('')}
                            </div>`
                         : ''
                     }
-                    ${msg.summary ? `<div class="hm-fu-summary">修订思路：${escapeHtml(msg.summary)}</div>` : ''}
+                    ${!isErr && msg.summary ? `<div class="hm-fu-summary">修订思路：${escapeHtml(msg.summary)}</div>` : ''}
                     ${
-                      allowApplyPatch && msg.hasPatch
-                        ? `<div class="hm-fu-patch-bar">
-                             <span class="hm-hint" style="margin:0;">已生成新一轮保真修订版：</span>
-                             <div class="hm-btn-group">
-                               <button type="button" class="hm-btn hm-btn-xs hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-mode="only">填入右侧对比</button>
-                               <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-mode="and-gen">采用并立即重画对比</button>
-                             </div>
-                           </div>`
+                      !isErr && allowApplyPatch && msg.hasPatch
+                        ? isSim
+                          ? `<div class="hm-fu-patch-bar">
+                               <span class="hm-hint" style="margin:0;">副 AI 已生成融合/修订方案（可填入任意一侧继续对比，不满意可随时恢复）：</span>
+                               <div class="hm-btn-group">
+                                 <button type="button" class="hm-btn hm-btn-xs hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-apply-side="left" data-mode="only">填入左侧方案</button>
+                                 <button type="button" class="hm-btn hm-btn-xs hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-apply-side="right" data-mode="only">填入右侧方案</button>
+                                 <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-apply-side="right" data-mode="and-gen">填入右侧并追加对比图</button>
+                               </div>
+                             </div>`
+                          : `<div class="hm-fu-patch-bar">
+                               <span class="hm-hint" style="margin:0;">已生成新一轮保真修订版：</span>
+                               <div class="hm-btn-group">
+                                 <button type="button" class="hm-btn hm-btn-xs hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-mode="only">填入右侧对比</button>
+                                 <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-fu-apply" data-ab-key="${escapeHtml(compareKey)}" data-msg-idx="${idx}" data-mode="and-gen">采用并追加一组对比图</button>
+                               </div>
+                             </div>`
                         : ''
                     }
                   </div>
@@ -677,15 +1040,45 @@ export function openPresetAuditModal({
           </div>`
         : '';
 
+    const allSelected =
+      attachInfo.validIndices.length > 0 &&
+      attachInfo.selectedIndices.length === attachInfo.validIndices.length;
+
     const pairPickerHtml =
       attachInfo.validIndices.length > 1
         ? `<div class="hm-fu-pair-pick">
-             <span class="hm-hint" style="margin:0;">附带组：</span>
+             <span class="hm-hint" style="margin:0;">多选附带组：</span>
              ${attachInfo.validIndices
                .map(
                  (pIdx) =>
-                   `<button type="button" class="hm-ab-scope-btn hm-fu-pair-btn${pIdx === attachInfo.pairIdx ? ' is-active' : ''}" data-ab-key="${escapeHtml(compareKey)}" data-pair-idx="${pIdx}">第 ${pIdx + 1} 组</button>`
+                   `<button type="button" class="hm-ab-scope-btn hm-fu-pair-btn${attachInfo.selectedIndices.includes(pIdx) ? ' is-active' : ''}" data-ab-key="${escapeHtml(compareKey)}" data-pair-idx="${pIdx}" title="点击勾选或取消附带第 ${pIdx + 1} 组">第 ${pIdx + 1} 组</button>`
                )
+               .join('')}
+             <button type="button" class="hm-btn hm-btn-xs hm-fu-pair-all" data-ab-key="${escapeHtml(compareKey)}" title="${allSelected ? '改为仅附带最新一组' : '一键附带全部对比组'}">${allSelected ? '仅最新' : '全选'}</button>
+           </div>`
+        : '';
+
+    const attachLabelText = !hasValidImgs
+      ? '暂未生成对比图（可先点上方「同种子双图对比」后再带图追问，或直接按词条差异追问）'
+      : hasSelectedImgs
+        ? `附带对比图给副 AI 识图（已选 ${attachInfo.selectedPairs.length} 组 · 共 ${attachInfo.totalImages} 张图）`
+        : '未勾选任何对比组（点右侧组号可多选附带，或按纯词条差异追问）';
+
+    const thumbsHtml =
+      hasSelectedImgs && fu.attachImages
+        ? `<div class="hm-fu-thumbs">
+             ${attachInfo.selectedPairs
+               .map((p) => {
+                 const tag = attachInfo.validIndices.length > 1 ? `G${p.pairIdx + 1} ` : '';
+                 return [
+                   p.leftImageSrc
+                     ? `<span class="hm-fu-thumb-pill"><img src="${escapeHtml(p.leftImageSrc)}" alt="${tag}左" /><span>${tag}左</span></span>`
+                     : '',
+                   p.rightImageSrc
+                     ? `<span class="hm-fu-thumb-pill"><img src="${escapeHtml(p.rightImageSrc)}" alt="${tag}右" /><span>${tag}右</span></span>`
+                     : '',
+                 ].join('');
+               })
                .join('')}
            </div>`
         : '';
@@ -693,7 +1086,7 @@ export function openPresetAuditModal({
     return `
       <div class="hm-fu-box">
         <div class="hm-fu-head">
-          <span class="hm-fu-title">${isSim ? '带对比图咨询副 AI' : '带对比图追问副 AI · 查明画风变化 & 迭代调优'}</span>
+          <span class="hm-fu-title">${isSim ? '带对比图咨询副 AI（支持多组同时附带）' : '带对比图追问副 AI · 查明画风变化 & 迭代调优'}</span>
           <div class="hm-btn-group">
             ${
               allowApplyPatch && undoStack.length > 0
@@ -706,22 +1099,11 @@ export function openPresetAuditModal({
         ${threadHtml}
         <div class="hm-fu-attach-row">
           <label class="hm-fu-attach-check">
-            <input type="checkbox" class="hm-fu-attach" data-ab-key="${escapeHtml(compareKey)}" ${fu.attachImages && hasAnyImg ? 'checked' : ''} ${!hasAnyImg ? 'disabled' : ''} />
-            <span>${
-              hasAnyImg
-                ? `附带当前对比图给副 AI 识图（${attachInfo.validIndices.length > 1 ? `第 ${attachInfo.pairIdx + 1} 组 · ` : ''}${hasLeftImg && hasRightImg ? '左图 + 右图' : hasLeftImg ? '仅左图' : '仅右图'}）`
-                : '暂未生成对比图（可先点上方「同种子双图对比」后再带图追问，或直接按词条差异追问）'
-            }</span>
+            <input type="checkbox" class="hm-fu-attach" data-ab-key="${escapeHtml(compareKey)}" ${fu.attachImages && hasSelectedImgs ? 'checked' : ''} ${!hasValidImgs ? 'disabled' : ''} />
+            <span>${escapeHtml(attachLabelText)}</span>
           </label>
           ${pairPickerHtml}
-          ${
-            hasAnyImg
-              ? `<div class="hm-fu-thumbs">
-                   ${hasLeftImg ? `<span class="hm-fu-thumb-pill"><img src="${escapeHtml(activePair.left.dataUrl)}" alt="左图" /><span>左图</span></span>` : ''}
-                   ${hasRightImg ? `<span class="hm-fu-thumb-pill"><img src="${escapeHtml(activePair.right.dataUrl)}" alt="右图" /><span>右图</span></span>` : ''}
-                 </div>`
-              : ''
-          }
+          ${thumbsHtml}
         </div>
         <div class="hm-style-group-pills" style="margin-bottom:6px;">
           ${chips
@@ -732,9 +1114,9 @@ export function openPresetAuditModal({
             .join('')}
         </div>
         <div class="hm-fu-input-row">
-          <textarea class="hm-textarea hm-fu-input" data-ab-key="${escapeHtml(compareKey)}" style="min-height:54px;" placeholder="例如：整理后画风明显不一样了还变丑了，到底是哪几个词的改动造成的？怎么在去掉原问题的基础上保持左图的画风？">${escapeHtml(fu.input)}</textarea>
+          <textarea class="hm-textarea hm-fu-input" data-ab-key="${escapeHtml(compareKey)}" style="min-height:54px;" placeholder="例如：对比了多组，有的A好有的B好，到底是什么词造成了画面波动？或者整理后画风变丑了怎么在去问题同时保住原画风？">${escapeHtml(fu.input)}</textarea>
           <button type="button" class="hm-btn hm-btn-sm hm-btn-primary hm-fu-send" data-ab-key="${escapeHtml(compareKey)}" ${fu.loading ? 'disabled' : ''}>
-            ${fu.loading ? '分析中...' : hasAnyImg && fu.attachImages ? '带图追问' : '发送追问'}
+            ${fu.loading && fu.regenTargetIdx < 0 ? '分析中...' : hasSelectedImgs && fu.attachImages ? `带图追问（${attachInfo.selectedPairs.length}组）` : '发送追问'}
           </button>
         </div>
         ${fu.error ? `<div class="hm-notice hm-notice-err" style="margin-top:6px;">${escapeHtml(fu.error)}</div>` : ''}
@@ -742,17 +1124,19 @@ export function openPresetAuditModal({
     `;
   };
 
-  // 保存自定义试画提示词防抖
+  // 保存自定义试画提示词与队列防抖
   let savePromptTimer = null;
-  const persistTestPrompt = (val) => {
-    testPromptText = val;
+  const persistAuditPromptPrefs = () => {
     const curCfg = getConfig();
     if (!curCfg.styles) curCfg.styles = {};
-    curCfg.styles.auditTestPrompt = val;
+    curCfg.styles.auditPromptMode = testPromptMode;
+    curCfg.styles.auditTestPrompt = testPromptText;
+    curCfg.styles.auditSceneIdea = sceneIdeaText;
+    curCfg.styles.auditSceneQueue = customSceneQueue.slice(0, 8);
     clearTimeout(savePromptTimer);
     savePromptTimer = setTimeout(() => {
       saveConfig('styles', false);
-    }, 300);
+    }, 280);
   };
 
   const persistBatchSettings = () => {
@@ -760,6 +1144,7 @@ export function openPresetAuditModal({
     if (!curCfg.styles) curCfg.styles = {};
     curCfg.styles.auditBatchCount = batchCount;
     curCfg.styles.auditBatchIntervalSec = batchIntervalSec;
+    curCfg.styles.auditPromptMode = testPromptMode;
     saveConfig('styles', false);
   };
 
@@ -775,43 +1160,157 @@ export function openPresetAuditModal({
     const providerLabel = getProviderLabel(getAssistantProvider(curCfg));
     const activeModel = getActiveAssistantModel(curCfg) || '未选择模型';
 
+    // 若当前对比引用的预设已被删除或标记保留，自动退出「当前对比」
+    if (activeCompare) {
+      if (
+        activeCompare.type === 'sim' &&
+        (!presets[activeCompare.a] || !presets[activeCompare.b] || dismissedSimKeys.has(activeCompare.key))
+      ) {
+        activeCompare = null;
+      } else if (activeCompare.type === 'issue' && !presets[activeCompare.styleName]) {
+        activeCompare = null;
+      }
+    }
+    if (activeTab === 'compare' && !activeCompare) {
+      activeTab = 'scan';
+    }
+
     // 当前页所有可触发试画的 A/B 预设映射表（key -> { leftName, leftPreset, rightName, rightPreset }）
     const compareTargetMap = new Map();
 
-    // 顶部共享试画测试词 + 种子 + 多图连测组数 + 防限流间隔条
+    // 顶部共享试画测试词工作台（3 模式：全维度随机 0 消耗 / 手动输入 0 消耗 / 中文生成队列 副AI）+ 组数 + 间隔 + 种子
+    const testbarModeBodyHtml = (() => {
+      if (testPromptMode === 'random') {
+        return `
+          <div class="hm-pa-dim-row">
+            <span class="hm-hint" style="margin:0;">测试维度（0 AI 消耗）：</span>
+            <div class="hm-style-group-pills" style="margin:0;">
+              ${AUDIT_TEST_DIMS.map(
+                (d) =>
+                  `<button type="button" class="hm-style-group-pill hm-pa-dim-btn${testDimFilter === d.id ? ' is-active' : ''}" data-dim="${d.id}">${escapeHtml(d.label)}</button>`
+              ).join('')}
+            </div>
+          </div>
+          <div class="hm-pa-scene-preview">
+            <div class="hm-pa-scene-preview-txt">
+              <div class="hm-pa-scene-en">
+                ${nextRandomScene.dimLabel ? `<span class="hm-ab-dim-pill">${escapeHtml(nextRandomScene.dimLabel)}</span> ` : ''}
+                <strong>下一组具体词（连测自动跨维度轮换）：</strong>${escapeHtml(nextRandomScene.prompt)}
+              </div>
+              <div class="hm-pa-scene-zh"><strong>中文对照：</strong>${escapeHtml(nextRandomScene.zh)}</div>
+            </div>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-roll-scene" title="按当前测试维度重新随机一条具体场景">换一条</button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-copy-to-manual" title="把这一条复制到「手动输入」模式方便你微调">拿去手动改</button>
+            </div>
+          </div>
+        `;
+      }
+      if (testPromptMode === 'manual') {
+        const manualLines = String(testPromptText || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const firstLineZh = manualLines.length > 0 ? buildTestPromptZh(manualLines[0]) : '';
+        return `
+          <div class="hm-pa-manual-wrap">
+            <div class="hm-pa-manual-head">
+              <span class="hm-hint" style="margin:0;">直接填英文 Tag（单行=每组共用；写多行=每行一组挨个出图 · 0 AI 消耗）</span>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-fill-random-manual">填入一条具体词</button>
+            </div>
+            <textarea class="hm-textarea" id="hm-pa-test-prompt" style="min-height:52px;" placeholder="例如：1girl, long silver hair, blue eyes, white shirt, holding a book, sunlit cafe window, upper body&#10;（支持换行写多条，连测时自动按行挨组出图）">${escapeHtml(testPromptText)}</textarea>
+            <div class="hm-pa-manual-zh" id="hm-pa-manual-zh"${firstLineZh ? '' : ' style="display:none;"'}>
+              ${firstLineZh ? `<strong>本地中文对照${manualLines.length > 1 ? `（共 ${manualLines.length} 行，首行预览）` : ''}：</strong>${escapeHtml(firstLineZh)}` : ''}
+            </div>
+          </div>
+        `;
+      }
+      // testPromptMode === 'queue'
+      return `
+        <div class="hm-pa-queue-wrap">
+          <div class="hm-pa-queue-idea-row">
+            <input type="text" class="hm-input" id="hm-pa-scene-idea" value="${escapeHtml(sceneIdeaText)}" placeholder="用中文描述想测的画面方向，如：测男女雨夜撑伞互动、古风长发男生手持折扇、阳光下女生看书的手部与脸部准确度" />
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-pa-gen-scenes-ai" ${aiScenesLoading ? 'disabled' : ''} title="调用当前副 AI 将中文方向拆成多组具体英文测试词与中文对照">
+                ${aiScenesLoading ? '副 AI 生成中...' : `副 AI 生成 ${batchCount} 组`}
+              </button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-gen-scenes-local" ${aiScenesLoading ? 'disabled' : ''} title="不调用 AI，直接从本地具体场景库跨维度填充">本地随机填 ${batchCount} 组</button>
+              <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-queue-add" title="手动新增一条空白测试组">+ 加一组</button>
+            </div>
+          </div>
+          ${
+            aiScenesError
+              ? `<div class="hm-notice hm-notice-err hm-notice-inline-retry" style="margin-top:6px;">
+                   <span>${escapeHtml(aiScenesError)}</span>
+                   <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-pa-gen-scenes-retry" ${aiScenesLoading ? 'disabled' : ''}>重试</button>
+                 </div>`
+              : ''
+          }
+          ${
+            customSceneQueue.length === 0
+              ? `<div class="hm-hint" style="margin-top:4px;">当前队列为空：输入中文需求点「副 AI 生成 ${batchCount} 组」，或直接点「本地随机填 ${batchCount} 组」（0 消耗），生成后将按序号挨组出图。</div>`
+              : `<div class="hm-pa-queue-list">
+                   ${customSceneQueue
+                     .map(
+                       (item, qIdx) => `
+                       <div class="hm-pa-queue-item">
+                         <span class="hm-ab-pair-badge">#${qIdx + 1}</span>
+                         <div class="hm-pa-queue-fields">
+                           <input type="text" class="hm-input hm-pa-q-prompt" data-qidx="${qIdx}" value="${escapeHtml(item.prompt)}" placeholder="英文测试提示词（仅写人物/服装/动作/场景/光影，不要写画风词）" />
+                           <input type="text" class="hm-input hm-pa-q-zh" data-qidx="${qIdx}" value="${escapeHtml(item.zh)}" placeholder="中文对照说明（留空将自动按本地词典翻译）" />
+                         </div>
+                         <button type="button" class="hm-ab-pair-del hm-pa-q-del" data-qidx="${qIdx}" title="删除该组">×</button>
+                       </div>`
+                     )
+                     .join('')}
+                 </div>`
+          }
+        </div>
+      `;
+    })();
+
     const testWorkbenchBarHtml = `
-      <div class="hm-pa-testbar">
-        <div class="hm-pa-testbar-prompt">
-          <label class="hm-pa-testbar-lbl" for="hm-pa-test-prompt">体检试画提示词（对比图自动存至图库「诊断对比」专区）</label>
-          <input type="text" class="hm-input" id="hm-pa-test-prompt" value="${escapeHtml(testPromptText)}" placeholder="输入用于测试画风的英文 Tag，例如：1girl, 1boy, upper body, indoor, soft sunlight" />
-        </div>
-        <div class="hm-pa-testbar-ctrl">
-          <label class="hm-pa-testbar-lbl" for="hm-pa-batch-count">对比组数</label>
-          <select class="hm-select hm-pa-mini-sel" id="hm-pa-batch-count" title="一次对比生成几组不同种子的对比图">
-            ${BATCH_COUNT_OPTIONS.map(
-              (n) => `<option value="${n}"${batchCount === n ? ' selected' : ''}>${n === 1 ? '1 组（单轮）' : `${n} 组（${n * 2}张）`}</option>`
-            ).join('')}
-          </select>
-        </div>
-        <div class="hm-pa-testbar-ctrl">
-          <label class="hm-pa-testbar-lbl" for="hm-pa-batch-interval">防限流间隔</label>
-          <select class="hm-select hm-pa-mini-sel" id="hm-pa-batch-interval" title="每次向 NovelAI 发图之间的安全冷却间隔，防止触发滥用/限流">
-            ${BATCH_INTERVAL_OPTIONS.map(
-              (opt) => `<option value="${opt.sec}"${Math.abs(batchIntervalSec - opt.sec) < 0.05 ? ' selected' : ''}>${opt.label}</option>`
-            ).join('')}
-          </select>
-        </div>
-        <div class="hm-pa-testbar-seed">
-          <label class="hm-pa-testbar-lbl" for="hm-pa-test-seed">对比种子（留空=随机）</label>
-          <div class="hm-input-row" style="gap:5px;">
-            <input type="number" class="hm-input" id="hm-pa-test-seed" value="${lockedSeed > 0 ? escapeHtml(lockedSeed) : ''}" min="0" max="4294967295" placeholder="自动随机" style="width:118px;" />
-            ${
-              lockedSeed > 0
-                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-pa-clear-seed" title="恢复为每轮自动随机新种子">随机</button>`
-                : ''
-            }
+      <div class="hm-pa-testbar hm-pa-testbar-v2">
+        <div class="hm-pa-testbar-top">
+          <div class="hm-pa-mode-wrap">
+            <span class="hm-pa-testbar-lbl" style="margin:0;">测试词模式：</span>
+            <div class="hm-ab-scope-seg" role="group" aria-label="测试词模式">
+              <button type="button" class="hm-ab-scope-btn hm-pa-mode-btn${testPromptMode === 'random' ? ' is-active' : ''}" data-pmode="random" title="按单女/单男/双人/动作手部/光影场景维度随机抽取，0 AI 消耗">全维度随机</button>
+              <button type="button" class="hm-ab-scope-btn hm-pa-mode-btn${testPromptMode === 'manual' ? ' is-active' : ''}" data-pmode="manual" title="自己输入单条或多行英文提示词，0 AI 消耗">手动输入</button>
+              <button type="button" class="hm-ab-scope-btn hm-pa-mode-btn${testPromptMode === 'queue' ? ' is-active' : ''}" data-pmode="queue" title="输入中文方向由副 AI 生成多组具体描述，或本地随机填充队列挨组出图">中文生成队列</button>
+            </div>
+          </div>
+          <div class="hm-pa-testbar-ctrls">
+            <div class="hm-pa-testbar-ctrl">
+              <label class="hm-pa-testbar-lbl" for="hm-pa-batch-count">对比组数</label>
+              <select class="hm-select hm-pa-mini-sel" id="hm-pa-batch-count" title="一次对比生成几组不同种子的对比图">
+                ${BATCH_COUNT_OPTIONS.map(
+                  (n) => `<option value="${n}"${batchCount === n ? ' selected' : ''}>${n === 1 ? '1 组（单轮）' : `${n} 组（${n * 2}张）`}</option>`
+                ).join('')}
+              </select>
+            </div>
+            <div class="hm-pa-testbar-ctrl">
+              <label class="hm-pa-testbar-lbl" for="hm-pa-batch-interval">防限流间隔</label>
+              <select class="hm-select hm-pa-mini-sel" id="hm-pa-batch-interval" title="每次向 NovelAI 发图之间的安全冷却间隔，防止触发滥用/限流">
+                ${BATCH_INTERVAL_OPTIONS.map(
+                  (opt) => `<option value="${opt.sec}"${Math.abs(batchIntervalSec - opt.sec) < 0.05 ? ' selected' : ''}>${opt.label}</option>`
+                ).join('')}
+              </select>
+            </div>
+            <div class="hm-pa-testbar-seed">
+              <label class="hm-pa-testbar-lbl" for="hm-pa-test-seed">对比种子（留空=随机）</label>
+              <div class="hm-input-row" style="gap:5px;">
+                <input type="number" class="hm-input" id="hm-pa-test-seed" value="${lockedSeed > 0 ? escapeHtml(lockedSeed) : ''}" min="0" max="4294967295" placeholder="自动随机" style="width:112px;" />
+                ${
+                  lockedSeed > 0
+                    ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-pa-clear-seed" title="恢复为每轮自动随机新种子">随机</button>`
+                    : ''
+                }
+              </div>
+            </div>
           </div>
         </div>
+        ${testbarModeBodyHtml}
       </div>
     `;
 
@@ -846,6 +1345,34 @@ export function openPresetAuditModal({
         </div>
       `;
 
+      if (!presets[customCompareA] && allNames.length > 0) {
+        customCompareA = curCfg.styles.activePresetId && presets[curCfg.styles.activePresetId] ? curCfg.styles.activePresetId : allNames[0];
+      }
+      if ((!presets[customCompareB] || customCompareB === customCompareA) && allNames.length > 1) {
+        customCompareB = allNames.find((n) => n !== customCompareA) || allNames[0];
+      }
+
+      const customCompareBarHtml =
+        allNames.length >= 2
+          ? `
+            <div class="hm-scan-custom-cmp">
+              <span class="hm-pa-testbar-lbl" style="margin:0;">任意两套 PK 对比：</span>
+              <select class="hm-select hm-pa-mini-sel" id="hm-pa-custom-a" aria-label="左侧画风">
+                ${allNames
+                  .map((n) => `<option value="${escapeHtml(n)}"${n === customCompareA ? ' selected' : ''}>${escapeHtml(n)}</option>`)
+                  .join('')}
+              </select>
+              <span class="hm-hint" style="margin:0;">vs</span>
+              <select class="hm-select hm-pa-mini-sel" id="hm-pa-custom-b" aria-label="右侧画风">
+                ${allNames
+                  .map((n) => `<option value="${escapeHtml(n)}"${n === customCompareB ? ' selected' : ''}>${escapeHtml(n)}</option>`)
+                  .join('')}
+              </select>
+              <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-pa-custom-go">进入左右对比</button>
+            </div>
+          `
+          : '';
+
       const toolbarHtml = `
         <div class="hm-audit-toolbar">
           <div class="hm-style-group-pills" style="margin-bottom:0;">
@@ -858,11 +1385,12 @@ export function openPresetAuditModal({
           <div class="hm-btn-group">
             ${
               report.autoFixablePresets.length > 0
-                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-pa-clean-all" title="直接对全部可无损清洗的画风执行去重/去引号/转半角并保存">直接本地清洗全部（${report.autoFixablePresets.length}）</button>`
+                ? `<button type="button" class="hm-btn hm-btn-sm" id="hm-pa-clean-all" title="直接对全部可自动修复的画风执行格式/权重/去重清洗并保存">直接本地清洗全部（${report.autoFixablePresets.length}）</button>`
                 : ''
             }
           </div>
         </div>
+        ${customCompareBarHtml}
       `;
 
       const blocks = [];
@@ -916,83 +1444,35 @@ export function openPresetAuditModal({
         }
       }
 
-      // 2. 高度相似预设对
+      // 2. 高度相似预设对（点击直接进入独立的「当前对比」页签，避免上下混杂其他组）
       if (scanFilter === 'all' || scanFilter === 'similar') {
         if (visibleSimPairs.length > 0) {
           blocks.push(`
             <div class="hm-audit-section">
-              <div class="hm-audit-sec-title">高度相似预设对（综合比对正面与负面词，展开可左右异色标差异、同种子试画并直接决定去留）</div>
+              <div class="hm-audit-sec-title">高度相似预设对（综合比对正面与负面词，点「左右对比 & 试画」进入独立对比页）</div>
               <div class="hm-audit-list">
                 ${visibleSimPairs
                   .map((pair) => {
                     const pairKey = makeSimPairKey(pair.a, pair.b);
-                    const isExpanded = expandedSimKeys.has(pairKey);
-                    const pA = presets[pair.a] || {};
-                    const pB = presets[pair.b] || {};
-                    compareTargetMap.set(pairKey, {
-                      leftName: pair.a,
-                      leftPreset: pA,
-                      rightName: pair.b,
-                      rightPreset: pB,
-                      isSim: true,
-                    });
-                    const confirmDelB = pendingPairDeleteKey === `${pairKey}::${pair.b}`;
-                    const confirmDelA = pendingPairDeleteKey === `${pairKey}::${pair.a}`;
-
+                    const isCurrentCompare = activeCompare?.type === 'sim' && activeCompare.key === pairKey;
                     return `
-                      <div class="hm-audit-item${isExpanded ? ' is-expanded' : ''}">
+                      <div class="hm-audit-item${isCurrentCompare ? ' is-expanded' : ''}">
                         <div class="hm-audit-item-head">
                           <span class="hm-audit-badge is-info">综合重合 ${pair.similarity}%</span>
                           <span class="hm-hint" style="margin:0;">正面 ${pair.posSimilarity}% · 负面 ${pair.negSimilarity}%</span>
                           <span class="hm-audit-item-title">「${escapeHtml(pair.a)}」 ≈ 「${escapeHtml(pair.b)}」</span>
                           <div class="hm-btn-group" style="margin-left:auto;">
-                            <button type="button" class="hm-btn hm-btn-xs ${isExpanded ? '' : 'hm-btn-primary'} hm-sim-toggle" data-sim-key="${escapeHtml(pairKey)}">
-                              ${isExpanded ? '收起对比' : '左右对比 & 试画'}
+                            <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-sim-toggle" data-sim-key="${escapeHtml(pairKey)}" data-sim-a="${escapeHtml(pair.a)}" data-sim-b="${escapeHtml(pair.b)}">
+                              ${isCurrentCompare ? '进入当前对比' : '左右对比 & 试画'}
                             </button>
                           </div>
                         </div>
-                        ${
-                          !isExpanded
-                            ? `<div class="hm-audit-diff-line">
-                                 ${pair.onlyA.length ? `<span>正面仅「${escapeHtml(pair.a)}」有：${escapeHtml(pair.onlyA.join(', '))}</span>` : ''}
-                                 ${pair.onlyB.length ? `<span>正面仅「${escapeHtml(pair.b)}」有：${escapeHtml(pair.onlyB.join(', '))}</span>` : ''}
-                                 ${pair.negOnlyA?.length ? `<span>负面仅「${escapeHtml(pair.a)}」有：${escapeHtml(pair.negOnlyA.join(', '))}</span>` : ''}
-                                 ${pair.negOnlyB?.length ? `<span>负面仅「${escapeHtml(pair.b)}」有：${escapeHtml(pair.negOnlyB.join(', '))}</span>` : ''}
-                               </div>`
-                            : `<div class="hm-ab-panel">
-                                 ${renderDiffLegendBar(
-                                   pairKey,
-                                   `橙底 = 仅「${pair.a}」有`,
-                                   `青底 = 仅「${pair.b}」有`,
-                                   '灰底 = 两者共有',
-                                   pA,
-                                   pB
-                                 )}
-                                 ${renderFieldDiffBlock('前置画风词', pA.fixedPrompt, pB.fixedPrompt, pair.a, pair.b, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
-                                 ${renderFieldDiffBlock('后置补充词', pA.fixedPromptEnd, pB.fixedPromptEnd, pair.a, pair.b, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
-                                 ${renderFieldDiffBlock('负面提示词', pA.negativePrompt, pB.negativePrompt, pair.a, pair.b, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
-                                 ${renderAbTestImageSection(pairKey, pair.a, pair.b, { isSim: true })}
-                                 ${renderFollowUpWorkbench(pairKey, { allowApplyPatch: false, isSim: true })}
-                                 <div class="hm-ab-decision-bar">
-                                   <span class="hm-hint" style="margin:0;">看完对比直接决定：</span>
-                                   <div class="hm-btn-group">
-                                     ${
-                                       confirmDelB
-                                         ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-confirm" data-sim-key="${escapeHtml(pairKey)}" data-del-name="${escapeHtml(pair.b)}" data-keep-name="${escapeHtml(pair.a)}">确认删除「${escapeHtml(pair.b)}」</button>
-                                            <button type="button" class="hm-btn hm-btn-xs hm-sim-del-cancel">取消</button>`
-                                         : `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-ask" data-del-key="${escapeHtml(`${pairKey}::${pair.b}`)}">保留「${escapeHtml(pair.a)}」· 删「${escapeHtml(pair.b)}」</button>`
-                                     }
-                                     ${
-                                       confirmDelA
-                                         ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-confirm" data-sim-key="${escapeHtml(pairKey)}" data-del-name="${escapeHtml(pair.a)}" data-keep-name="${escapeHtml(pair.b)}">确认删除「${escapeHtml(pair.a)}」</button>
-                                            <button type="button" class="hm-btn hm-btn-xs hm-sim-del-cancel">取消</button>`
-                                         : `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-ask" data-del-key="${escapeHtml(`${pairKey}::${pair.a}`)}">保留「${escapeHtml(pair.b)}」· 删「${escapeHtml(pair.a)}」</button>`
-                                     }
-                                     <button type="button" class="hm-btn hm-btn-xs hm-sim-keep-both" data-sim-key="${escapeHtml(pairKey)}">两套都留</button>
-                                   </div>
-                                 </div>
-                               </div>`
-                        }
+                        <div class="hm-audit-diff-line">
+                          ${pair.onlyA.length ? `<span>正面仅「${escapeHtml(pair.a)}」有：${escapeHtml(pair.onlyA.join(', '))}</span>` : ''}
+                          ${pair.onlyB.length ? `<span>正面仅「${escapeHtml(pair.b)}」有：${escapeHtml(pair.onlyB.join(', '))}</span>` : ''}
+                          ${pair.negOnlyA?.length ? `<span>负面仅「${escapeHtml(pair.a)}」有：${escapeHtml(pair.negOnlyA.join(', '))}</span>` : ''}
+                          ${pair.negOnlyB?.length ? `<span>负面仅「${escapeHtml(pair.b)}」有：${escapeHtml(pair.negOnlyB.join(', '))}</span>` : ''}
+                        </div>
                       </div>`;
                   })
                   .join('')}
@@ -1004,7 +1484,7 @@ export function openPresetAuditModal({
         }
       }
 
-      // 3. 单条语法 / 极端权重 / 偏置词 / 负面词误排 / 重复 / 冲突明细
+      // 3. 单条语法 / 极端权重 / 偏置词 / 负面词误排 / 重复 / 冲突明细（点击直接进入独立「当前对比」页签）
       if (scanFilter === 'all' || scanFilter === 'errors') {
         const list = report.issuePresets.filter((it) =>
           scanFilter === 'errors' ? true : !it.isEmpty || it.issues.some((x) => x.code !== 'empty_preset')
@@ -1016,21 +1496,9 @@ export function openPresetAuditModal({
               <div class="hm-audit-list">
                 ${list
                   .map((it) => {
-                    const orig = presets[it.name] || {};
-                    const isExpanded = expandedIssueNames.has(it.name);
-                    const issueKey = `issue::${it.name}`;
-                    let draft = null;
-                    if (isExpanded) {
-                      draft = getOrInitIssueDraft(it.name, orig);
-                      compareTargetMap.set(issueKey, {
-                        leftName: `${it.name}（原版）`,
-                        leftPreset: orig,
-                        rightName: `${it.name}（修改版）`,
-                        rightPreset: { ...orig, ...draft },
-                      });
-                    }
+                    const isCurrentCompare = activeCompare?.type === 'issue' && activeCompare.styleName === it.name;
                     return `
-                      <div class="hm-audit-item${isExpanded ? ' is-expanded' : ''}">
+                      <div class="hm-audit-item${isCurrentCompare ? ' is-expanded' : ''}">
                         <div class="hm-audit-item-head">
                           <span class="hm-audit-badge ${it.errorCount > 0 ? 'is-err' : it.warnCount > 0 ? 'is-warn' : 'is-info'}">
                             ${it.errorCount > 0 ? `${it.errorCount} 错误` : it.warnCount > 0 ? `${it.warnCount} 警告` : `${it.infoCount} 提示`}
@@ -1038,8 +1506,8 @@ export function openPresetAuditModal({
                           <span class="hm-audit-item-title">${escapeHtml(it.name)}</span>
                           <span class="hm-hint">[${escapeHtml(it.group)}]</span>
                           <div class="hm-btn-group" style="margin-left:auto;">
-                            <button type="button" class="hm-btn hm-btn-xs ${isExpanded ? '' : 'hm-btn-primary'} hm-issue-toggle" data-sname="${escapeHtml(it.name)}">
-                              ${isExpanded ? '收起对比' : '对比 & 试画'}
+                            <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-issue-toggle" data-sname="${escapeHtml(it.name)}">
+                              ${isCurrentCompare ? '进入当前对比' : '对比 & 试画'}
                             </button>
                             <button type="button" class="hm-btn hm-btn-xs hm-pa-send-ai" data-sname="${escapeHtml(it.name)}">预设诊断</button>
                             <button type="button" class="hm-btn hm-btn-xs hm-pa-goto" data-sname="${escapeHtml(it.name)}">定位编辑</button>
@@ -1055,61 +1523,6 @@ export function openPresetAuditModal({
                             )
                             .join('')}
                         </ul>
-                        ${
-                          isExpanded && draft
-                            ? `<div class="hm-ab-panel" data-issue-panel="${escapeHtml(it.name)}">
-                                 ${renderDiffLegendBar(
-                                   issueKey,
-                                   '橙底 = 原版将被删/改动的词',
-                                   '青底 = 右侧新版本保留/改后的词',
-                                   '灰底 = 两侧一致',
-                                   orig,
-                                   draft
-                                 )}
-                                 <div class="hm-issue-diff-wrap" data-issue-diff="${escapeHtml(it.name)}">
-                                   ${renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
-                                   ${renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
-                                   ${renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
-                                 </div>
-                                 <details class="hm-ab-edit-details">
-                                   <summary>手动微调右侧版本（前置 / 后置 / 负面词，改完可直接出图对比）</summary>
-                                   <div class="hm-ab-edit-grid">
-                                     <div class="hm-field">
-                                       <label class="hm-label">右侧前置画风词</label>
-                                       <textarea class="hm-textarea hm-issue-edit-field" data-sname="${escapeHtml(it.name)}" data-field="fixedPrompt" style="min-height:74px;">${escapeHtml(draft.fixedPrompt)}</textarea>
-                                     </div>
-                                     <div class="hm-field">
-                                       <label class="hm-label">右侧后置补充词</label>
-                                       <textarea class="hm-textarea hm-issue-edit-field" data-sname="${escapeHtml(it.name)}" data-field="fixedPromptEnd" style="min-height:54px;">${escapeHtml(draft.fixedPromptEnd)}</textarea>
-                                     </div>
-                                     <div class="hm-field">
-                                       <label class="hm-label">右侧负面提示词</label>
-                                       <textarea class="hm-textarea hm-issue-edit-field" data-sname="${escapeHtml(it.name)}" data-field="negativePrompt" style="min-height:66px;">${escapeHtml(draft.negativePrompt)}</textarea>
-                                     </div>
-                                   </div>
-                                   <div class="hm-btn-group" style="margin-top:6px;">
-                                     <button type="button" class="hm-btn hm-btn-xs hm-issue-reset-clean" data-sname="${escapeHtml(it.name)}">重置为自动清洗版</button>
-                                     <button type="button" class="hm-btn hm-btn-xs hm-issue-reset-orig" data-sname="${escapeHtml(it.name)}">填回原版内容</button>
-                                   </div>
-                                 </details>
-                                 ${renderAbTestImageSection(issueKey, '原版', '右侧修改版')}
-                                 ${renderFollowUpWorkbench(issueKey, { allowApplyPatch: true, isSim: false })}
-                                 <div class="hm-ab-decision-bar">
-                                   <span class="hm-hint" style="margin:0;">确认出图效果后再决定：</span>
-                                   <div class="hm-btn-group">
-                                     <button type="button" class="hm-btn hm-btn-xs hm-issue-keep-orig" data-sname="${escapeHtml(it.name)}">保留原版</button>
-                                     <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-issue-apply-right" data-sname="${escapeHtml(it.name)}" data-ab-key="${escapeHtml(issueKey)}">${
-                                       getAbScope(issueKey) === 'pos_only'
-                                         ? '仅保存正面修改'
-                                         : getAbScope(issueKey) === 'neg_only'
-                                           ? '仅保存负面修改'
-                                           : '采用右侧全部并保存'
-                                     }</button>
-                                   </div>
-                                 </div>
-                               </div>`
-                            : ''
-                        }
                       </div>`;
                   })
                   .join('')}
@@ -1162,7 +1575,7 @@ export function openPresetAuditModal({
         );
       }
 
-      return `${testWorkbenchBarHtml}${statsHtml}${toolbarHtml}${blocks.join('')}`;
+      return `${statsHtml}${toolbarHtml}${blocks.join('')}`;
     })();
 
     // 标签页 2「整理助手」：独立全库整理顾问页
@@ -1208,10 +1621,23 @@ export function openPresetAuditModal({
               ${aiAskLoading ? 'AI 思考中...' : '发送给 AI 顾问'}
             </button>
           </div>
-          ${aiAskError ? `<div class="hm-notice hm-notice-err" style="margin-top:8px;">${escapeHtml(aiAskError)}</div>` : ''}
+          ${
+            aiAskError
+              ? `<div class="hm-notice hm-notice-err hm-notice-inline-retry" style="margin-top:8px;">
+                   <span>${escapeHtml(aiAskError)}</span>
+                   <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-pa-ask-retry" ${aiAskLoading ? 'disabled' : ''}>重试</button>
+                 </div>`
+              : ''
+          }
           ${
             aiAskReply
-              ? `<div class="hm-audit-ai-reply">${escapeHtml(aiAskReply)}</div>`
+              ? `<div class="hm-audit-ai-reply-wrap">
+                   <div class="hm-audit-reply-head">
+                     <strong>AI 顾问建议</strong>
+                     <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-ask-regen" ${aiAskLoading ? 'disabled' : ''}>${aiAskLoading ? '重新生成中...' : '重新生成'}</button>
+                   </div>
+                   <div class="hm-audit-ai-reply">${escapeHtml(aiAskReply)}</div>
+                 </div>`
               : ''
           }
         </div>
@@ -1248,6 +1674,9 @@ export function openPresetAuditModal({
       });
 
       const localScanForStyle = report.issuePresets.find((x) => x.name === selectedAiStyle);
+      const draftHealth = hasModified
+        ? auditSingleStylePreset(selectedAiStyle, { ...targetPreset, ...draft }, curCfg)
+        : null;
 
       return `
         ${testWorkbenchBarHtml}
@@ -1294,14 +1723,30 @@ export function openPresetAuditModal({
             </div>
             <textarea class="hm-textarea" id="hm-pa-ai-goal" style="min-height:52px;" placeholder="例如：明明剧情是男女拥抱，却直接画出了两个男生，帮我看看画师串和负面词里到底哪个词或权重搞的鬼，顺便整理去重">${escapeHtml(aiGoalText)}</textarea>
           </div>
-          ${aiSingleError ? `<div class="hm-notice hm-notice-err">${escapeHtml(aiSingleError)}</div>` : ''}
+          ${
+            aiSingleError
+              ? `<div class="hm-notice hm-notice-err hm-notice-inline-retry">
+                   <span>${escapeHtml(aiSingleError)}</span>
+                   <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-pa-ai-retry" ${aiSingleLoading ? 'disabled' : ''}>重试</button>
+                 </div>`
+              : ''
+          }
 
           ${
             localScanForStyle && !aiReport
               ? `<div class="hm-audit-local-hint">
                    <div class="hm-audit-local-hint-head">
-                     <strong>本地规则发现 ${localScanForStyle.issues.length} 项提示</strong>
-                     <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-diag-local-clean">一键填入本地清洗版</button>
+                     <strong>原版发现 ${localScanForStyle.issues.length} 项本地规则提示</strong>
+                     <div class="hm-btn-group">
+                       ${
+                         draftHealth
+                           ? draftHealth.issues.length === 0
+                             ? `<span class="hm-audit-badge is-ok">右侧草稿已全部修复 ✓</span>`
+                             : `<span class="hm-audit-badge is-warn">右侧草稿剩余 ${draftHealth.issues.length} 项</span>`
+                           : ''
+                       }
+                       <button type="button" class="hm-btn hm-btn-xs hm-btn-primary" id="hm-pa-diag-local-clean">一键填入本地清洗版</button>
+                     </div>
                    </div>
                    <ul class="hm-audit-issue-ul" style="margin-top:4px;">
                      ${localScanForStyle.issues
@@ -1319,7 +1764,10 @@ export function openPresetAuditModal({
             aiReport
               ? `<div class="hm-audit-ai-report">
                    <div class="hm-audit-rootcause">
-                     <div class="hm-audit-rootcause-title">AI 问题根因诊断${aiReport.usedLog ? '（已结合最近出图记录）' : ''}</div>
+                     <div class="hm-audit-rootcause-head">
+                       <div class="hm-audit-rootcause-title">AI 问题根因诊断${aiReport.usedLog ? '（已结合最近出图记录）' : ''}</div>
+                       <button type="button" class="hm-btn hm-btn-xs" id="hm-pa-ai-regen" ${aiSingleLoading ? 'disabled' : ''}>${aiSingleLoading ? '重新生成中...' : '重新生成'}</button>
+                     </div>
                      <div class="hm-audit-rootcause-body">${escapeHtml(aiReport.rootCause)}</div>
                    </div>
                    ${
@@ -1412,12 +1860,258 @@ export function openPresetAuditModal({
       `;
     })();
 
+    // 标签页 4「当前对比」：独立专注对比工作台（仅展示当前进入的这一组，不显示其他对比组）
+    const compareBodyHtml = (() => {
+      if (!activeCompare) {
+        return `<div class="hm-notice">当前没有正在进行的对比，请先在「快速体检」中选择任意相似对或问题预设点击进入对比。</div>`;
+      }
+
+      if (activeCompare.type === 'sim') {
+        const pairKey = activeCompare.key;
+        const pA = presets[activeCompare.a] || {};
+        const pB = presets[activeCompare.b] || {};
+        const draftA = getOrInitSimDraft(activeCompare.a, pA);
+        const draftB = getOrInitSimDraft(activeCompare.b, pB);
+        const dirtyA = isPresetDraftModified(pA, draftA);
+        const dirtyB = isPresetDraftModified(pB, draftB);
+        const liveA = { ...pA, ...draftA };
+        const liveB = { ...pB, ...draftB };
+        const leftTitle = dirtyA ? `${activeCompare.a}（已修改）` : activeCompare.a;
+        const rightTitle = dirtyB ? `${activeCompare.b}（已修改）` : activeCompare.b;
+        const matchedPair = report.similarPairs.find(
+          (p) => (p.a === activeCompare.a && p.b === activeCompare.b) || (p.a === activeCompare.b && p.b === activeCompare.a)
+        );
+        compareTargetMap.set(pairKey, {
+          leftName: leftTitle,
+          leftPreset: liveA,
+          rightName: rightTitle,
+          rightPreset: liveB,
+          isSim: true,
+        });
+        const confirmDelB = pendingPairDeleteKey === `${pairKey}::${activeCompare.b}`;
+        const confirmDelA = pendingPairDeleteKey === `${pairKey}::${activeCompare.a}`;
+
+        return `
+          ${testWorkbenchBarHtml}
+          <div class="hm-compare-focus-bar">
+            <div class="hm-compare-focus-info">
+              ${matchedPair ? `<span class="hm-audit-badge is-info">综合重合 ${matchedPair.similarity}%</span>` : '<span class="hm-audit-badge is-info">双方案 PK</span>'}
+              ${matchedPair ? `<span class="hm-hint" style="margin:0;">正面 ${matchedPair.posSimilarity}% · 负面 ${matchedPair.negSimilarity}%</span>` : ''}
+              <span class="hm-audit-item-title">「${escapeHtml(activeCompare.a)}」 vs 「${escapeHtml(activeCompare.b)}」</span>
+            </div>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs hm-compare-back">返回体检列表</button>
+              <button type="button" class="hm-btn hm-btn-xs hm-compare-close">结束对比</button>
+            </div>
+          </div>
+          <div class="hm-ab-panel hm-ab-panel-focus">
+            ${renderDiffLegendBar(
+              pairKey,
+              `橙底 = 仅「${activeCompare.a}」有`,
+              `青底 = 仅「${activeCompare.b}」有`,
+              '灰底 = 两者共有',
+              liveA,
+              liveB
+            )}
+            <div id="hm-sim-diff-wrap">
+              ${renderFieldDiffBlock('前置画风词', draftA.fixedPrompt, draftB.fixedPrompt, leftTitle, rightTitle, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh, showWhenEmpty: true })}
+              ${renderFieldDiffBlock('后置补充词', draftA.fixedPromptEnd, draftB.fixedPromptEnd, leftTitle, rightTitle, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh })}
+              ${renderFieldDiffBlock('负面提示词', draftA.negativePrompt, draftB.negativePrompt, leftTitle, rightTitle, { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh, showWhenEmpty: true })}
+            </div>
+            <details class="hm-ab-edit-details" ${dirtyA || dirtyB ? 'open' : ''} style="margin-top:8px;">
+              <summary>直接编辑左右方案（实时生效 · 试画永远跟随当前编辑状态，不满意可随时恢复修改前）</summary>
+              <div class="hm-sim-edit-cols">
+                <div class="hm-sim-edit-col is-left">
+                  <div class="hm-sim-edit-col-head">
+                    <div class="hm-sim-edit-col-title">
+                      <strong>左侧：${escapeHtml(activeCompare.a)}</strong>
+                      <span class="hm-audit-badge is-warn hm-sim-dirty-badge" data-sim-dirty="${escapeHtml(activeCompare.a)}"${dirtyA ? '' : ' style="display:none;"'}>未保存修改</span>
+                    </div>
+                    <div class="hm-btn-group">
+                      <button type="button" class="hm-btn hm-btn-xs hm-sim-clean-side" data-sname="${escapeHtml(activeCompare.a)}" title="自动修复格式、权重与重复">本地清洗</button>
+                      <button type="button" class="hm-btn hm-btn-xs hm-sim-reset-side" data-sname="${escapeHtml(activeCompare.a)}" ${dirtyA ? '' : 'disabled'}>恢复修改前</button>
+                      <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-sim-save-side" data-sname="${escapeHtml(activeCompare.a)}" ${dirtyA ? '' : 'disabled'}>保存左侧</button>
+                    </div>
+                  </div>
+                  <div class="hm-field">
+                    <label class="hm-label">前置画风词</label>
+                    <textarea class="hm-textarea hm-sim-edit-field" data-sname="${escapeHtml(activeCompare.a)}" data-side="left" data-field="fixedPrompt" style="min-height:74px;">${escapeHtml(draftA.fixedPrompt)}</textarea>
+                  </div>
+                  <div class="hm-field">
+                    <label class="hm-label">后置补充词</label>
+                    <textarea class="hm-textarea hm-sim-edit-field" data-sname="${escapeHtml(activeCompare.a)}" data-side="left" data-field="fixedPromptEnd" style="min-height:46px;">${escapeHtml(draftA.fixedPromptEnd)}</textarea>
+                  </div>
+                  <div class="hm-field">
+                    <label class="hm-label">负面提示词</label>
+                    <textarea class="hm-textarea hm-sim-edit-field" data-sname="${escapeHtml(activeCompare.a)}" data-side="left" data-field="negativePrompt" style="min-height:64px;">${escapeHtml(draftA.negativePrompt)}</textarea>
+                  </div>
+                </div>
+                <div class="hm-sim-edit-col is-right">
+                  <div class="hm-sim-edit-col-head">
+                    <div class="hm-sim-edit-col-title">
+                      <strong>右侧：${escapeHtml(activeCompare.b)}</strong>
+                      <span class="hm-audit-badge is-warn hm-sim-dirty-badge" data-sim-dirty="${escapeHtml(activeCompare.b)}"${dirtyB ? '' : ' style="display:none;"'}>未保存修改</span>
+                    </div>
+                    <div class="hm-btn-group">
+                      <button type="button" class="hm-btn hm-btn-xs hm-sim-clean-side" data-sname="${escapeHtml(activeCompare.b)}" title="自动修复格式、权重与重复">本地清洗</button>
+                      <button type="button" class="hm-btn hm-btn-xs hm-sim-reset-side" data-sname="${escapeHtml(activeCompare.b)}" ${dirtyB ? '' : 'disabled'}>恢复修改前</button>
+                      <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-sim-save-side" data-sname="${escapeHtml(activeCompare.b)}" ${dirtyB ? '' : 'disabled'}>保存右侧</button>
+                    </div>
+                  </div>
+                  <div class="hm-field">
+                    <label class="hm-label">前置画风词</label>
+                    <textarea class="hm-textarea hm-sim-edit-field" data-sname="${escapeHtml(activeCompare.b)}" data-side="right" data-field="fixedPrompt" style="min-height:74px;">${escapeHtml(draftB.fixedPrompt)}</textarea>
+                  </div>
+                  <div class="hm-field">
+                    <label class="hm-label">后置补充词</label>
+                    <textarea class="hm-textarea hm-sim-edit-field" data-sname="${escapeHtml(activeCompare.b)}" data-side="right" data-field="fixedPromptEnd" style="min-height:46px;">${escapeHtml(draftB.fixedPromptEnd)}</textarea>
+                  </div>
+                  <div class="hm-field">
+                    <label class="hm-label">负面提示词</label>
+                    <textarea class="hm-textarea hm-sim-edit-field" data-sname="${escapeHtml(activeCompare.b)}" data-side="right" data-field="negativePrompt" style="min-height:64px;">${escapeHtml(draftB.negativePrompt)}</textarea>
+                  </div>
+                </div>
+              </div>
+            </details>
+            ${renderAbTestImageSection(pairKey, leftTitle, rightTitle, { isSim: true })}
+            ${renderFollowUpWorkbench(pairKey, { allowApplyPatch: true, isSim: true })}
+            <div class="hm-ab-decision-bar">
+              <span class="hm-hint" style="margin:0;">看完对比直接决定：</span>
+              <div class="hm-btn-group">
+                ${
+                  confirmDelB
+                    ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-confirm" data-sim-key="${escapeHtml(pairKey)}" data-del-name="${escapeHtml(activeCompare.b)}" data-keep-name="${escapeHtml(activeCompare.a)}">确认删除「${escapeHtml(activeCompare.b)}」</button>
+                       <button type="button" class="hm-btn hm-btn-xs hm-sim-del-cancel">取消</button>`
+                    : `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-ask" data-del-key="${escapeHtml(`${pairKey}::${activeCompare.b}`)}">保留「${escapeHtml(activeCompare.a)}」· 删「${escapeHtml(activeCompare.b)}」</button>`
+                }
+                ${
+                  confirmDelA
+                    ? `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-confirm" data-sim-key="${escapeHtml(pairKey)}" data-del-name="${escapeHtml(activeCompare.a)}" data-keep-name="${escapeHtml(activeCompare.b)}">确认删除「${escapeHtml(activeCompare.a)}」</button>
+                       <button type="button" class="hm-btn hm-btn-xs hm-sim-del-cancel">取消</button>`
+                    : `<button type="button" class="hm-btn hm-btn-xs hm-btn-danger hm-sim-del-ask" data-del-key="${escapeHtml(`${pairKey}::${activeCompare.a}`)}">保留「${escapeHtml(activeCompare.b)}」· 删「${escapeHtml(activeCompare.a)}」</button>`
+                }
+                <button type="button" class="hm-btn hm-btn-xs hm-sim-keep-both" data-sim-key="${escapeHtml(pairKey)}">两套都留</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      // type === 'issue'
+      const sName = activeCompare.styleName;
+      const issueKey = activeCompare.key;
+      const orig = presets[sName] || {};
+      const draft = getOrInitIssueDraft(sName, orig);
+      const it = report.issuePresets.find((x) => x.name === sName);
+      compareTargetMap.set(issueKey, {
+        leftName: `${sName}（原版）`,
+        leftPreset: orig,
+        rightName: `${sName}（修改版）`,
+        rightPreset: { ...orig, ...draft },
+      });
+
+      return `
+        ${testWorkbenchBarHtml}
+        <div class="hm-compare-focus-bar">
+          <div class="hm-compare-focus-info">
+            ${
+              it
+                ? `<span class="hm-audit-badge ${it.errorCount > 0 ? 'is-err' : it.warnCount > 0 ? 'is-warn' : 'is-info'}">
+                     ${it.errorCount > 0 ? `${it.errorCount} 错误` : it.warnCount > 0 ? `${it.warnCount} 警告` : `${it.infoCount} 提示`}
+                   </span>`
+                : '<span class="hm-audit-badge is-info">预设对比</span>'
+            }
+            <span class="hm-audit-item-title">${escapeHtml(sName)}</span>
+            ${it ? `<span class="hm-hint">[${escapeHtml(it.group)}]</span>` : ''}
+          </div>
+          <div class="hm-btn-group">
+            <button type="button" class="hm-btn hm-btn-xs hm-pa-send-ai" data-sname="${escapeHtml(sName)}">转到预设诊断</button>
+            <button type="button" class="hm-btn hm-btn-xs hm-compare-back">返回体检列表</button>
+            <button type="button" class="hm-btn hm-btn-xs hm-compare-close">结束对比</button>
+          </div>
+        </div>
+        ${
+          it && it.issues.length > 0
+            ? `<div class="hm-audit-local-hint" style="margin-top:0;">
+                 <ul class="hm-audit-issue-ul" style="margin:0;">
+                   ${it.issues
+                     .map(
+                       (iss) =>
+                         `<li class="is-${iss.severity}"><strong>[${escapeHtml(iss.fieldLabel)}]</strong> ${escapeHtml(iss.detail)}</li>`
+                     )
+                     .join('')}
+                 </ul>
+               </div>`
+            : ''
+        }
+        <div class="hm-ab-panel hm-ab-panel-focus" data-issue-panel="${escapeHtml(sName)}">
+          ${renderDiffLegendBar(
+            issueKey,
+            '橙底 = 原版将被删/改动的词',
+            '青底 = 右侧新版本保留/改后的词',
+            '灰底 = 两侧一致',
+            orig,
+            draft
+          )}
+          <div class="hm-issue-diff-wrap" data-issue-diff="${escapeHtml(sName)}">
+            ${renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh, showWhenEmpty: true })}
+            ${renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh })}
+            ${renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版', { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh, showWhenEmpty: true })}
+          </div>
+          <details class="hm-ab-edit-details">
+            <summary>手动微调右侧版本（前置 / 后置 / 负面词，改完可直接出图对比）</summary>
+            <div class="hm-ab-edit-grid">
+              <div class="hm-field">
+                <label class="hm-label">右侧前置画风词</label>
+                <textarea class="hm-textarea hm-issue-edit-field" data-sname="${escapeHtml(sName)}" data-field="fixedPrompt" style="min-height:74px;">${escapeHtml(draft.fixedPrompt)}</textarea>
+              </div>
+              <div class="hm-field">
+                <label class="hm-label">右侧后置补充词</label>
+                <textarea class="hm-textarea hm-issue-edit-field" data-sname="${escapeHtml(sName)}" data-field="fixedPromptEnd" style="min-height:54px;">${escapeHtml(draft.fixedPromptEnd)}</textarea>
+              </div>
+              <div class="hm-field">
+                <label class="hm-label">右侧负面提示词</label>
+                <textarea class="hm-textarea hm-issue-edit-field" data-sname="${escapeHtml(sName)}" data-field="negativePrompt" style="min-height:66px;">${escapeHtml(draft.negativePrompt)}</textarea>
+              </div>
+            </div>
+            <div class="hm-btn-group" style="margin-top:6px;">
+              <button type="button" class="hm-btn hm-btn-xs hm-issue-reset-clean" data-sname="${escapeHtml(sName)}">重置为自动清洗版</button>
+              <button type="button" class="hm-btn hm-btn-xs hm-issue-reset-orig" data-sname="${escapeHtml(sName)}">填回原版内容</button>
+            </div>
+          </details>
+          ${renderAbTestImageSection(issueKey, '原版', '右侧修改版')}
+          ${renderFollowUpWorkbench(issueKey, { allowApplyPatch: true, isSim: false })}
+          <div class="hm-ab-decision-bar">
+            <span class="hm-hint" style="margin:0;">确认出图效果后再决定：</span>
+            <div class="hm-btn-group">
+              <button type="button" class="hm-btn hm-btn-xs hm-issue-keep-orig" data-sname="${escapeHtml(sName)}">保留原版</button>
+              <button type="button" class="hm-btn hm-btn-xs hm-btn-primary hm-issue-apply-right" data-sname="${escapeHtml(sName)}" data-ab-key="${escapeHtml(issueKey)}">${
+                getAbScope(issueKey) === 'pos_only'
+                  ? '仅保存正面修改'
+                  : getAbScope(issueKey) === 'neg_only'
+                    ? '仅保存负面修改'
+                    : '采用右侧全部并保存'
+              }</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })();
+
     const activeBodyHtml =
       activeTab === 'scan'
         ? scanBodyHtml
         : activeTab === 'organize'
           ? organizeBodyHtml
-          : diagnoseBodyHtml;
+          : activeTab === 'compare'
+            ? compareBodyHtml
+            : diagnoseBodyHtml;
+
+    const compareTabTitle = activeCompare
+      ? activeCompare.type === 'sim'
+        ? `${activeCompare.a} ≈ ${activeCompare.b}`
+        : activeCompare.styleName
+      : '';
 
     modal.innerHTML = `
       <div class="hm-modal-card hm-modal-card-audit" role="dialog" aria-modal="true" aria-label="画风预设体检与诊断">
@@ -1429,6 +2123,14 @@ export function openPresetAuditModal({
           <button type="button" class="hm-audit-tab${activeTab === 'scan' ? ' is-active' : ''}" data-atab="scan">快速体检</button>
           <button type="button" class="hm-audit-tab${activeTab === 'organize' ? ' is-active' : ''}" data-atab="organize">整理助手</button>
           <button type="button" class="hm-audit-tab${activeTab === 'diagnose' ? ' is-active' : ''}" data-atab="diagnose">预设诊断</button>
+          ${
+            activeCompare
+              ? `<div class="hm-audit-tab-compare-wrap${activeTab === 'compare' ? ' is-active' : ''}" title="${escapeHtml(compareTabTitle)}">
+                   <button type="button" class="hm-audit-tab-compare-btn" data-atab="compare">当前对比</button>
+                   <button type="button" class="hm-audit-tab-compare-x hm-compare-close" title="结束当前对比" aria-label="结束当前对比">×</button>
+                 </div>`
+              : ''
+          }
         </div>
         <div class="hm-modal-body" data-hm-scroll-key="preset_audit:${activeTab}">
           ${activeBodyHtml}
@@ -1439,10 +2141,149 @@ export function openPresetAuditModal({
       </div>
     `;
 
-    // 顶部测试提示词、多图组数、防限流间隔与种子事件
-    modal.querySelector('#hm-pa-test-prompt')?.addEventListener('input', (e) => {
-      persistTestPrompt(e.target.value);
+    // ---------- 顶部测试词 3 模式工作台、组数、防限流间隔与种子事件 ----------
+    modal.querySelectorAll('.hm-pa-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const m = btn.dataset.pmode;
+        if (m !== 'random' && m !== 'manual' && m !== 'queue') return;
+        testPromptMode = m;
+        persistAuditPromptPrefs();
+        renderInner();
+      });
     });
+
+    modal.querySelectorAll('.hm-pa-dim-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const dim = btn.dataset.dim || 'all';
+        testDimFilter = dim;
+        nextRandomScene = pickRandomConcreteScene(new Set([nextRandomScene?.prompt || '']), testDimFilter);
+        renderInner();
+      });
+    });
+
+    modal.querySelector('#hm-pa-roll-scene')?.addEventListener('click', () => {
+      const used = new Set(nextRandomScene?.prompt ? [nextRandomScene.prompt] : []);
+      nextRandomScene = pickRandomConcreteScene(used, testDimFilter);
+      renderInner();
+    });
+
+    modal.querySelector('#hm-pa-copy-to-manual')?.addEventListener('click', () => {
+      testPromptText = nextRandomScene?.prompt || DEFAULT_TEST_PROMPT;
+      testPromptMode = 'manual';
+      persistAuditPromptPrefs();
+      renderInner();
+      showToast('已填入「手动输入」模式，可自由微调');
+    });
+
+    modal.querySelector('#hm-pa-fill-random-manual')?.addEventListener('click', () => {
+      const picked = pickRandomConcreteScene(new Set([testPromptText.trim()]), testDimFilter);
+      testPromptText = picked.prompt;
+      persistAuditPromptPrefs();
+      renderInner();
+    });
+
+    modal.querySelector('#hm-pa-test-prompt')?.addEventListener('input', (e) => {
+      testPromptText = e.target.value;
+      persistAuditPromptPrefs();
+      const zhBox = modal.querySelector('#hm-pa-manual-zh');
+      if (zhBox) {
+        const lines = String(testPromptText || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const firstZh = lines.length > 0 ? buildTestPromptZh(lines[0]) : '';
+        if (firstZh) {
+          zhBox.style.display = '';
+          zhBox.innerHTML = `<strong>本地中文对照${lines.length > 1 ? `（共 ${lines.length} 行，首行预览）` : ''}：</strong>${escapeHtml(firstZh)}`;
+        } else {
+          zhBox.style.display = 'none';
+          zhBox.innerHTML = '';
+        }
+      }
+    });
+
+    modal.querySelector('#hm-pa-scene-idea')?.addEventListener('input', (e) => {
+      sceneIdeaText = e.target.value;
+      persistAuditPromptPrefs();
+    });
+
+    const runGenerateScenesWithAI = async () => {
+      if (aiScenesLoading) return;
+      const idea = String(sceneIdeaText || '').trim();
+      if (!idea) {
+        showToast('请先输入想测试的中文画面方向，或点「本地随机填」0 消耗填充', 'error');
+        modal.querySelector('#hm-pa-scene-idea')?.focus();
+        return;
+      }
+      aiScenesLoading = true;
+      aiScenesError = '';
+      renderInner();
+      try {
+        const wantCount = Math.max(1, Math.min(6, batchCount > 1 ? batchCount : 3));
+        const res = await generateAuditTestScenesWithAI(idea, wantCount, curCfg);
+        customSceneQueue = res.scenes.map((s) => ({
+          prompt: String(s.prompt || '').trim(),
+          zh: String(s.zh || '').trim(),
+        }));
+        persistAuditPromptPrefs();
+        showToast(`副 AI 已生成 ${customSceneQueue.length} 组具体测试词，点击下方对比按钮将挨组出图`, 'success');
+      } catch (err) {
+        aiScenesError = err?.message || '副 AI 生成测试词失败，请重试或使用「本地随机填」';
+      } finally {
+        aiScenesLoading = false;
+        if (modal.isConnected) renderInner();
+      }
+    };
+
+    modal.querySelector('#hm-pa-gen-scenes-ai')?.addEventListener('click', runGenerateScenesWithAI);
+    modal.querySelector('#hm-pa-gen-scenes-retry')?.addEventListener('click', runGenerateScenesWithAI);
+
+    modal.querySelector('#hm-pa-gen-scenes-local')?.addEventListener('click', () => {
+      const wantCount = Math.max(1, Math.min(6, batchCount > 1 ? batchCount : 3));
+      const picked = pickBalancedSceneBatch(wantCount, null, testDimFilter);
+      customSceneQueue = picked.map((s) => ({ prompt: s.prompt, zh: s.zh, dimLabel: s.dimLabel }));
+      aiScenesError = '';
+      persistAuditPromptPrefs();
+      renderInner();
+      showToast(`已从本地场景库跨维度填充 ${customSceneQueue.length} 组具体词（0 消耗）`);
+    });
+
+    modal.querySelector('#hm-pa-queue-add')?.addEventListener('click', () => {
+      if (customSceneQueue.length >= 8) {
+        showToast('测试队列最多支持 8 组', 'info');
+        return;
+      }
+      customSceneQueue.push({ prompt: '', zh: '' });
+      persistAuditPromptPrefs();
+      renderInner();
+    });
+
+    modal.querySelectorAll('.hm-pa-q-prompt').forEach((inp) => {
+      inp.addEventListener('input', (e) => {
+        const idx = Number(inp.dataset.qidx);
+        if (!Number.isFinite(idx) || !customSceneQueue[idx]) return;
+        customSceneQueue[idx].prompt = e.target.value;
+        persistAuditPromptPrefs();
+      });
+    });
+    modal.querySelectorAll('.hm-pa-q-zh').forEach((inp) => {
+      inp.addEventListener('input', (e) => {
+        const idx = Number(inp.dataset.qidx);
+        if (!Number.isFinite(idx) || !customSceneQueue[idx]) return;
+        customSceneQueue[idx].zh = e.target.value;
+        persistAuditPromptPrefs();
+      });
+    });
+    modal.querySelectorAll('.hm-pa-q-del').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.qidx);
+        if (!Number.isFinite(idx) || !customSceneQueue[idx]) return;
+        customSceneQueue.splice(idx, 1);
+        persistAuditPromptPrefs();
+        renderInner();
+      });
+    });
+
     modal.querySelector('#hm-pa-batch-count')?.addEventListener('change', (e) => {
       const v = Math.floor(Number(e.target.value));
       batchCount = BATCH_COUNT_OPTIONS.includes(v) ? v : 1;
@@ -1466,8 +2307,34 @@ export function openPresetAuditModal({
       renderInner();
     });
 
+    // 快速体检：自选任意两套 PK 对比
+    modal.querySelector('#hm-pa-custom-a')?.addEventListener('change', (e) => {
+      customCompareA = e.target.value;
+    });
+    modal.querySelector('#hm-pa-custom-b')?.addEventListener('change', (e) => {
+      customCompareB = e.target.value;
+    });
+    modal.querySelector('#hm-pa-custom-go')?.addEventListener('click', () => {
+      const a = modal.querySelector('#hm-pa-custom-a')?.value || customCompareA;
+      const b = modal.querySelector('#hm-pa-custom-b')?.value || customCompareB;
+      if (!a || !b || !curCfg.styles.presets[a] || !curCfg.styles.presets[b]) {
+        showToast('请先选择两套有效的画风预设', 'error');
+        return;
+      }
+      if (a === b) {
+        showToast('左右不能选择同一套画风，如需单套优化请切到「预设诊断」', 'error');
+        return;
+      }
+      customCompareA = a;
+      customCompareB = b;
+      activeCompare = { type: 'sim', a, b, key: makeSimPairKey(a, b) };
+      activeTab = 'compare';
+      pendingPairDeleteKey = '';
+      renderInner();
+    });
+
     // 对比范围切换（正负都改 / 只改正面 / 只改负面）
-    modal.querySelectorAll('.hm-ab-scope-btn:not(.hm-fu-pair-btn)').forEach((btn) => {
+    modal.querySelectorAll('.hm-ab-scope-btn[data-scope]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const key = btn.dataset.abKey;
         const scope = btn.dataset.scope;
@@ -1477,7 +2344,7 @@ export function openPresetAuditModal({
       });
     });
 
-    // 切页签（快速体检 / 整理助手 / 预设诊断）
+    // 切页签（快速体检 / 整理助手 / 预设诊断 / 当前对比）
     modal.querySelectorAll('[data-atab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         activeTab = normalizeInitialTab(btn.dataset.atab);
@@ -1497,6 +2364,59 @@ export function openPresetAuditModal({
       });
     });
 
+    // 按当前测试词模式为本次连测准备每组测试词与中文对照
+    const resolvePromptBatchForRun = (slot, count) => {
+      if (testPromptMode === 'random') {
+        const used = new Set((slot.pairs || []).map((p) => String(p?.testPrompt || '').trim()).filter(Boolean));
+        const list = pickBalancedSceneBatch(count, used, testDimFilter, nextRandomScene);
+        const afterUsed = new Set([...used, ...list.map((x) => x.prompt)]);
+        nextRandomScene = pickRandomConcreteScene(afterUsed, testDimFilter);
+        return { ok: true, items: list };
+      }
+      if (testPromptMode === 'manual') {
+        const lines = String(testPromptText || '')
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (lines.length === 0) {
+          return { ok: false, error: '请先在顶部「手动输入」框填写英文测试词，或切换到「全维度随机」' };
+        }
+        const items = [];
+        for (let i = 0; i < count; i++) {
+          const prompt = lines[i % lines.length];
+          items.push({ prompt, zh: buildTestPromptZh(prompt), dimLabel: '' });
+        }
+        return { ok: true, items };
+      }
+      // queue mode
+      const validQueue = customSceneQueue
+        .map((x) => ({
+          prompt: String(x?.prompt || '').trim(),
+          zh: String(x?.zh || '').trim(),
+          dimLabel: String(x?.dimLabel || '').trim(),
+        }))
+        .filter((x) => x.prompt);
+      if (validQueue.length === 0) {
+        return {
+          ok: false,
+          error: '当前测试队列为空：请先点「副 AI 生成」或「本地随机填」生成测试词，或切换到「全维度随机」',
+        };
+      }
+      const items = [];
+      let cursor = Number(slot.queueCursor) || 0;
+      for (let i = 0; i < count; i++) {
+        const picked = validQueue[cursor % validQueue.length];
+        cursor++;
+        items.push({
+          prompt: picked.prompt,
+          zh: buildTestPromptZh(picked.prompt, picked.zh),
+          dimLabel: picked.dimLabel || `队列 #${((cursor - 1) % validQueue.length) + 1}`,
+        });
+      }
+      slot.queueCursor = cursor;
+      return { ok: true, items };
+    };
+
     // 安全防限流冷却等待（每两张图之间强制遵守安全间隔，支持随时中断）
     const waitSafeInterval = async (slot, nextLabel) => {
       const cfgNow = getConfig();
@@ -1508,7 +2428,7 @@ export function openPresetAuditModal({
         if (slot.cancelRequested || !modal.isConnected) return false;
         const remain = targetMs - (Date.now() - startAt);
         if (remain <= 0) return true;
-        const secDisplay = Math.ceil(remain / 500) / 2; // 0.5s 粒度显示
+        const secDisplay = Math.ceil(remain / 500) / 2;
         if (secDisplay !== lastShownSec) {
           lastShownSec = secDisplay;
           slot.statusText = `防限流安全间隔等待 ${secDisplay.toFixed(1)}s${nextLabel ? `（下一张：${nextLabel}）` : ''}...`;
@@ -1518,22 +2438,36 @@ export function openPresetAuditModal({
       }
     };
 
-    // 单张试画核心执行（写入指定 pairIdx 的 left/right）
+    // 单张试画核心执行（每次出图前实时读取左右方案最新编辑状态，确保永远跟随着当前状态出图）
     const runSingleImageIntoPair = async (key, pairIdx, side, target, useSeed, stepStatus = '') => {
       const slot = getOrInitSlot(key);
       if (!slot.pairs[pairIdx]) {
-        slot.pairs[pairIdx] = { seed: useSeed, left: {}, right: {} };
+        slot.pairs[pairIdx] = {
+          seed: useSeed,
+          testPrompt: nextRandomScene?.prompt || testPromptText || DEFAULT_TEST_PROMPT,
+          testPromptZh: nextRandomScene?.zh || '',
+          dimLabel: nextRandomScene?.dimLabel || '',
+          verdict: '',
+          left: {},
+          right: {},
+        };
       }
       const pair = slot.pairs[pairIdx];
       if (!pair.seed) pair.seed = useSeed;
+      const pairPrompt = String(pair.testPrompt || testPromptText || DEFAULT_TEST_PROMPT).trim();
+      pair.testPrompt = pairPrompt;
+      if (!pair.testPromptZh) {
+        pair.testPromptZh = buildTestPromptZh(pairPrompt);
+      }
 
+      const liveTarget = resolveLiveCompareTarget(key, target) || target;
       const scope = getAbScope(key);
-      const scopeLabel = getScopeLabel(scope, Boolean(target.isSim));
+      const scopeLabel = getScopeLabel(scope, Boolean(liveTarget.isSim));
       const presetObj =
         side === 'left'
-          ? target.leftPreset
-          : buildScopedRightPreset(target.leftPreset, target.rightPreset, scope);
-      const styleLabel = side === 'left' ? target.leftName : target.rightName;
+          ? liveTarget.leftPreset
+          : buildScopedRightPreset(liveTarget.leftPreset, liveTarget.rightPreset, scope);
+      const styleLabel = side === 'left' ? liveTarget.leftName : liveTarget.rightName;
       const auditLabel = side === 'right' ? `${styleLabel}（${scopeLabel}）` : styleLabel;
 
       pair[side] = { loading: true, seed: useSeed, scopeLabel, auditLabel, styleLabel };
@@ -1541,7 +2475,7 @@ export function openPresetAuditModal({
       if (modal.isConnected) renderInner();
 
       try {
-        const res = await generateTestPreviewWithNovelAI(testPromptText, {
+        const res = await generateTestPreviewWithNovelAI(pairPrompt, {
           styleName: styleLabel,
           stylePresetOverride: presetObj,
           seed: useSeed,
@@ -1561,7 +2495,8 @@ export function openPresetAuditModal({
           error: '',
         };
         pair.seed = res.seed || useSeed;
-        slot.activeAttachIdx = pairIdx;
+        slot._userClearedAttach = false;
+        slot.selectedAttachIndices.add(pairIdx);
         return { ok: true, rateLimited: false };
       } catch (err) {
         const errMsg = err?.message || '试画失败';
@@ -1584,38 +2519,69 @@ export function openPresetAuditModal({
       }
     };
 
-    // 批量/单轮试画调度器（自动按安全间隔串行请求，避免触发 NovelAI 滥用保护）
+    // 批量/单轮试画调度器（保留同一次对比期间累计的所有历史对比组，绝不清空前几轮结果）
     const executeCompareRun = async (key, side, target) => {
       const slot = getOrInitSlot(key);
       if (slot.running) return;
 
+      const rounds = Math.max(1, Math.min(4, batchCount));
+      // 单侧单张且最后一组恰好缺这一侧时，直接补齐该组，无需消耗新提示词
+      const lastPair = slot.pairs.length > 0 ? slot.pairs[slot.pairs.length - 1] : null;
+      const otherSide = side === 'left' ? 'right' : 'left';
+      const canFillLastPair =
+        (side === 'left' || side === 'right') &&
+        rounds === 1 &&
+        lastPair &&
+        Boolean(lastPair[otherSide]?.dataUrl) &&
+        !lastPair[side]?.dataUrl;
+
+      let promptItems = [];
+      if (!canFillLastPair) {
+        const resolved = resolvePromptBatchForRun(slot, rounds);
+        if (!resolved.ok) {
+          showToast(resolved.error, 'error');
+          return;
+        }
+        promptItems = resolved.items;
+      }
+
       slot.running = true;
       slot.cancelRequested = false;
       slot.statusText = '';
-
-      const rounds = Math.max(1, Math.min(4, batchCount));
       let hasGeneratedAnyInThisRun = false;
 
       try {
         if (side === 'both') {
-          slot.pairs = [];
+          const baseIdx = slot.pairs.length;
           for (let r = 0; r < rounds; r++) {
             if (slot.cancelRequested || !modal.isConnected) break;
             const roundSeed = lockedSeed > 0 ? Math.min(4294967295, lockedSeed + r) : makeSessionSeed();
-            slot.pairs.push({ seed: roundSeed, left: {}, right: {} });
+            const item = promptItems[r] || promptItems[0];
+            const pairIdx = baseIdx + r;
+            slot.pairs.push({
+              seed: roundSeed,
+              testPrompt: item.prompt,
+              testPromptZh: item.zh,
+              dimLabel: item.dimLabel || '',
+              verdict: '',
+              left: {},
+              right: {},
+            });
 
             if (hasGeneratedAnyInThisRun) {
-              const keepGoing = await waitSafeInterval(slot, `第 ${r + 1}/${rounds} 组 · 左图`);
+              const keepGoing = await waitSafeInterval(slot, `第 ${pairIdx + 1} 组 · 左图`);
               if (!keepGoing) break;
             }
 
             const leftRes = await runSingleImageIntoPair(
               key,
-              r,
+              pairIdx,
               'left',
               target,
               roundSeed,
-              rounds > 1 ? `连测中：第 ${r + 1}/${rounds} 组 · 左图（种子 ${roundSeed}）` : `正在生成左图（种子 ${roundSeed}）...`
+              rounds > 1
+                ? `连测中：第 ${r + 1}/${rounds} 轮（累计第 ${pairIdx + 1} 组）· 左图（种子 ${roundSeed}）`
+                : `正在生成第 ${pairIdx + 1} 组左图（种子 ${roundSeed}）...`
             );
             hasGeneratedAnyInThisRun = true;
             if (leftRes.rateLimited) {
@@ -1624,20 +2590,21 @@ export function openPresetAuditModal({
             }
             if (slot.cancelRequested || !modal.isConnected) break;
 
-            // 左右两张图之间同样严格遵守安全间隔，防止触发并发/短时高频限流
             const keepGoingRight = await waitSafeInterval(
               slot,
-              rounds > 1 ? `第 ${r + 1}/${rounds} 组 · 右图` : '右图对比'
+              rounds > 1 ? `第 ${pairIdx + 1} 组 · 右图` : '右图对比'
             );
             if (!keepGoingRight) break;
 
             const rightRes = await runSingleImageIntoPair(
               key,
-              r,
+              pairIdx,
               'right',
               target,
               roundSeed,
-              rounds > 1 ? `连测中：第 ${r + 1}/${rounds} 组 · 右图（种子 ${roundSeed}）` : `正在生成右图（种子 ${roundSeed}）...`
+              rounds > 1
+                ? `连测中：第 ${r + 1}/${rounds} 轮（累计第 ${pairIdx + 1} 组）· 右图（种子 ${roundSeed}）`
+                : `正在生成第 ${pairIdx + 1} 组右图（种子 ${roundSeed}）...`
             );
             if (rightRes.rateLimited) {
               showToast('检测到 NovelAI 限流/频繁提示，已自动停止后续连测，请调大防限流间隔后再试', 'error');
@@ -1645,75 +2612,55 @@ export function openPresetAuditModal({
             }
           }
         } else if (side === 'left' || side === 'right') {
-          if (rounds === 1) {
-            // 单张试画：若已有 1 组且另一侧有图而本侧无图或种子未对齐，则在当前组补齐对比；否则覆盖/新建第 1 组
-            const existingPair = slot.pairs.length > 0 ? slot.pairs[slot.pairs.length - 1] : null;
-            const otherSide = side === 'left' ? 'right' : 'left';
-            const otherSeed = Number(existingPair?.[otherSide]?.seed) || 0;
-            const selfSeed = Number(existingPair?.[side]?.seed) || 0;
-            const targetIdx = existingPair ? slot.pairs.length - 1 : 0;
-            const singleSeed =
+          if (canFillLastPair) {
+            const targetIdx = slot.pairs.length - 1;
+            const alignedSeed =
               lockedSeed > 0
                 ? lockedSeed
-                : otherSeed > 0 && selfSeed !== otherSeed
-                  ? otherSeed
-                  : makeSessionSeed();
-            if (!existingPair) {
-              slot.pairs.push({ seed: singleSeed, left: {}, right: {} });
-            }
+                : Number(lastPair[otherSide]?.seed || lastPair.seed) || makeSessionSeed();
             const res = await runSingleImageIntoPair(
               key,
               targetIdx,
               side,
               target,
-              singleSeed,
-              `正在生成${side === 'left' ? '左图' : '右图'}（种子 ${singleSeed}）...`
+              alignedSeed,
+              `正在补齐第 ${targetIdx + 1} 组${side === 'left' ? '左图' : '右图'}（同种子 ${alignedSeed}）...`
             );
             if (res.rateLimited) {
               showToast('检测到 NovelAI 限流提示，请稍等片刻或调大防限流间隔后再试', 'error');
             }
           } else {
-            // 多张单侧连画（如一次画 3 张原版看该画师串稳定性）
-            if (slot.pairs.length !== rounds) {
-              const nextPairs = [];
-              for (let r = 0; r < rounds; r++) {
-                const prev = slot.pairs[r];
-                const seed =
-                  lockedSeed > 0
-                    ? Math.min(4294967295, lockedSeed + r)
-                    : Number(prev?.seed) > 0
-                      ? Number(prev.seed)
-                      : makeSessionSeed();
-                nextPairs.push(prev ? { ...prev, seed } : { seed, left: {}, right: {} });
-              }
-              slot.pairs = nextPairs;
-            }
+            const baseIdx = slot.pairs.length;
             for (let r = 0; r < rounds; r++) {
               if (slot.cancelRequested || !modal.isConnected) break;
-              const pair = slot.pairs[r];
-              const otherSide = side === 'left' ? 'right' : 'left';
-              const roundSeed =
-                lockedSeed > 0
-                  ? Math.min(4294967295, lockedSeed + r)
-                  : Number(pair?.[otherSide]?.seed) > 0
-                    ? Number(pair[otherSide].seed)
-                    : makeSessionSeed();
-              pair.seed = roundSeed;
-
+              const roundSeed = lockedSeed > 0 ? Math.min(4294967295, lockedSeed + r) : makeSessionSeed();
+              const item = promptItems[r] || promptItems[0];
+              const pairIdx = baseIdx + r;
+              slot.pairs.push({
+                seed: roundSeed,
+                testPrompt: item.prompt,
+                testPromptZh: item.zh,
+                dimLabel: item.dimLabel || '',
+                verdict: '',
+                left: {},
+                right: {},
+              });
               if (hasGeneratedAnyInThisRun) {
                 const keepGoing = await waitSafeInterval(
                   slot,
-                  `第 ${r + 1}/${rounds} 张（${side === 'left' ? '左图' : '右图'}）`
+                  `第 ${pairIdx + 1} 组（${side === 'left' ? '左图' : '右图'}）`
                 );
                 if (!keepGoing) break;
               }
               const res = await runSingleImageIntoPair(
                 key,
-                r,
+                pairIdx,
                 side,
                 target,
                 roundSeed,
-                `连画中：第 ${r + 1}/${rounds} 张（${side === 'left' ? '左图' : '右图'} · 种子 ${roundSeed}）`
+                rounds > 1
+                  ? `追加连画中：第 ${r + 1}/${rounds} 张（${side === 'left' ? '左图' : '右图'} · 种子 ${roundSeed}）`
+                  : `正在生成第 ${pairIdx + 1} 组${side === 'left' ? '左图' : '右图'}（种子 ${roundSeed}）...`
               );
               hasGeneratedAnyInThisRun = true;
               if (res.rateLimited) {
@@ -1736,13 +2683,8 @@ export function openPresetAuditModal({
       btn.addEventListener('click', async () => {
         const key = btn.dataset.abKey;
         const side = btn.dataset.side;
-        const target = compareTargetMap.get(key);
+        const target = resolveLiveCompareTarget(key, compareTargetMap.get(key));
         if (!target) return;
-        if (!String(testPromptText || '').trim()) {
-          showToast('请先在顶部填写体检试画提示词', 'error');
-          modal.querySelector('#hm-pa-test-prompt')?.focus();
-          return;
-        }
         await executeCompareRun(key, side, target);
       });
     });
@@ -1767,7 +2709,38 @@ export function openPresetAuditModal({
       });
     });
 
-    // 点击试画图放大看图（支持在全部多组对比图间无缝左右翻页，且浮于诊断弹窗之上）
+    // 移出单组对比图（不影响其他累计对比组）
+    modal.querySelectorAll('.hm-ab-pair-del').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.abKey;
+        const pIdx = Number(btn.dataset.pairIdx);
+        const slot = testImgCache.get(key);
+        if (!slot || slot.running || !Number.isFinite(pIdx) || !slot.pairs[pIdx]) return;
+        slot.pairs.splice(pIdx, 1);
+        const nextSel = new Set();
+        for (const idx of slot.selectedAttachIndices) {
+          if (idx < pIdx) nextSel.add(idx);
+          else if (idx > pIdx) nextSel.add(idx - 1);
+        }
+        slot.selectedAttachIndices = nextSel;
+        renderInner();
+      });
+    });
+
+    // 每组胜负打分标记（左更好 / 平手 / 右更好，再次点击取消）
+    modal.querySelectorAll('.hm-ab-verdict-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.abKey;
+        const pIdx = Number(btn.dataset.pairIdx);
+        const verdict = btn.dataset.verdict || '';
+        const slot = testImgCache.get(key);
+        if (!slot || !slot.pairs[pIdx]) return;
+        slot.pairs[pIdx].verdict = slot.pairs[pIdx].verdict === verdict ? '' : verdict;
+        renderInner();
+      });
+    });
+
+    // 点击试画图放大看图（支持在全部累计对比图间无缝左右翻页，且浮于诊断弹窗之上）
     modal.querySelectorAll('.hm-ab-img-preview').forEach((imgEl) => {
       imgEl.addEventListener('click', () => {
         const key = imgEl.dataset.abZoom;
@@ -1778,7 +2751,7 @@ export function openPresetAuditModal({
         if (!st?.dataUrl || typeof openLightbox !== 'function') return;
 
         const multi = (slot?.pairs?.length || 0) > 1;
-        const buildViewerEntry = (sObj, fallbackLabel) => ({
+        const buildViewerEntry = (sObj, fallbackLabel, pairPrompt) => ({
           ...(sObj.entry || {}),
           md5: sObj.md5 || sObj.entry?.md5 || '',
           date: sObj.entry?.date || Date.now(),
@@ -1787,7 +2760,7 @@ export function openPresetAuditModal({
             isAuditTest: true,
             auditLabel: sObj.auditLabel || fallbackLabel,
             styleName: sObj.styleLabel || fallbackLabel,
-            displayPrompt: testPromptText,
+            displayPrompt: pairPrompt || testPromptText,
             seed: sObj.seed,
           },
           _directSrc: sObj.dataUrl,
@@ -1797,17 +2770,19 @@ export function openPresetAuditModal({
         let initialIdx = 0;
         (slot?.pairs || []).forEach((p, idx) => {
           const prefix = multi ? `第 ${idx + 1} 组 · ` : '';
+          const pPrompt = p?.testPrompt || testPromptText;
           if (p?.left?.dataUrl) {
             if (idx === pairIdx && side === 'left') initialIdx = compareList.length;
-            compareList.push(buildViewerEntry(p.left, `${prefix}左侧原版`));
+            compareList.push(buildViewerEntry(p.left, `${prefix}左侧原版`, pPrompt));
           }
           if (p?.right?.dataUrl) {
             if (idx === pairIdx && side === 'right') initialIdx = compareList.length;
-            compareList.push(buildViewerEntry(p.right, `${prefix}右侧对比版`));
+            compareList.push(buildViewerEntry(p.right, `${prefix}右侧对比版`, pPrompt));
           }
         });
 
-        const currentEntry = compareList[initialIdx] || buildViewerEntry(st, imgEl.alt || '体检对比试画');
+        const currentEntry =
+          compareList[initialIdx] || buildViewerEntry(st, imgEl.alt || '体检对比试画', slot?.pairs?.[pairIdx]?.testPrompt);
         openLightbox({
           src: st.dataUrl,
           rawTag: currentEntry.genParams?.displayPrompt || imgEl.alt || '体检对比试画',
@@ -1819,17 +2794,148 @@ export function openPresetAuditModal({
       });
     });
 
-    // 高度相似对：展开/收起 & 决策按钮
-    modal.querySelectorAll('.hm-sim-toggle').forEach((btn) => {
+    // 返回体检列表 / 结束当前对比
+    modal.querySelectorAll('.hm-compare-back').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const k = btn.dataset.simKey;
-        if (!k) return;
-        if (expandedSimKeys.has(k)) expandedSimKeys.delete(k);
-        else expandedSimKeys.add(k);
+        activeTab = 'scan';
         pendingPairDeleteKey = '';
         renderInner();
       });
     });
+    modal.querySelectorAll('.hm-compare-close').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (activeCompare?.key) {
+          const slot = testImgCache.get(activeCompare.key);
+          if (slot && slot.running) slot.cancelRequested = true;
+        }
+        activeCompare = null;
+        pendingPairDeleteKey = '';
+        if (activeTab === 'compare') activeTab = 'scan';
+        renderInner();
+      });
+    });
+
+    // 高度相似对：进入「当前对比」独立页签 & 左右方案直接编辑 / 恢复 / 保存 / 决策按钮
+    modal.querySelectorAll('.hm-sim-toggle').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.simKey;
+        const a = btn.dataset.simA;
+        const b = btn.dataset.simB;
+        if (!k || !a || !b) return;
+        activeCompare = { type: 'sim', a, b, key: k };
+        activeTab = 'compare';
+        pendingPairDeleteKey = '';
+        renderInner();
+      });
+    });
+
+    modal.querySelectorAll('.hm-sim-edit-field').forEach((ta) => {
+      ta.addEventListener('input', (e) => {
+        if (!activeCompare || activeCompare.type !== 'sim') return;
+        const sName = ta.dataset.sname;
+        const field = ta.dataset.field;
+        const orig = curCfg.styles.presets[sName];
+        if (!orig || !field) return;
+        const draft = getOrInitSimDraft(sName, orig);
+        draft[field] = e.target.value;
+
+        const pairKey = activeCompare.key;
+        const pA = curCfg.styles.presets[activeCompare.a] || {};
+        const pB = curCfg.styles.presets[activeCompare.b] || {};
+        const draftA = getOrInitSimDraft(activeCompare.a, pA);
+        const draftB = getOrInitSimDraft(activeCompare.b, pB);
+        const dirtyA = isPresetDraftModified(pA, draftA);
+        const dirtyB = isPresetDraftModified(pB, draftB);
+        const leftTitle = dirtyA ? `${activeCompare.a}（已修改）` : activeCompare.a;
+        const rightTitle = dirtyB ? `${activeCompare.b}（已修改）` : activeCompare.b;
+
+        compareTargetMap.set(pairKey, {
+          leftName: leftTitle,
+          leftPreset: { ...pA, ...draftA },
+          rightName: rightTitle,
+          rightPreset: { ...pB, ...draftB },
+          isSim: true,
+        });
+
+        const diffWrap = modal.querySelector('#hm-sim-diff-wrap');
+        if (diffWrap) {
+          const tOpt = { showTrans: transEnabledKeys.has(pairKey), getTrans: getTagZh };
+          diffWrap.innerHTML =
+            renderFieldDiffBlock('前置画风词', draftA.fixedPrompt, draftB.fixedPrompt, leftTitle, rightTitle, { ...tOpt, showWhenEmpty: true }) +
+            renderFieldDiffBlock('后置补充词', draftA.fixedPromptEnd, draftB.fixedPromptEnd, leftTitle, rightTitle, tOpt) +
+            renderFieldDiffBlock('负面提示词', draftA.negativePrompt, draftB.negativePrompt, leftTitle, rightTitle, { ...tOpt, showWhenEmpty: true });
+        }
+
+        const isDirty = isPresetDraftModified(orig, draft);
+        const badge = modal.querySelector(`.hm-sim-dirty-badge[data-sim-dirty="${CSS.escape(sName)}"]`);
+        if (badge) badge.style.display = isDirty ? '' : 'none';
+        const resetBtn = modal.querySelector(`.hm-sim-reset-side[data-sname="${CSS.escape(sName)}"]`);
+        if (resetBtn) resetBtn.disabled = !isDirty;
+        const saveBtn = modal.querySelector(`.hm-sim-save-side[data-sname="${CSS.escape(sName)}"]`);
+        if (saveBtn) saveBtn.disabled = !isDirty;
+      });
+    });
+
+    modal.querySelectorAll('.hm-sim-clean-side').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sName = btn.dataset.sname;
+        const orig = curCfg.styles.presets[sName];
+        if (!orig) return;
+        const curDraft = getOrInitSimDraft(sName, orig);
+        const cleaned = localCleanStylePreset({ ...orig, ...curDraft });
+        if (!cleaned.changed) {
+          showToast(`「${sName}」的格式与权重已经很干净，无需清洗`);
+          return;
+        }
+        simEditDrafts.set(sName, {
+          fixedPrompt: cleaned.fixedPrompt,
+          fixedPromptEnd: cleaned.fixedPromptEnd,
+          negativePrompt: cleaned.negativePrompt,
+        });
+        renderInner();
+        showToast(`已清洗「${sName}」：${cleaned.changes.slice(0, 3).join('、')}`, 'success');
+      });
+    });
+
+    modal.querySelectorAll('.hm-sim-reset-side').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sName = btn.dataset.sname;
+        const orig = curCfg.styles.presets[sName];
+        if (!orig) return;
+        simEditDrafts.set(sName, {
+          fixedPrompt: String(orig.fixedPrompt || ''),
+          fixedPromptEnd: String(orig.fixedPromptEnd || ''),
+          negativePrompt: String(orig.negativePrompt || ''),
+        });
+        renderInner();
+        showToast(`已将「${sName}」恢复到修改前的内容`);
+      });
+    });
+
+    modal.querySelectorAll('.hm-sim-save-side').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sName = btn.dataset.sname;
+        const orig = curCfg.styles.presets[sName];
+        if (!orig) return;
+        const draft = getOrInitSimDraft(sName, orig);
+        if (!isPresetDraftModified(orig, draft)) {
+          showToast(`「${sName}」当前没有未保存的修改`);
+          return;
+        }
+        orig.fixedPrompt = draft.fixedPrompt;
+        orig.fixedPromptEnd = draft.fixedPromptEnd;
+        orig.negativePrompt = draft.negativePrompt;
+        commitPresetSnapshot('style', sName, curCfg);
+        simEditDrafts.delete(sName);
+        issueEditDrafts.delete(sName);
+        diagnoseDraftMap.delete(sName);
+        onDataChanged?.();
+        renderInner();
+        showToast(`已保存画风「${sName}」的修改`, 'success');
+      });
+    });
+
     modal.querySelectorAll('.hm-sim-del-ask').forEach((btn) => {
       btn.addEventListener('click', () => {
         pendingPairDeleteKey = btn.dataset.delKey || '';
@@ -1849,6 +2955,10 @@ export function openPresetAuditModal({
         const ok = await deleteStylePresetByName(delName, curCfg);
         pendingPairDeleteKey = '';
         if (ok) {
+          if (activeCompare?.type === 'sim' && (activeCompare.a === delName || activeCompare.b === delName)) {
+            activeCompare = null;
+            if (activeTab === 'compare') activeTab = 'scan';
+          }
           renderInner();
           showToast(`已保留「${keepName}」并删除「${delName}」`, 'success');
         }
@@ -1859,7 +2969,10 @@ export function openPresetAuditModal({
         const k = btn.dataset.simKey;
         if (k) {
           dismissedSimKeys.add(k);
-          expandedSimKeys.delete(k);
+        }
+        if (activeCompare?.type === 'sim' && activeCompare.key === k) {
+          activeCompare = null;
+          if (activeTab === 'compare') activeTab = 'scan';
         }
         pendingPairDeleteKey = '';
         renderInner();
@@ -1867,13 +2980,14 @@ export function openPresetAuditModal({
       });
     });
 
-    // 语法/问题预设：展开/收起、实时编辑右侧草稿、决策按钮
+    // 语法/问题预设：进入「当前对比」独立页签、实时编辑右侧草稿、决策按钮
     modal.querySelectorAll('.hm-issue-toggle').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sName = btn.dataset.sname;
         if (!sName) return;
-        if (expandedIssueNames.has(sName)) expandedIssueNames.delete(sName);
-        else expandedIssueNames.add(sName);
+        activeCompare = { type: 'issue', styleName: sName, key: `issue::${sName}` };
+        activeTab = 'compare';
+        pendingPairDeleteKey = '';
         renderInner();
       });
     });
@@ -1897,9 +3011,9 @@ export function openPresetAuditModal({
         if (diffWrap) {
           const tOpt = { showTrans: transEnabledKeys.has(issueKey), getTrans: getTagZh };
           diffWrap.innerHTML =
-            renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版', tOpt) +
+            renderFieldDiffBlock('前置画风词', orig.fixedPrompt, draft.fixedPrompt, '原版（当前）', '右侧整理/修改版', { ...tOpt, showWhenEmpty: true }) +
             renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前）', '右侧整理/修改版', tOpt) +
-            renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版', tOpt);
+            renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前）', '右侧整理/修改版', { ...tOpt, showWhenEmpty: true });
         }
       });
     });
@@ -1916,6 +3030,11 @@ export function openPresetAuditModal({
           negativePrompt: cleaned.negativePrompt,
         });
         renderInner();
+        showToast(
+          cleaned.changed
+            ? `已重置为本地清洗版：${cleaned.changes.slice(0, 3).join('、')}`
+            : '原版已符合本地清洗规则'
+        );
       });
     });
     modal.querySelectorAll('.hm-issue-reset-orig').forEach((btn) => {
@@ -1934,7 +3053,10 @@ export function openPresetAuditModal({
     modal.querySelectorAll('.hm-issue-keep-orig').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sName = btn.dataset.sname;
-        if (sName) expandedIssueNames.delete(sName);
+        if (activeCompare?.type === 'issue' && activeCompare.styleName === sName) {
+          activeCompare = null;
+          if (activeTab === 'compare') activeTab = 'scan';
+        }
         renderInner();
         showToast(`已保留画风「${sName}」原版`);
       });
@@ -1955,9 +3077,13 @@ export function openPresetAuditModal({
           orig.negativePrompt = draft.negativePrompt;
         }
         commitPresetSnapshot('style', sName, curCfg);
+        simEditDrafts.delete(sName);
         issueEditDrafts.delete(sName);
         diagnoseDraftMap.delete(sName);
-        expandedIssueNames.delete(sName);
+        if (activeCompare?.type === 'issue' && activeCompare.styleName === sName) {
+          activeCompare = null;
+          if (activeTab === 'compare') activeTab = 'scan';
+        }
         onDataChanged?.();
         renderInner();
         const scopeTxt = scope === 'pos_only' ? '（仅正面）' : scope === 'neg_only' ? '（仅负面）' : '';
@@ -1977,6 +3103,7 @@ export function openPresetAuditModal({
         p.fixedPromptEnd = cleaned.fixedPromptEnd;
         p.negativePrompt = cleaned.negativePrompt;
         commitPresetSnapshot('style', it.name, curCfg);
+        simEditDrafts.delete(it.name);
         issueEditDrafts.delete(it.name);
         diagnoseDraftMap.delete(it.name);
         fixedCount++;
@@ -1984,7 +3111,7 @@ export function openPresetAuditModal({
       if (fixedCount > 0) {
         onDataChanged?.();
         renderInner();
-        showToast(`已完成 ${fixedCount} 套画风的本地无损清洗并保存`, 'success');
+        showToast(`已完成 ${fixedCount} 套画风的本地格式与权重清洗并保存`, 'success');
       } else {
         showToast('没有需要本地清洗的画风');
       }
@@ -2089,7 +3216,12 @@ export function openPresetAuditModal({
         source: cleaned.changed ? 'local' : 'orig',
       });
       renderInner();
-      showToast(cleaned.changed ? '已将本地无损清洗版填入右侧，可直接对比试画' : '该预设无需本地清洗');
+      showToast(
+        cleaned.changed
+          ? `已填入本地清洗版：${cleaned.changes.slice(0, 3).join('、')}`
+          : '该预设的格式、权重与标签已很干净，无需本地清洗',
+        cleaned.changed ? 'success' : 'info'
+      );
     };
 
     modal.querySelector('#hm-pa-diag-local-clean')?.addEventListener('click', applyLocalCleanToDiagnoseDraft);
@@ -2108,7 +3240,7 @@ export function openPresetAuditModal({
       showToast('右侧已还原为当前保存的原版提示词');
     });
 
-    modal.querySelector('#hm-pa-ai-run')?.addEventListener('click', async () => {
+    const runSingleAiDiagnosis = async () => {
       if (aiSingleLoading || !selectedAiStyle || !curCfg.styles.presets[selectedAiStyle]) return;
       aiSingleLoading = true;
       aiSingleError = '';
@@ -2145,14 +3277,17 @@ export function openPresetAuditModal({
           issues: res.issues || [],
           usedLog: res.usedLog,
         });
-        testImgCache.delete(aiKey);
       } catch (err) {
         aiSingleError = err?.message || 'AI 诊断失败，请检查「副 AI 与清洗」页的模型配置';
       } finally {
         aiSingleLoading = false;
         if (modal.isConnected) renderInner();
       }
-    });
+    };
+
+    modal.querySelector('#hm-pa-ai-run')?.addEventListener('click', runSingleAiDiagnosis);
+    modal.querySelector('#hm-pa-ai-regen')?.addEventListener('click', runSingleAiDiagnosis);
+    modal.querySelector('#hm-pa-ai-retry')?.addEventListener('click', runSingleAiDiagnosis);
 
     modal.querySelectorAll('.hm-ai-edit-field').forEach((ta) => {
       ta.addEventListener('input', (e) => {
@@ -2184,7 +3319,6 @@ export function openPresetAuditModal({
             renderFieldDiffBlock('后置补充词', orig.fixedPromptEnd, draft.fixedPromptEnd, '原版（当前保存）', rTitle, tOpt) +
             renderFieldDiffBlock('负面提示词', orig.negativePrompt, draft.negativePrompt, '原版（当前保存）', rTitle, { ...tOpt, showWhenEmpty: true });
         }
-        // 同步启用底部保存按钮（不重建 textarea，避免输入失焦）
         const dirty = isPresetDraftModified(orig, draft);
         const btnDraft = modal.querySelector('#hm-pa-ai-apply-draft');
         const btnSave = modal.querySelector('#hm-pa-ai-apply-save');
@@ -2231,6 +3365,8 @@ export function openPresetAuditModal({
         p.negativePrompt = draft.negativePrompt;
       }
       commitPresetSnapshot('style', targetName, curCfg);
+      simEditDrafts.delete(targetName);
+      issueEditDrafts.delete(targetName);
       diagnoseDraftMap.set(targetName, {
         fixedPrompt: String(p.fixedPrompt || ''),
         fixedPromptEnd: String(p.fixedPromptEnd || ''),
@@ -2256,7 +3392,7 @@ export function openPresetAuditModal({
       });
     });
 
-    modal.querySelector('#hm-pa-ask-run')?.addEventListener('click', async () => {
+    const runAskLibraryAssistant = async () => {
       if (aiAskLoading) return;
       if (!String(aiAskText || '').trim()) {
         showToast('请先输入你的整理需求或点左侧快捷问题', 'error');
@@ -2274,11 +3410,15 @@ export function openPresetAuditModal({
         aiAskLoading = false;
         if (modal.isConnected) renderInner();
       }
-    });
+    };
+
+    modal.querySelector('#hm-pa-ask-run')?.addEventListener('click', runAskLibraryAssistant);
+    modal.querySelector('#hm-pa-ask-regen')?.addEventListener('click', runAskLibraryAssistant);
+    modal.querySelector('#hm-pa-ask-retry')?.addEventListener('click', runAskLibraryAssistant);
 
     // ---------- 提示词 & 画师串中英对照翻译事件 ----------
     const triggerTranslateForKey = async (abKey) => {
-      const target = compareTargetMap.get(abKey);
+      const target = resolveLiveCompareTarget(abKey, compareTargetMap.get(abKey));
       if (!target) return;
       const missing = collectMissingTransTokens(target.leftPreset, target.rightPreset);
       if (missing.length === 0) {
@@ -2323,7 +3463,7 @@ export function openPresetAuditModal({
       });
     });
 
-    // ---------- 带对比图多轮追问副 AI & 保真迭代事件 ----------
+    // ---------- 带对比图多轮追问副 AI（多组附带 + 单条重新生成 + 保真/双方案迭代） ----------
     modal.querySelectorAll('.hm-fu-toggle').forEach((btn) => {
       btn.addEventListener('click', () => {
         const abKey = btn.dataset.abKey;
@@ -2345,13 +3485,41 @@ export function openPresetAuditModal({
       });
     });
 
+    // 多选附带对比组
     modal.querySelectorAll('.hm-fu-pair-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const abKey = btn.dataset.abKey;
         const pIdx = Number(btn.dataset.pairIdx);
         if (!abKey || !Number.isFinite(pIdx)) return;
         const slot = getOrInitSlot(abKey);
-        slot.activeAttachIdx = pIdx;
+        if (slot.selectedAttachIndices.has(pIdx)) {
+          slot.selectedAttachIndices.delete(pIdx);
+          if (slot.selectedAttachIndices.size === 0) {
+            slot._userClearedAttach = true;
+          }
+        } else {
+          slot.selectedAttachIndices.add(pIdx);
+          slot._userClearedAttach = false;
+        }
+        renderInner();
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-pair-all').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const abKey = btn.dataset.abKey;
+        if (!abKey) return;
+        const slot = getOrInitSlot(abKey);
+        const info = getSelectedAttachPairs(slot);
+        if (info.validIndices.length === 0) return;
+        const isAll = info.selectedIndices.length === info.validIndices.length;
+        slot.selectedAttachIndices.clear();
+        if (isAll) {
+          slot.selectedAttachIndices.add(info.validIndices[info.validIndices.length - 1]);
+        } else {
+          info.validIndices.forEach((idx) => slot.selectedAttachIndices.add(idx));
+        }
+        slot._userClearedAttach = false;
         renderInner();
       });
     });
@@ -2383,86 +3551,152 @@ export function openPresetAuditModal({
       });
     });
 
-    modal.querySelectorAll('.hm-fu-send').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const abKey = btn.dataset.abKey;
-        const target = compareTargetMap.get(abKey);
-        if (!abKey || !target) return;
-        const fu = getOrInitFollowUp(abKey);
-        if (fu.loading) return;
-        const q = String(fu.input || '').trim();
-        if (!q) {
+    // 统一发送追问 & 单条重新生成（支持一次附带多组对比图 + 自动携带维度与胜负打分，出错自动落成带「重新生成」按钮的卡片）
+    const runFollowUpTurn = async (abKey, { regenAiIdx = -1 } = {}) => {
+      const target = resolveLiveCompareTarget(abKey, compareTargetMap.get(abKey));
+      if (!abKey || !target) return;
+      const fu = getOrInitFollowUp(abKey);
+      if (fu.loading) return;
+
+      const isRegen = regenAiIdx >= 0 && fu.history[regenAiIdx]?.role === 'assistant';
+      let userText = '';
+      let prevHistory = [];
+      let userMsgIdx = -1;
+
+      if (isRegen) {
+        for (let i = regenAiIdx - 1; i >= 0; i--) {
+          if (fu.history[i]?.role === 'user') {
+            userMsgIdx = i;
+            userText = String(fu.history[i].text || '').trim();
+            break;
+          }
+        }
+        if (!userText) {
+          showToast('未找到对应的提问内容，无法重新生成', 'error');
+          return;
+        }
+        prevHistory = fu.history.slice(0, userMsgIdx).filter((m) => !m.isApiError);
+      } else {
+        userText = String(fu.input || '').trim();
+        if (!userText) {
           showToast('请先输入追问内容，或点上方快捷问题', 'error');
           return;
         }
+        prevHistory = fu.history.filter((m) => !m.isApiError);
+      }
 
-        const slot = getOrInitSlot(abKey);
-        const attachInfo = getActiveAttachPairInfo(slot);
-        const activePair = attachInfo.pair;
-        const scope = getAbScope(abKey);
-        const effectiveRight = buildScopedRightPreset(target.leftPreset, target.rightPreset, scope);
-        const leftSrc = activePair?.left?.dataUrl || '';
-        const rightSrc = activePair?.right?.dataUrl || '';
-        const wantImg = Boolean(fu.attachImages && (leftSrc || rightSrc));
-        const usedSeed = Number(activePair?.right?.seed || activePair?.left?.seed || activePair?.seed || lockedSeed || 0);
-        const prevHistory = fu.history.slice();
+      const slot = getOrInitSlot(abKey);
+      const attachInfo = getSelectedAttachPairs(slot);
+      const wantImg = Boolean(fu.attachImages && attachInfo.totalImages > 0);
+      const selectedPairs = wantImg ? attachInfo.selectedPairs : [];
+      const scope = getAbScope(abKey);
+      const effectiveRight = buildScopedRightPreset(target.leftPreset, target.rightPreset, scope);
+      const attachedSummary = wantImg
+        ? selectedPairs.length > 1
+          ? `已附带 ${selectedPairs.length} 组对比图（共 ${attachInfo.totalImages} 张）`
+          : `已附带${selectedPairs[0]?.leftImageSrc && selectedPairs[0]?.rightImageSrc ? ' 左图 + 右图' : selectedPairs[0]?.leftImageSrc ? ' 左图' : ' 右图'}${attachInfo.validIndices.length > 1 ? `（${selectedPairs[0]?.label}）` : ''}`
+        : '纯词条追问';
 
+      if (!isRegen) {
         fu.history.push({
           role: 'user',
-          text: q,
-          attachedLeft: Boolean(wantImg && leftSrc),
-          attachedRight: Boolean(wantImg && rightSrc),
-          pairLabel: attachInfo.validIndices.length > 1 ? `第 ${attachInfo.pairIdx + 1} 组` : '',
+          text: userText,
+          attachedSummary,
+          attachedLeft: Boolean(wantImg && selectedPairs.some((p) => p.leftImageSrc)),
+          attachedRight: Boolean(wantImg && selectedPairs.some((p) => p.rightImageSrc)),
+          pairLabel: selectedPairs.map((p) => p.label).join('、'),
         });
         fu.input = '';
-        fu.error = '';
-        fu.loading = true;
-        renderInner();
+      } else if (userMsgIdx >= 0 && fu.history[userMsgIdx]) {
+        fu.history[userMsgIdx].attachedSummary = attachedSummary;
+      }
 
-        try {
-          const isAiCard = abKey.startsWith('ai::');
-          const styleKeyName = isAiCard ? abKey.slice(4) : abKey.startsWith('issue::') ? abKey.slice(7) : '';
-          const aiReportObj = isAiCard ? aiSingleResultMap.get(styleKeyName) : null;
-          const res = await followUpStyleDiagnosisWithAI({
-            styleName: styleKeyName || `${target.leftName} vs ${target.rightName}`,
-            leftLabel: target.leftName,
-            rightLabel: target.rightName,
-            leftPreset: target.leftPreset,
-            rightPreset: effectiveRight,
-            scope,
-            testPrompt: testPromptText,
-            seed: usedSeed,
-            leftImageSrc: wantImg ? leftSrc : '',
-            rightImageSrc: wantImg ? rightSrc : '',
-            attachImages: wantImg,
-            history: prevHistory,
-            userMessage: q,
-            initialRootCause: aiReportObj ? aiReportObj.rootCause : '',
-            initialSummary: aiReportObj ? aiReportObj.summary : '',
-            cfg: curCfg,
-          });
-          fu.history.push({
-            role: 'assistant',
-            analysis: res.analysis,
-            causeTags: res.causeTags,
-            summary: res.summary,
-            hasPatch: res.hasPatch,
-            fixedPrompt: res.fixedPrompt,
-            fixedPromptEnd: res.fixedPromptEnd,
-            negativePrompt: res.negativePrompt,
-            usedImages: res.usedImages,
-            fallbackTextOnly: res.fallbackTextOnly,
-          });
-          if (res.fallbackTextOnly) {
-            showToast('当前副 AI 模型不支持识图，已自动按词条差异完成分析', 'info');
-          }
-        } catch (err) {
-          fu.history.pop();
-          fu.input = q;
-          fu.error = err?.message || '追问副 AI 失败，请检查副 AI 配置';
-        } finally {
-          fu.loading = false;
-          if (modal.isConnected) renderInner();
+      fu.error = '';
+      fu.loading = true;
+      fu.regenTargetIdx = isRegen ? regenAiIdx : -1;
+      renderInner();
+
+      try {
+        const isAiCard = abKey.startsWith('ai::');
+        const styleKeyName = isAiCard ? abKey.slice(4) : abKey.startsWith('issue::') ? abKey.slice(7) : '';
+        const aiReportObj = isAiCard ? aiSingleResultMap.get(styleKeyName) : null;
+        const firstPair = selectedPairs[0] || null;
+        const res = await followUpStyleDiagnosisWithAI({
+          styleName: styleKeyName || `${target.leftName} vs ${target.rightName}`,
+          leftLabel: target.leftName,
+          rightLabel: target.rightName,
+          leftPreset: target.leftPreset,
+          rightPreset: effectiveRight,
+          scope,
+          testPrompt: firstPair?.testPrompt || testPromptText,
+          seed: firstPair?.seed || lockedSeed || 0,
+          imagePairs: selectedPairs,
+          attachImages: wantImg,
+          history: prevHistory,
+          userMessage: userText,
+          initialRootCause: aiReportObj ? aiReportObj.rootCause : '',
+          initialSummary: aiReportObj ? aiReportObj.summary : '',
+          cfg: curCfg,
+        });
+        const aiBubble = {
+          role: 'assistant',
+          isApiError: false,
+          analysis: res.analysis,
+          causeTags: res.causeTags,
+          summary: res.summary,
+          hasPatch: res.hasPatch,
+          fixedPrompt: res.fixedPrompt,
+          fixedPromptEnd: res.fixedPromptEnd,
+          negativePrompt: res.negativePrompt,
+          usedImages: res.usedImages,
+          attachedPairCount: res.attachedPairCount || selectedPairs.length,
+          attachedImageCount: res.attachedImageCount || attachInfo.totalImages,
+          fallbackTextOnly: res.fallbackTextOnly,
+        };
+        if (isRegen) {
+          fu.history[regenAiIdx] = aiBubble;
+        } else {
+          fu.history.push(aiBubble);
+        }
+        if (res.fallbackTextOnly) {
+          showToast('当前副 AI 模型不支持识图，已自动按词条差异完成分析', 'info');
+        }
+      } catch (err) {
+        const errMsg = err?.message || '追问副 AI 失败，请稍后点「重新生成」重试';
+        const errBubble = {
+          role: 'assistant',
+          isApiError: true,
+          analysis: errMsg,
+          causeTags: [],
+          summary: '',
+          hasPatch: false,
+          usedImages: false,
+        };
+        if (isRegen) {
+          fu.history[regenAiIdx] = errBubble;
+        } else {
+          fu.history.push(errBubble);
+        }
+      } finally {
+        fu.loading = false;
+        fu.regenTargetIdx = -1;
+        if (modal.isConnected) renderInner();
+      }
+    };
+
+    modal.querySelectorAll('.hm-fu-send').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const abKey = btn.dataset.abKey;
+        if (abKey) runFollowUpTurn(abKey);
+      });
+    });
+
+    modal.querySelectorAll('.hm-fu-regen').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const abKey = btn.dataset.abKey;
+        const msgIdx = Number(btn.dataset.msgIdx);
+        if (abKey && Number.isFinite(msgIdx)) {
+          runFollowUpTurn(abKey, { regenAiIdx: msgIdx });
         }
       });
     });
@@ -2472,20 +3706,22 @@ export function openPresetAuditModal({
         const abKey = btn.dataset.abKey;
         const msgIdx = Number(btn.dataset.msgIdx);
         const mode = btn.dataset.mode || 'only';
+        const applySide = btn.dataset.applySide === 'left' ? 'left' : 'right';
         const fu = followUpMap.get(abKey);
         const msg = fu?.history?.[msgIdx];
         if (!abKey || !msg || msg.role !== 'assistant' || !msg.hasPatch) return;
 
-        const pushUndo = (prev) => {
+        const pushUndo = (prev, extra = {}) => {
           if (!revisionUndoMap.has(abKey)) revisionUndoMap.set(abKey, []);
           revisionUndoMap.get(abKey).push({
+            ...extra,
             fixedPrompt: String(prev.fixedPrompt || ''),
             fixedPromptEnd: String(prev.fixedPromptEnd || ''),
             negativePrompt: String(prev.negativePrompt || ''),
           });
         };
 
-        let updatedTarget = null;
+        let appliedSideName = '';
         if (abKey.startsWith('ai::')) {
           const sName = abKey.slice(4);
           const orig = curCfg.styles.presets[sName] || {};
@@ -2497,18 +3733,7 @@ export function openPresetAuditModal({
             negativePrompt: msg.negativePrompt,
             source: 'ai',
           });
-          updatedTarget = {
-            leftName: `${sName}（原版）`,
-            leftPreset: orig,
-            rightName: `${sName}（AI 修复版）`,
-            rightPreset: {
-              ...orig,
-              fixedPrompt: msg.fixedPrompt,
-              fixedPromptEnd: msg.fixedPromptEnd,
-              negativePrompt: msg.negativePrompt,
-            },
-          };
-          compareTargetMap.set(abKey, updatedTarget);
+          appliedSideName = '右侧对比区';
         } else if (abKey.startsWith('issue::')) {
           const sName = abKey.slice(7);
           const orig = curCfg.styles.presets[sName];
@@ -2520,43 +3745,61 @@ export function openPresetAuditModal({
             fixedPromptEnd: msg.fixedPromptEnd,
             negativePrompt: msg.negativePrompt,
           });
-          updatedTarget = {
-            leftName: `${sName}（原版）`,
-            leftPreset: orig,
-            rightName: `${sName}（修改版）`,
-            rightPreset: {
-              ...orig,
-              fixedPrompt: msg.fixedPrompt,
-              fixedPromptEnd: msg.fixedPromptEnd,
-              negativePrompt: msg.negativePrompt,
-            },
-          };
-          compareTargetMap.set(abKey, updatedTarget);
+          appliedSideName = '右侧对比区';
+        } else if (abKey.startsWith('sim::') && activeCompare?.type === 'sim') {
+          const targetStyleName = applySide === 'left' ? activeCompare.a : activeCompare.b;
+          const orig = curCfg.styles.presets[targetStyleName];
+          if (!orig) return;
+          const curDraft = getOrInitSimDraft(targetStyleName, orig);
+          pushUndo(curDraft, { styleName: targetStyleName });
+          simEditDrafts.set(targetStyleName, {
+            fixedPrompt: msg.fixedPrompt,
+            fixedPromptEnd: msg.fixedPromptEnd,
+            negativePrompt: msg.negativePrompt,
+          });
+          appliedSideName = `${applySide === 'left' ? '左侧' : '右侧'}「${targetStyleName}」`;
+        } else {
+          return;
         }
 
+        const updatedTarget = resolveLiveCompareTarget(abKey);
         if (!updatedTarget) return;
+        compareTargetMap.set(abKey, updatedTarget);
         renderInner();
+
         if (mode === 'and-gen') {
-          if (!String(testPromptText || '').trim()) {
-            showToast('已填入新一轮修订版，请先在顶部填写体检试画提示词', 'info');
-            return;
-          }
           const slot = getOrInitSlot(abKey);
-          const attachInfo = getActiveAttachPairInfo(slot);
-          const targetPair = attachInfo.pair;
-          const existingLeftSeed = Number(targetPair?.left?.seed) || 0;
-          if (existingLeftSeed > 0 && targetPair?.left?.dataUrl) {
+          const attachInfo = getSelectedAttachPairs(slot);
+          const refPair =
+            attachInfo.selectedPairs.length > 0
+              ? slot.pairs[attachInfo.selectedPairs[attachInfo.selectedPairs.length - 1].pairIdx]
+              : slot.pairs.length > 0
+                ? slot.pairs[slot.pairs.length - 1]
+                : null;
+          const refLeftSeed = Number(refPair?.left?.seed || refPair?.seed) || 0;
+          if (refLeftSeed > 0 && refPair?.left?.dataUrl) {
+            // 追加一组新对比（保留之前全部轮次的图），左图复用同种子原图，右侧按新修订版生成
+            const newPairIdx = slot.pairs.length;
+            slot.pairs.push({
+              seed: refLeftSeed,
+              testPrompt: refPair.testPrompt || testPromptText || DEFAULT_TEST_PROMPT,
+              testPromptZh: refPair.testPromptZh || buildTestPromptZh(refPair.testPrompt || testPromptText),
+              dimLabel: refPair.dimLabel ? `${refPair.dimLabel} · 修订` : '修订复测',
+              verdict: '',
+              left: { ...refPair.left },
+              right: {},
+            });
             slot.running = true;
             slot.cancelRequested = false;
-            showToast(`已采用修订版，正使用左图同种子 ${existingLeftSeed} 重画右侧...`, 'success');
+            showToast(`已填入${appliedSideName}，正追加第 ${newPairIdx + 1} 组（同种子 ${refLeftSeed} 重画右侧）...`, 'success');
             try {
               await runSingleImageIntoPair(
                 abKey,
-                attachInfo.pairIdx,
+                newPairIdx,
                 'right',
                 updatedTarget,
-                existingLeftSeed,
-                `正在用同种子 ${existingLeftSeed} 重画右侧修订版...`
+                refLeftSeed,
+                `正在追加第 ${newPairIdx + 1} 组（同种子 ${refLeftSeed} 生成修订版）...`
               );
             } finally {
               slot.running = false;
@@ -2564,11 +3807,11 @@ export function openPresetAuditModal({
               if (modal.isConnected) renderInner();
             }
           } else {
-            showToast('已采用修订版，开始同种子对比试画...', 'success');
+            showToast(`已填入${appliedSideName}，开始同种子对比试画...`, 'success');
             await executeCompareRun(abKey, 'both', updatedTarget);
           }
         } else {
-          showToast('已填入新一轮修订版到右侧对比区，可核对差异或点击试画', 'success');
+          showToast(`已将修订方案填入${appliedSideName}，可核对差异或点击试画（不满意可随时恢复）`, 'success');
         }
       });
     });
@@ -2583,15 +3826,27 @@ export function openPresetAuditModal({
           const sName = abKey.slice(4);
           const orig = curCfg.styles.presets[sName] || {};
           diagnoseDraftMap.set(sName, {
-            ...prev,
+            fixedPrompt: prev.fixedPrompt,
+            fixedPromptEnd: prev.fixedPromptEnd,
+            negativePrompt: prev.negativePrompt,
             source: isPresetDraftModified(orig, prev) ? 'manual' : 'orig',
           });
         } else if (abKey.startsWith('issue::')) {
           const sName = abKey.slice(7);
-          issueEditDrafts.set(sName, { ...prev });
+          issueEditDrafts.set(sName, {
+            fixedPrompt: prev.fixedPrompt,
+            fixedPromptEnd: prev.fixedPromptEnd,
+            negativePrompt: prev.negativePrompt,
+          });
+        } else if (abKey.startsWith('sim::') && prev.styleName) {
+          simEditDrafts.set(prev.styleName, {
+            fixedPrompt: prev.fixedPrompt,
+            fixedPromptEnd: prev.fixedPromptEnd,
+            negativePrompt: prev.negativePrompt,
+          });
         }
         renderInner();
-        showToast('已撤回到上一版右侧提示词');
+        showToast('已撤回到上一版提示词');
       });
     });
 
