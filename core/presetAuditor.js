@@ -1,12 +1,15 @@
 /**
- * 「绘梦」画风预设串体检与 AI 整理助手引擎
+ * 「绘梦」画风预设串体检与 AI 诊断整理助手引擎
  * 1) 纯本地零消耗体检（毫秒级扫描全部画风预设）：
- *    - 语法错误：括号不闭合（{} / [] / ()）、NAI V4/V5 权重 `weight::...::` 缺失闭合 `::`、混入全角中文标点、多余空逗号、SD `(tag:1.2)` 语法提醒
- *    - 重复与冲突：单条预设内重复标签、前置与后置重复、正面词与负面词相互打架（同一标签同时出现在正反面）
+ *    - 语法与格式错误：括号不闭合（{} / [] / ()）、NAI V4/V5 权重 `weight::...::` 缺失闭合 `::`、
+ *      极端数值权重（|w| ≥ 3 易碾压正文导致性别/人物失控）、首尾残留引号（如 `"nsfw, ...`）、
+ *      SD `(tag:1.2)` 语法提醒、混入全角中文标点、多余空逗号、异常画师标签（大写 `Artist:` / 含 `(delete)` 等）
+ *    - 重复与冲突：单条预设内重复标签、前置与后置重复、正面词与负面词相互打架、多个冲突年份（如 year 2025 与 year 2026）
+ *    - 人物/性别/作品偏置预警：检测混入通用画风串的性别人数词、体态强制词（same height / similar build / mature face）与强性别向作品名（love and deepspace / nijisanji 等）
  *    - 全库查重：完全重复的画风预设分组、高度相似预设对（Jaccard 重合度 ≥ 78%）、空白画风与专属 Vibe 断链
- *    - 一键本地无损清洗（去重 + 全角转半角 + 清多余逗号），可先预览差异再应用
- * 2) 内置 AI 预设整理助手（直接复用「副 AI 与清洗」已配好的酒馆当前 API / Gemini / OpenAI）：
- *    - 单套画风深度纠错、去重、剥离混入的角色/服装污染词、优化权重与排版，输出结构化修改前后对比，可一键填入草稿试画（不直接覆盖原配置）
+ *    - 一键本地无损清洗（去残留引号 + 去重 + 全角转半角 + 清多余逗号 + 规范 `Artist:`），可先预览差异再应用
+ * 2) 内置 AI 诊断与预设整理助手（直接复用「副 AI 与清洗」已配好的酒馆当前 API / Gemini / OpenAI）：
+ *    - 支持自动读取最近一次实际出图日志（原剧情 Tag、实际发给 NAI 的完整正/负面提示词、模型与 Vibe），针对“为什么画成俩男生 / 画面崩坏 / 不听正文”等异常现象精准定位元凶标签（`rootCause`），并输出修改前后对比，一键填入实时草稿试画
  *    - 全库整理问答：结合全库体检报告，向 AI 询问分组建议、合并精简方案或画风权重排查
  */
 
@@ -31,11 +34,38 @@ const FULLWIDTH_MAP = {
 const FULLWIDTH_RE = /[，、；：（）｛｝［］【】]/g;
 
 /**
- * 归一化单个标签用于查重/冲突比较（剥离外层权重与括号、大小写与多余空白、下划线转空格）
+ * 常见混入通用画风串后会劫持性别、人数、体型或画面风格的偏置词表
+ */
+const SUBJECT_BIAS_RULES = [
+  {
+    re: /^(?:1boy|2boys|3boys|multiple boys|male focus|yaoi|boys love|bl|bara|shonen ai)$/,
+    reason: '男性向/人数词，极易把男女或女性画面强行画成纯男性/双男',
+  },
+  {
+    re: /^(?:1girl|2girls|3girls|multiple girls|female focus|yuri|girls love|solo|solo focus)$/,
+    reason: '固定人数/性别词，会与剧情实际人数或男女互动打架',
+  },
+  {
+    re: /^(?:same height|similar build|identical height|masculine|mature male|handsome man)$/,
+    reason: '强制体型/身高一致或偏男性特征，容易抹掉男女体型差导致双男脸/同体型',
+  },
+  {
+    re: /mature face|male face|masculine face|longer and smoother mature face/,
+    reason: '偏成熟男性向五官描述，叠加男主画师串时极易把女主画成男脸',
+  },
+  {
+    re: /^(?:love and deepspace|nijisanji|genshin impact|honkai|blue archive|arknights|touhou|fate\/grand order|ensemble stars|twisted wonderland)$/,
+    reason: '特定作品/IP 标签（如乙游或特定男团 IP），会强烈带偏人物性别与默认长相',
+  },
+];
+
+/**
+ * 归一化单个标签用于查重/冲突比较（剥离外层权重与括号、引号、大小写与多余空白、下划线转空格）
  */
 export function normalizeTagAtom(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
+  s = s.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
   // 剥离外层 NAI 数值权重前缀/后缀（如 1.2::artist:foo:: -> artist:foo）
   s = s.replace(/^-?\d+(?:\.\d+)?::/g, '').replace(/::$/g, '').trim();
   // 循环剥离成对或外层 {} [] ()
@@ -51,7 +81,7 @@ export function normalizeTagAtom(raw) {
 }
 
 /**
- * 将提示词按顶层逗号拆分为原始条目，同时尽量不把 `weight::a, b::` 中的逗号误拆为断裂片段
+ * 将提示词按顶层逗号拆分为原始条目
  */
 export function splitPromptSegments(text) {
   const src = String(text || '');
@@ -62,7 +92,7 @@ export function splitPromptSegments(text) {
 }
 
 /**
- * 提取一段提示词中所有有效标签原子（自动拆解 `weight::a, b::` 内部标签）
+ * 提取一段提示词中所有有效标签原子
  */
 export function extractTagAtoms(text) {
   const segs = splitPromptSegments(text);
@@ -106,15 +136,60 @@ function checkNaiWeightSyntax(text) {
   const matches = s.match(/::/g);
   const count = matches ? matches.length : 0;
   if (count % 2 !== 0) {
-    issues.push(`检测到奇数个权重分隔符 "::"（共 ${count} 处），缺少闭合 "::" 会导致后续全部提示词被错误加权`);
+    issues.push({
+      severity: 'error',
+      code: 'weight_syntax',
+      detail: `检测到奇数个权重分隔符 "::"（共 ${count} 处），缺少闭合 "::" 会导致后续全部提示词被错误加权`,
+    });
   }
-  // 检测 SD/WebUI 风格 (tag:1.25) 提示（不含 artist:xxx 或 time:xxx 等常规冒号标签）
+
+  // 检测极端数值权重（|weight| >= 3，NAI V4/V4.5/V5 正常推荐 0.5 ~ 2.0）
+  const extremeHits = [];
+  const weightPrefixRe = /(?:^|[,\s\n])(-?\d+(?:\.\d+)?)::\s*([^,:]{1,42})/g;
+  let m;
+  while ((m = weightPrefixRe.exec(s)) !== null) {
+    const w = Number(m[1]);
+    if (Number.isFinite(w) && Math.abs(w) >= 3) {
+      extremeHits.push(`${m[1]}::${m[2].trim()}...::`);
+    }
+  }
+  if (extremeHits.length > 0) {
+    const sample = extremeHits.slice(0, 4).join('、');
+    issues.push({
+      severity: 'warn',
+      code: 'extreme_weight',
+      detail: `包含 ${extremeHits.length} 处过高/过激数值权重（|权重| ≥ 3）：${sample}${extremeHits.length > 4 ? ' 等' : ''}。NAI 权重过高极易碾压正文人物/剧情词，引发性别错乱、过拟合或崩图（通常建议控制在 0.5~2.0 内）`,
+    });
+  }
+
+  // 检测 SD/WebUI 风格 (tag:1.25) 提示
   const sdWeights = s.match(/\([^()]+:\s*-?\d+(?:\.\d+)?\)/g);
   if (sdWeights && sdWeights.length > 0) {
     const sample = sdWeights.slice(0, 2).join('、');
-    issues.push(`包含 SD 风格权重语法 ${sample}（NovelAI 推荐使用 {tag} 或 1.2::tag::）`);
+    issues.push({
+      severity: 'warn',
+      code: 'sd_weight_hint',
+      detail: `包含 SD 风格权重语法 ${sample}（NovelAI 推荐使用 {tag} 或 1.2::tag::）`,
+    });
   }
   return issues;
+}
+
+/**
+ * 查找某套画风最近一次的真实出图记录（若无同画风记录则回退返回全局最近一次有效出图）
+ */
+export function getLatestGenLogForStyle(styleName, cfg = getConfig()) {
+  const logs = Array.isArray(cfg?.logs) ? cfg.logs : [];
+  const cleanName = String(styleName || '').trim();
+  const exact = logs.find((item) => {
+    if (!item || !item.finalPrompt) return false;
+    const logged = String(item.styleName || '').replace(/（随机）$/, '').trim();
+    return cleanName && logged === cleanName;
+  });
+  if (exact) return { log: exact, matchedStyle: true };
+  const latestAny = logs.find((item) => item && item.finalPrompt);
+  if (latestAny) return { log: latestAny, matchedStyle: false };
+  return { log: null, matchedStyle: false };
 }
 
 /**
@@ -134,25 +209,39 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
   const posAtomSet = new Set();
   const posSeenMap = new Map(); // norm -> fieldLabel
   const negAtomSet = new Set();
+  const foundYears = new Set();
+  const biasHits = [];
 
   for (const f of fields) {
     const val = f.value;
     if (!val.trim()) continue;
+
+    // 0. 首尾残留引号检测（常见于从 JSON/表格复制画师串漏删的双引号，如 `"nsfw, lowres...`）
+    if (/^\s*["'“”‘’]|["'“”‘’]\s*$/.test(val)) {
+      issues.push({
+        severity: 'warn',
+        code: 'stray_quotes',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: '首尾残留多余引号（" 或 \'），会污染首尾标签的匹配效果',
+        autoFixable: true,
+      });
+      hasAutoFixable = true;
+    }
 
     // 1. 括号平衡检查
     for (const msg of checkBracketBalance(val)) {
       issues.push({ severity: 'error', code: 'bracket_mismatch', field: f.key, fieldLabel: f.label, detail: msg });
     }
 
-    // 2. NAI :: 权重语法与 SD 权重提醒
-    for (const msg of checkNaiWeightSyntax(val)) {
-      const isOddColon = msg.includes('奇数个');
+    // 2. NAI :: 权重语法、极端权重与 SD 权重提醒
+    for (const wIss of checkNaiWeightSyntax(val)) {
       issues.push({
-        severity: isOddColon ? 'error' : 'warn',
-        code: isOddColon ? 'weight_syntax' : 'sd_weight_hint',
+        severity: wIss.severity,
+        code: wIss.code,
         field: f.key,
         fieldLabel: f.label,
-        detail: msg,
+        detail: wIss.detail,
       });
     }
 
@@ -184,7 +273,30 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
       hasAutoFixable = true;
     }
 
-    // 5. 同字段内重复标签检查
+    // 5. 异常画师标签格式检查（大写 `Artist:` 或含 `(delete)` / `（删）` 脏标记）
+    if (/\bArtist:/g.test(val)) {
+      issues.push({
+        severity: 'info',
+        code: 'dirty_artist_tag',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: '包含大写前缀 "Artist:"，建议统一为标准小写 "artist:"',
+        autoFixable: true,
+      });
+      hasAutoFixable = true;
+    }
+    const dirtyArtistDelete = val.match(/artist:[^,:]*\(\s*delete\s*\)/gi);
+    if (dirtyArtistDelete && dirtyArtistDelete.length > 0) {
+      issues.push({
+        severity: 'warn',
+        code: 'dirty_artist_tag',
+        field: f.key,
+        fieldLabel: f.label,
+        detail: `包含异常/废除画师标签：${dirtyArtistDelete.slice(0, 3).join('、')}`,
+      });
+    }
+
+    // 6. 同字段内重复标签 + 性别/体态/作品偏置词 + 年份冲突采集
     const atoms = extractTagAtoms(val.replace(FULLWIDTH_RE, (m) => FULLWIDTH_MAP[m] || m));
     const localSeen = new Set();
     const localDupes = new Set();
@@ -198,12 +310,25 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
         negAtomSet.add(a.norm);
       } else {
         if (posSeenMap.has(a.norm) && posSeenMap.get(a.norm) !== f.label) {
-          // 前置与后置跨框重复
           localDupes.add(`${a.norm}（与${posSeenMap.get(a.norm)}重复）`);
         } else if (!posSeenMap.has(a.norm)) {
           posSeenMap.set(a.norm, f.label);
         }
         posAtomSet.add(a.norm);
+
+        // 收集年份标签
+        const ym = a.norm.match(/^year\s+(20\d{2})$/);
+        if (ym) foundYears.add(`year ${ym[1]}`);
+
+        // 检查性别/体型/特定 IP 偏置污染词
+        for (const rule of SUBJECT_BIAS_RULES) {
+          if (rule.re.test(a.norm)) {
+            if (!biasHits.some((h) => h.tag === a.norm)) {
+              biasHits.push({ tag: a.norm, reason: rule.reason, fieldLabel: f.label });
+            }
+            break;
+          }
+        }
       }
     }
     if (localDupes.size > 0) {
@@ -220,7 +345,33 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
     }
   }
 
-  // 6. 正面词与负面词自相矛盾检查
+  // 7. 性别/体态/IP 偏置污染词汇总预警
+  if (biasHits.length > 0) {
+    const summaryList = biasHits
+      .slice(0, 4)
+      .map((h) => `「${h.tag}」（${h.reason}）`)
+      .join('；');
+    issues.push({
+      severity: 'warn',
+      code: 'subject_bias_tags',
+      field: 'fixedPrompt',
+      fieldLabel: '偏置词预警',
+      detail: `画风串中混入了可能带偏性别/人数/长相的词：${summaryList}${biasHits.length > 4 ? ' 等' : ''}`,
+    });
+  }
+
+  // 8. 冲突年份检查
+  if (foundYears.size >= 2) {
+    issues.push({
+      severity: 'warn',
+      code: 'conflicting_years',
+      field: 'fixedPrompt',
+      fieldLabel: '年份冲突',
+      detail: `同时写入了多个年份标签（${Array.from(foundYears).sort().join(' 与 ')}），建议只保留一个`,
+    });
+  }
+
+  // 9. 正面词与负面词自相矛盾检查
   const conflicts = [];
   for (const tag of posAtomSet) {
     if (negAtomSet.has(tag)) conflicts.push(tag);
@@ -235,7 +386,7 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
     });
   }
 
-  // 7. 专属 Vibe 断链检查
+  // 10. 专属 Vibe 断链检查
   const ov = normalizeStyleVibeOverride(p.vibeOverride);
   if (ov.enabled) {
     const groups = cfg?.references?.vibeGroups || {};
@@ -264,7 +415,7 @@ export function auditSingleStylePreset(name, preset, cfg = getConfig()) {
     }
   }
 
-  // 8. 空白预设检查（跳过内置“默认”）
+  // 11. 空白预设检查（跳过内置“默认”）
   const allEmpty = !fields[0].value.trim() && !fields[1].value.trim() && !fields[2].value.trim() && !ov.enabled;
   if (allEmpty && name !== '默认') {
     issues.push({
@@ -305,7 +456,7 @@ export function auditAllStylePresets(cfg = getConfig()) {
   const names = Object.keys(presets);
   const perPreset = names.map((name) => auditSingleStylePreset(name, presets[name], cfg));
 
-  // 1. 完全重复检测（按正/后/负面词归一化后的签名分组）
+  // 1. 完全重复检测
   const sigMap = new Map();
   for (const item of perPreset) {
     if (item.isEmpty) continue;
@@ -348,7 +499,6 @@ export function auditAllStylePresets(cfg = getConfig()) {
       if (exactDupPairKeys.has(`${a.name}\u0000${b.name}`) || exactDupPairKeys.has(`${b.name}\u0000${a.name}`)) {
         continue;
       }
-      // 快速尺寸剪枝：若尺寸比 < 0.78，Jaccard 不可能 ≥ 0.78
       const minSz = Math.min(a.posAtoms.size, b.posAtoms.size);
       const maxSz = Math.max(a.posAtoms.size, b.posAtoms.size);
       if (minSz / maxSz < 0.78) continue;
@@ -396,18 +546,32 @@ export function auditAllStylePresets(cfg = getConfig()) {
 }
 
 /**
- * 清洗单段提示词（全角标点转半角 + 去多余空逗号 + 顺序去重）
- * 注意：尽量保留 NAI `weight::tag1, tag2::` 权重块结构不被拆坏
+ * 清洗单段提示词（去首尾残留引号 + 全角标点转半角 + 规范 Artist: + 去多余空逗号 + 顺序去重）
  */
 function cleanPromptField(rawText, externalSeenPos = null) {
   const orig = String(rawText || '');
-  if (!orig.trim()) return { text: '', changed: false, removedDupes: 0, fixedPunct: false };
+  if (!orig.trim()) {
+    return { text: '', changed: false, removedDupes: 0, fixedPunct: false, strippedQuotes: false, fixedArtistCase: false };
+  }
+
+  let strippedQuotes = false;
+  let working = orig.trim();
+  if (/^["'“”‘’]+|["'“”‘’]+$/.test(working)) {
+    working = working.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '').trim();
+    strippedQuotes = true;
+  }
 
   let fixedPunct = false;
-  let working = orig.replace(FULLWIDTH_RE, (ch) => {
+  working = working.replace(FULLWIDTH_RE, (ch) => {
     fixedPunct = true;
     return FULLWIDTH_MAP[ch] || ch;
   });
+
+  let fixedArtistCase = false;
+  if (/\bArtist:/g.test(working)) {
+    working = working.replace(/\bArtist:/g, 'artist:');
+    fixedArtistCase = true;
+  }
 
   // 按逗号切分时跟踪是否正处于 `weight::...::` 块内部，块内部不乱拆以保护权重结构
   const parts = [];
@@ -437,7 +601,6 @@ function cleanPromptField(rawText, externalSeenPos = null) {
   for (const part of parts) {
     const trimmed = part.trim().replace(/\s+/g, ' ');
     if (!trimmed) continue;
-    // 若包含权重块（含多个内部逗号），按整体原样归一化判重
     const norm = trimmed.includes('::') ? trimmed.toLowerCase().replace(/\s+/g, ' ') : normalizeTagAtom(trimmed);
     if (!norm) continue;
     if (seen.has(norm)) {
@@ -450,7 +613,7 @@ function cleanPromptField(rawText, externalSeenPos = null) {
 
   const cleaned = kept.join(', ');
   const changed = cleaned !== orig.trim();
-  return { text: cleaned, changed, removedDupes, fixedPunct };
+  return { text: cleaned, changed, removedDupes, fixedPunct, strippedQuotes, fixedArtistCase };
 }
 
 /**
@@ -464,7 +627,9 @@ export function localCleanStylePreset(preset) {
   const rNeg = cleanPromptField(p.negativePrompt || '', new Set());
 
   const changes = [];
+  if (rPre.strippedQuotes || rEnd.strippedQuotes || rNeg.strippedQuotes) changes.push('移除首尾残留引号');
   if (rPre.fixedPunct || rEnd.fixedPunct || rNeg.fixedPunct) changes.push('全角标点转半角英文');
+  if (rPre.fixedArtistCase || rEnd.fixedArtistCase || rNeg.fixedArtistCase) changes.push('规范 Artist: 小写');
   const totalDupes = rPre.removedDupes + rEnd.removedDupes + rNeg.removedDupes;
   if (totalDupes > 0) changes.push(`去重 ${totalDupes} 处重复标签`);
   if ((rPre.changed || rEnd.changed || rNeg.changed) && changes.length === 0) {
@@ -502,9 +667,16 @@ function extractJsonBlock(rawText) {
 }
 
 /**
- * 使用用户已配置的「副 AI」对单套画风预设进行深度排查、去重与润色
+ * 使用用户已配置的「副 AI」对单套画风预设进行深度异常诊断、去重与整理
+ * 支持自动附带最近一次实际出图日志（原 Tag、完整发送提示词、模型、Vibe），直接定位如“男女画成俩男”等根因！
  */
-export async function analyzeStylePresetWithAI(styleName, preset, userGoal = '', cfg = getConfig()) {
+export async function analyzeStylePresetWithAI(
+  styleName,
+  preset,
+  userGoal = '',
+  cfg = getConfig(),
+  { includeLatestLog = true } = {}
+) {
   const p = preset && typeof preset === 'object' ? preset : {};
   const localAudit = auditSingleStylePreset(styleName, p, cfg);
   const localHints =
@@ -512,23 +684,26 @@ export async function analyzeStylePresetWithAI(styleName, preset, userGoal = '',
       ? localAudit.issues.map((it) => `- [${it.severity}] ${it.fieldLabel}: ${it.detail}`).join('\n')
       : '（本地初检未发现明显括号/重复语法错误）';
 
-  const sysPrompt = `你是精通 NovelAI（V3 / V4 / V4.5 / V5）Danbooru 画师串与画风预设整理的专家助手。
-请仔细检查用户给出的画风预设（前置画风词、后置补充词、负面词），找出以下问题并给出整理后的干净版本：
-1. 语法错误：未闭合的 {} / [] / ()、未闭合的 NAI 权重 \`weight::...::\`、误用的 SD \`(tag:1.2)\` 权重、全角标点、多余空逗号。
-2. 重复/冗余词：完全重复或含义高度重叠的堆叠画质/画风标签。
-3. 正反冲突：同一概念或相互抵消的词同时出现在正面词和负面词中。
-4. 非画风污染词：不小心混入通用画风串里的具体角色外貌/性别/服装/动作词（例如 1girl、black hair、school uniform 等，除非用户特别要求保留）。
-5. 权重过激提醒：单条画师或画风权重过高可能导致过拟合崩坏。
+  const latestLogInfo = includeLatestLog ? getLatestGenLogForStyle(styleName, cfg) : { log: null, matchedStyle: false };
+
+  const sysPrompt = `你是精通 NovelAI（V3 / V4 / V4.5 / V5）Danbooru 画师串排查、出图异常诊断与提示词整理的专家助手。
+用户可能会反馈出图异常现象（例如：明明是男女互动却画成俩男生、人物特征被吞、过拟合崩坏、画面脏、风格跑偏等），也可能需要整理重复词与修正格式错误。
+
+请结合用户提供的画风预设（前置词、后置词、负面词）、本地线索以及最近一次真实出图记录，逐项深度排查：
+1. **异常根因定位（rootCause）**：直接点名导致画面跑偏/性别错乱/过拟合的元凶词（例如：乙游/男团 IP 标签如 love and deepspace / nijisanji、强制同身高同体型 same height / similar build / mature face、严重偏男性向的画师串、极端权重如 5:: / -5:: / 4:: 碾压正文提示词、重复堆叠质量词、或正反面矛盾词）。
+2. **语法与格式修复**：修正未闭合括号、奇数 "::"、SD 风格 (tag:1.2) 权重、首尾残留引号（如 "nsfw）、大写 Artist:、异常废词如 artist:xxx (delete)、全角标点与冲突年份（如同时写 year 2025 和 year 2026）。
+3. **整理与提纯**：在尽量保留用户原本想要的画风质感前提下，压低极端权重到合理区间（通常 0.5~2.0）、去除重复词、剔除会带偏性别/人数/角色外貌的污染词，给出干净好用的前置词、后置词与负面词。
 
 必须严格只输出一个合法 JSON 对象（不要在 JSON 外输出解释），格式如下：
 {
-  "summary": "1~2句简明中文总结（指出核心问题与整理思路）",
+  "rootCause": "用大白话直接回答为什么会出问题/核心症结是什么（2~4句，必须点名具体元凶标签）",
+  "summary": "1句简明整理思路总结",
   "issues": [
-    { "severity": "error|warn|info", "field": "前置词|后置词|负面词|整体", "detail": "具体问题说明（中文）" }
+    { "severity": "error|warn|info", "field": "前置词|后置词|负面词|整体", "detail": "具体问题与原因说明（中文）" }
   ],
-  "fixedPrompt": "整理后的完整前置画风词（英文逗号分隔；保留有效画师名与 NAI 权重语法）",
-  "fixedPromptEnd": "整理后的完整后置补充词（英文逗号分隔）",
-  "negativePrompt": "整理后的完整负面词（英文逗号分隔）"
+  "fixedPrompt": "整理修复后的完整前置画风词（英文逗号分隔；保留核心有效画师与合理 NAI 权重）",
+  "fixedPromptEnd": "整理修复后的完整后置补充词（英文逗号分隔）",
+  "negativePrompt": "整理修复后的完整负面词（英文逗号分隔，不带残留引号）"
 }`;
 
   const userParts = [
@@ -538,8 +713,21 @@ export async function analyzeStylePresetWithAI(styleName, preset, userGoal = '',
     `当前负面词：\n${p.negativePrompt || '(空)'}`,
     `本地初检线索：\n${localHints}`,
   ];
+
+  if (latestLogInfo.log) {
+    const lg = latestLogInfo.log;
+    userParts.push(
+      `最近一次真实出图记录（${latestLogInfo.matchedStyle ? '同画风' : `全局最近·画风:${lg.styleName || '未知'}`}）：
+- 模型与尺寸：${lg.model || '未知'} / ${lg.size || '未知'}
+- 备注/Vibe：${lg.notes || '无'}
+- 正文原始出图 Tag：${String(lg.rawTag || '(无)').slice(0, 600)}
+- 实际发给 NovelAI 的完整正面提示词：${String(lg.finalPrompt || '(无)').slice(0, 1400)}
+- 实际发给 NovelAI 的完整负面词：${String(lg.negativePrompt || '(无)').slice(0, 600)}`
+    );
+  }
+
   if (String(userGoal || '').trim()) {
-    userParts.push(`用户额外整理要求：\n${String(userGoal).trim()}`);
+    userParts.push(`用户遇到的异常现象 / 整理需求：\n${String(userGoal).trim()}`);
   }
 
   const raw = await callAssistantChat(
@@ -548,7 +736,7 @@ export async function analyzeStylePresetWithAI(styleName, preset, userGoal = '',
       { role: 'user', content: userParts.join('\n\n') },
     ],
     cfg,
-    { maxTokens: 2048 }
+    { maxTokens: 2400 }
   );
 
   const parsed = extractJsonBlock(raw);
@@ -557,7 +745,8 @@ export async function analyzeStylePresetWithAI(styleName, preset, userGoal = '',
   }
 
   return {
-    summary: String(parsed.summary || '已完成画风串诊断与整理').trim(),
+    rootCause: String(parsed.rootCause || parsed.summary || '已完成画风串异常排查与整理').trim(),
+    summary: String(parsed.summary || '').trim(),
     issues: Array.isArray(parsed.issues)
       ? parsed.issues
           .filter((x) => x && typeof x === 'object' && x.detail)
@@ -572,6 +761,7 @@ export async function analyzeStylePresetWithAI(styleName, preset, userGoal = '',
       typeof parsed.fixedPromptEnd === 'string' ? parsed.fixedPromptEnd.trim() : String(p.fixedPromptEnd || ''),
     negativePrompt:
       typeof parsed.negativePrompt === 'string' ? parsed.negativePrompt.trim() : String(p.negativePrompt || ''),
+    usedLog: Boolean(latestLogInfo.log),
     provider: getAssistantProvider(cfg),
     model: getActiveAssistantModel(cfg),
   };
@@ -587,7 +777,6 @@ export async function askPresetLibraryAssistantWithAI(question, auditReport, cfg
   const presets = cfg?.styles?.presets || {};
   const report = auditReport || auditAllStylePresets(cfg);
 
-  // 压缩全库摘要，避免 160+ 套预设超出上下文长度，同时保留名称、分组、问题与核心关键词
   const sampleLines = report.perPreset.slice(0, 180).map((it) => {
     const p = presets[it.name] || {};
     const head = String(p.fixedPrompt || '')

@@ -48,8 +48,12 @@ function formatSourceLabel(source) {
   return '本地/对话原图';
 }
 
-function makePreviewThumbDataUrl(src, maxSide = 1600) {
+function makePreviewThumbDataUrl(src, maxSide = 2048) {
   return new Promise((resolve, reject) => {
+    // 手动从看图器推送为画风预览时：若本身就是 3.5MB 以内的原图 DataURL，直接原样无损保留，点开绝不糊
+    if (typeof src === 'string' && src.startsWith('data:image/') && src.length <= 4.7 * 1024 * 1024) {
+      return resolve(src);
+    }
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
@@ -67,11 +71,11 @@ function makePreviewThumbDataUrl(src, maxSide = 1600) {
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, tw, th);
-        const webp = canvas.toDataURL('image/webp', 0.96);
+        const webp = canvas.toDataURL('image/webp', 0.98);
         if (webp && webp.startsWith('data:image/webp')) {
           return resolve(webp);
         }
-        resolve(canvas.toDataURL('image/jpeg', 0.96));
+        resolve(canvas.toDataURL('image/jpeg', 0.98));
       } catch (err) {
         reject(err);
       }
@@ -345,7 +349,7 @@ export async function openImageViewerModal({
       try {
         let thumbUrl = '';
         try {
-          thumbUrl = await makePreviewThumbDataUrl(curItem.src, 1600);
+          thumbUrl = await makePreviewThumbDataUrl(curItem.src, 2048);
         } catch {
           thumbUrl = curItem.src.startsWith('data:') ? curItem.src : '';
         }

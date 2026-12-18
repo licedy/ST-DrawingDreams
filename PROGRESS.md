@@ -1,6 +1,6 @@
 # 「绘梦」(`ST-DrawingDreams`) 开发进度记录
 
-## 一、五个积木总进度（全部完工 · 当前 `v0.4.6`）
+## 一、五个积木总进度（全部完工 · 当前 `v0.4.7`）
 
 | 积木阶段 | 模块内容 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -11,6 +11,10 @@
 | **积木 5（主题重做、极简 `⋮` 交互、正文清洗与纯净下载）** | 自动跟随酒馆 SmartTheme 配色 + ≥96% 实底防透明兜底 + 聊天图右上角 `⋮` 极简菜单与折叠小条 + 单图下载清除元数据与 NAI Alpha LSB 隐写 + 编辑 Tag 弹窗（含副 AI 一句话改词）+ 正文清洗引擎（思考链/状态栏防误抓 + 实时测试框） | **已完成** | 已完整集成进 `/ui/themeSync.js`、`/style.css`、`/core/sanitizer.js`、`/core/cleaner.js`、`/ui/editModal.js` |
 
 ### 近期迭代维护记录
+- **`v0.4.7` 修复 `presetAuditModal` 断链导致扩展加载失败 + 实战级出图异常诊断 + 手动预览图高清无损保留**：
+  - 修复 `ui/presetAuditModal.js` 误引用不存在的 `./toast.js` 导致的 `Failed to fetch dynamically imported module: index.js` 问题，改为由调用方传入 `showToast`，并在自动化验证中加入完整 `import('./index.js')` ESM 依赖图加载检查。
+  - 在 `core/presetAuditor.js` 与 `ui/presetAuditModal.js` 新增极端权重（`|w| ≥ 3`）、残留引号、性别/体型/特定 IP 偏置词、冲突年份与异常 `Artist:`/`(delete)` 本地体检规则，以及「附带最近一次真实出图记录 + 快捷症状点选 + AI 问题根因诊断」工作流。
+  - 将手动上传与看图器推送的画风预览图升级为 3MB 以内原样无损保留（超大图 `2048px` / `0.98`），自动预览图维持轻量 `768px` 压缩。
 - **`v0.4.6` 同步分屏改纯悬浮贴边 + 预设串本地体检/AI 整理助手 + 宽屏自定义列数预览整理 + 画风自动预览图**：
   - **同步分屏纯悬浮修复**：彻底移除 `style.css` / `ui/panel.js` 对 `#sheld` 与 `#top-settings-holder` 的排版挤压规则，同步分屏改为纯悬浮侧栏停靠于页面左右边缘之上，聊天界面零错位且同步可操作。
   - **新增 `/core/presetAuditor.js` 与 `/ui/presetAuditModal.js`**：提供毫秒级纯本地全库体检（括号/权重语法、全角标点、重复词、正反冲突、Vibe 断链、完全重复组与 Jaccard ≥ 78% 高度相似对 + 一键本地清洗）以及复用「副 AI」的单套深度纠错（一键填入实时草稿试画，不直接覆盖）与全库整理顾问。

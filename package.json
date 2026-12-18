@@ -1,13 +1,13 @@
 {
   "name": "st-drawing-dreams-preview",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "private": true,
   "description": "Local preview server for the ST-DrawingDreams (绘梦) SillyTavern NovelAI extension",
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "node --check server.js && node --check index.js && for f in core/*.js ui/*.js ui/tabs/*.js; do node --check \"$f\" || exit 1; done",
-    "lint": "node --check server.js && node --check index.js && for f in core/*.js ui/*.js ui/tabs/*.js; do node --check \"$f\" || exit 1; done"
+    "build": "node --check server.js && node --check index.js && for f in core/*.js ui/*.js ui/tabs/*.js; do node --check \"$f\" || exit 1; done && node --input-type=module -e \"globalThis.localStorage={getItem:()=>null,setItem:()=>{},removeItem:()=>{}};globalThis.window={addEventListener:()=>{},removeEventListener:()=>{},location:{href:'http://localhost/'},innerWidth:1440,innerHeight:900,matchMedia:()=>({matches:false,addEventListener:()=>{}})};globalThis.document={readyState:'loading',addEventListener:()=>{},querySelector:()=>null,querySelectorAll:()=>[],getElementById:()=>null,documentElement:{style:{setProperty:()=>{},removeProperty:()=>{}}},body:{classList:{add:()=>{},remove:()=>{},toggle:()=>{}}}};await import('./index.js');\"",
+    "lint": "node --check server.js && node --check index.js && for f in core/*.js ui/*.js ui/tabs/*.js; do node --check \"$f\" || exit 1; done && node --input-type=module -e \"globalThis.localStorage={getItem:()=>null,setItem:()=>{},removeItem:()=>{}};globalThis.window={addEventListener:()=>{},removeEventListener:()=>{},location:{href:'http://localhost/'},innerWidth:1440,innerHeight:900,matchMedia:()=>({matches:false,addEventListener:()=>{}})};globalThis.document={readyState:'loading',addEventListener:()=>{},querySelector:()=>null,querySelectorAll:()=>[],getElementById:()=>null,documentElement:{style:{setProperty:()=>{},removeProperty:()=>{}}},body:{classList:{add:()=>{},remove:()=>{},toggle:()=>{}}}};await import('./index.js');\""
   },
   "dependencies": {
     "express": "^4.21.2"

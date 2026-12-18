@@ -412,14 +412,14 @@ function formatTime(ts) {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-function compressPreviewFile(file, maxSide = 1600) {
+function compressPreviewFile(file, maxSide = 2048) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('读取图片失败'));
     reader.onload = () => {
       const dataUrl = String(reader.result || '');
-      // 小于 600KB 的图片直接保留原图，零二次压缩损耗
-      if (file && typeof file.size === 'number' && file.size > 0 && file.size <= 600 * 1024) {
+      // 手动上传的预览图在 3MB 以内直接原样无损保留，点开高清不糊
+      if (file && typeof file.size === 'number' && file.size > 0 && file.size <= 3 * 1024 * 1024) {
         return resolve(dataUrl);
       }
       const img = new Image();
@@ -438,11 +438,11 @@ function compressPreviewFile(file, maxSide = 1600) {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(img, 0, 0, tw, th);
-          const webp = canvas.toDataURL('image/webp', 0.96);
+          const webp = canvas.toDataURL('image/webp', 0.98);
           if (webp && webp.startsWith('data:image/webp')) {
             return resolve(webp.length < dataUrl.length ? webp : dataUrl);
           }
-          const jpg = canvas.toDataURL('image/jpeg', 0.96);
+          const jpg = canvas.toDataURL('image/jpeg', 0.98);
           resolve(jpg.length < dataUrl.length ? jpg : dataUrl);
         } catch {
           resolve(dataUrl);
@@ -1053,6 +1053,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         modal.remove();
         openPresetAuditModal({
           focusStyleName: cfg.styles.activePresetId,
+          showToast,
           onAppliedToDraft: () => {
             if (activeTab === 'studio') renderStudioPage();
           },
@@ -1173,7 +1174,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const targetPreset = cfg.styles.presets[pendingUploadStyleName];
         if (!targetPreset) return;
         try {
-          const thumbUrl = await compressPreviewFile(file, 1600);
+          const thumbUrl = await compressPreviewFile(file, 2048);
           const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
           targetPreset.previewImageId = id;
           targetPreset.previewSource = 'manual';
@@ -2570,6 +2571,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-s-open-style-audit')?.addEventListener('click', () => {
       openPresetAuditModal({
         focusStyleName: styleId,
+        showToast,
         onAppliedToDraft: () => renderStudioPage(),
         onSwitchStyle: () => renderStudioPage(),
         onDataChanged: () => renderStudioPage(),
@@ -2586,7 +2588,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const thumbUrl = await compressPreviewFile(file, 1600);
+        const thumbUrl = await compressPreviewFile(file, 2048);
         const imgId = await saveConfigImage(thumbUrl, stylePreset.previewImageId || '');
         stylePreset.previewImageId = imgId;
         stylePreset.previewSource = 'manual';
