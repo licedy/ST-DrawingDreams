@@ -1463,10 +1463,10 @@ function makeLightweightStyleThumb(dataUrl, maxSide = 768) {
 }
 
 /**
- * 生图成功后自动将该画风的最新出图设为预览图：
- * - 仅在开启 `cfg.styles.autoPreviewFromGen` 且该画风未设预览图（或当前预览图本来就是自动跟随生成的）时触发；
- * - 凡是用户手动上传或从看图器推送过的预览图（`previewSource === 'manual'` 或旧版已有 `previewImageId`），均自动锁定绝不覆盖；
- * - 复用并原地覆写同一个 `previewImageId`，不堆积废图文件，且只同步资源字段基线不泄漏未保存草稿。
+ * 生图成功后，仅为尚无预览图的画风自动配一张默认封面：
+ * - 仅在开启 `cfg.styles.autoPreviewFromGen` 且该画风当前没有任何预览图（`!preset.previewImageId`）时触发一次；
+ * - 一旦已有预览图（无论是自动配的首张还是手动上传/推送），后续出图均不再自动覆盖，零重复读写、零旧图堆积；
+ * - 若想重新自动配图，只需点「清除」即可在下次出图时重新自动配一张，或随时点「换图」手动更换。
  */
 export async function maybeAutoUpdateStylePreview(styleName, dataUrl, cfg = getConfig()) {
   if (!styleName || !dataUrl) return false;
@@ -1474,20 +1474,20 @@ export async function maybeAutoUpdateStylePreview(styleName, dataUrl, cfg = getC
   const preset = cfg?.styles?.presets?.[styleName];
   if (!preset) return false;
 
-  // 若已有预览图且并非自动生成（含用户手动上传/推送或升级前已存在的预览图），严格锁定跳过
-  if (preset.previewImageId && preset.previewSource !== 'auto') {
+  // 已有预览图（无论自动还是手动）即直接跳过，不再自动覆写
+  if (preset.previewImageId) {
     return false;
   }
 
   const thumbUrl = await makeLightweightStyleThumb(dataUrl, 768);
   if (!thumbUrl) return false;
 
-  const imgId = await saveConfigImage(thumbUrl, preset.previewImageId || '');
+  const imgId = await saveConfigImage(thumbUrl, '');
   if (!imgId) return false;
 
-  // 异步压缩/上传期间再次校验：若用户刚好手动换了图则不覆盖
+  // 异步压缩/上传期间再次校验：若期间用户已手动上传或已有其他图先写入，则清理多余副本不覆盖
   const latestPreset = cfg?.styles?.presets?.[styleName];
-  if (!latestPreset || (latestPreset.previewImageId && latestPreset.previewSource !== 'auto' && latestPreset.previewImageId !== imgId)) {
+  if (!latestPreset || latestPreset.previewImageId) {
     return false;
   }
 

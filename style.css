@@ -3400,17 +3400,48 @@ body.hm-sync-mode-open.hm-sync-side-right:not(.hm-viewer-open) > .hm-toast-stack
 }
 
 .hm-style-card-actions {
-  padding: 0 6px;
+  padding: 0 4px;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .hm-style-card-actions .hm-btn-xs {
-  flex: 1;
   min-width: 0;
   padding: 0 4px;
+}
+
+.hm-style-card-actions .hm-so-use {
+  flex: 1 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hm-style-card-actions .hm-so-use.is-current {
+  opacity: 0.78;
+  cursor: default;
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.hm-style-card-actions .hm-so-more {
+  flex: 0 0 24px;
+  width: 24px;
+  min-width: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hm-style-card-actions .hm-so-more.is-open {
+  border-color: var(--hm-accent);
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
 }
 
 /* ==================== 图库多选与全量分页栏 ==================== */
@@ -5458,8 +5489,15 @@ body.hm-sync-resizing * {
 .hm-style-preview-name-row {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 3px;
   min-width: 0;
+}
+
+.hm-style-preview-name-row .hm-star-btn {
+  width: 20px;
+  height: 22px;
+  justify-content: flex-start;
+  margin-left: -1px;
 }
 
 .hm-style-preview-name-row .hm-style-preview-name {
@@ -5535,30 +5573,157 @@ body.hm-sync-resizing * {
 .hm-style-card-head {
   display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 0 6px;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 0 4px 0 3px;
   min-width: 0;
+}
+
+.hm-style-card-head .hm-star-btn-xs {
+  width: 16px;
+  min-width: 16px;
+  height: 18px;
+  border-radius: 4px;
+  justify-content: flex-start;
+  padding-left: 1px;
+}
+
+.hm-style-card-head .hm-star-btn-xs .hm-star-svg {
+  width: 12px;
+  height: 12px;
 }
 
 .hm-style-card-head .hm-style-card-name {
   padding: 0;
   flex: 1;
   min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.3;
+  text-align: left;
 }
 
 .hm-style-card-rename {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 3px;
-  padding: 0 6px;
+  padding: 0 4px;
 }
 
 .hm-style-card-rename .hm-input {
-  flex: 1;
+  flex: 1 1 100%;
   min-width: 0;
   min-height: 24px;
-  padding: 2px 6px;
-  font-size: 11.5px;
+  padding: 2px 5px;
+  font-size: 11px;
+}
+
+.hm-style-card-rename .hm-btn-xs {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 22px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+
+.hm-so-more-menu {
+  position: fixed;
+  z-index: 100020;
+  min-width: 100px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--hm-surface);
+  border: 1px solid var(--hm-border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+  font-family: var(--hm-font);
+}
+
+.hm-so-more-item {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--hm-text);
+  font-size: 12px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.hm-so-more-item:hover:not(:disabled) {
+  background: var(--hm-surface-hover, rgba(128, 128, 128, 0.12));
+}
+
+.hm-so-more-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.hm-so-more-item.is-danger {
+  color: var(--hm-err);
+}
+
+.hm-so-more-item.is-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.hm-so-more-item.is-confirming {
+  background: var(--hm-err);
+  color: #fff;
+  font-weight: 600;
+}
+
+.hm-so-more-item.is-confirming:hover:not(:disabled) {
+  background: var(--hm-err);
+  color: #fff;
+}
+
+.hm-so-more-sep {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--hm-border);
+}
+
+@media (max-width: 560px) {
+  .hm-style-card {
+    gap: 4px;
+    padding-bottom: 5px;
+  }
+
+  .hm-style-card-head {
+    padding: 0 3px 0 2px;
+    gap: 1px;
+  }
+
+  .hm-style-card-head .hm-style-card-name {
+    font-size: 11px;
+  }
+
+  .hm-style-card-actions {
+    padding: 0 3px;
+    gap: 3px;
+  }
+
+  .hm-style-card-actions .hm-btn-xs {
+    min-height: 22px;
+    font-size: 11px;
+  }
+
+  .hm-style-card-actions .hm-so-more {
+    flex: 0 0 22px;
+    width: 22px;
+    min-width: 22px;
+  }
 }
 
 
