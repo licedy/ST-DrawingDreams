@@ -76,6 +76,8 @@ export function createDefaultConfig() {
       imageAlign: 'center', // left | center | right
       imageScale: '100', // 100 | 75 | 50 | 25
       collapseByDefault: false,
+      pureMode: false, // 纯净模式：一键彻底屏蔽聊天内所有插图、折叠小条、生图按钮与配图栏，并暂停自动出图
+      showPureModeQr: true, // 在酒馆快速回复栏（#qr--bar / 输入框上方）挂载一键「纯净模式」按钮
       clickToPreview: true,
       dblClickRegen: true,
       showFab: true,
@@ -910,6 +912,18 @@ export function saveConfig(reason = 'update', immediate = false) {
     ctx.saveSettingsDebounced();
   }
   emitConfigChange(reason);
+}
+
+export function setPureMode(nextVal, cfg = getConfig()) {
+  const target = Boolean(nextVal);
+  if (Boolean(cfg?.general?.pureMode) === target) return target;
+  cfg.general.pureMode = target;
+  saveConfig('pure-mode', true);
+  return target;
+}
+
+export function togglePureMode(cfg = getConfig()) {
+  return setPureMode(!cfg?.general?.pureMode, cfg);
 }
 
 export function getActiveNaiProfile(cfg = getConfig()) {

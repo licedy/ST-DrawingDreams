@@ -286,6 +286,20 @@ const SLOT_INLINE_CSS = `
   gap: 8px;
   margin-top: 8px;
 }
+html.hm-pure-mode .hm-slot-wrap,
+body.hm-pure-mode .hm-slot-wrap,
+html.hm-pure-mode .hm-ext-bar,
+body.hm-pure-mode .hm-ext-bar,
+html.hm-pure-mode .hm-slot-subtitle,
+body.hm-pure-mode .hm-slot-subtitle,
+html.hm-pure-mode .image-tag-button,
+body.hm-pure-mode .image-tag-button,
+html.hm-pure-mode .st-chatu8-image-span,
+body.hm-pure-mode .st-chatu8-image-span,
+html.hm-pure-mode easter_egg,
+body.hm-pure-mode easter_egg {
+  display: none !important;
+}
 `;
 
 const LAZY_ROOT_MARGIN = '600px 0px';
@@ -369,8 +383,46 @@ function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function applyPureModeClassToDoc(doc, isPure) {
+  if (!doc) return;
+  try {
+    doc.documentElement?.classList?.toggle?.('hm-pure-mode', isPure);
+  } catch {
+    // 忽略受限文档节点
+  }
+  try {
+    doc.body?.classList?.toggle?.('hm-pure-mode', isPure);
+  } catch {
+    // 忽略受限文档节点
+  }
+}
+
+export function syncPureModeDomState(cfg = getConfig()) {
+  if (typeof document === 'undefined') return;
+  const isPure = Boolean(cfg?.general?.enabled && cfg?.general?.pureMode);
+  applyPureModeClassToDoc(document, isPure);
+  if (isPure) {
+    closeActiveImageMenu();
+  }
+  if (typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('iframe').forEach((iframe) => {
+      try {
+        const doc = iframe.contentDocument;
+        if (doc) {
+          injectSlotStyleToDoc(doc);
+          applyPureModeClassToDoc(doc, isPure);
+        }
+      } catch {
+        // 跨域 iframe 静默跳过
+      }
+    });
+  }
+}
+
 function injectSlotStyleToDoc(doc) {
   if (!doc || !doc.head) return;
+  const cfg = getConfig();
+  applyPureModeClassToDoc(doc, Boolean(cfg?.general?.enabled && cfg?.general?.pureMode));
   if (doc === document && doc.querySelector('link[href*="style.css"]')) {
     return;
   }
@@ -1609,10 +1661,11 @@ async function hydrateSlot(wrapEl, { allowAutoGenerate = false } = {}) {
     return;
   }
 
-  // 无缓存图：绝不销毁槽位；仅在显式允许自动生图（最新 AI 回复）时才自动开画，否则安静展示「点击生成插图」或「绘梦生图中…」
+  // 无缓存图：绝不销毁槽位；仅在显式允许自动生图（最新 AI 回复且未开启纯净模式）时才自动开画，否则安静展示「点击生成插图」或「绘梦生图中…」
   const shouldAutoGen =
     allowAutoGenerate &&
     cfg.general.autoGenerate &&
+    !cfg.general.pureMode &&
     !autoGenTriggeredMd5.has(md5Key) &&
     !isTagGenerating(tag);
 
@@ -1883,8 +1936,52 @@ function insertSlotAtLogicalRange(
 
   range.insertNode(wrap);
   cleanupEmptyAncestorBlocks(parentCandidates, rootElement);
+  markAdjacentDecorativeSubtitle(wrap);
   renderSlotContent(wrap, normalizedTag, md5Key, cached, renderOptions);
   return true;
+}
+
+/**
+ * 若插图槽位正上方紧邻世界书可选输出的纯装饰小标题行（如 ┈┈雨夜重逢┈┈），标记为 .hm-slot-subtitle：
+ * - 普通/折叠模式下保持 100% 原样显示
+ * - 开启「纯净模式」时随插图一并隐藏，关闭纯净模式后无损恢复
+ */
+function markAdjacentDecorativeSubtitle(wrapEl) {
+  if (!wrapEl || !wrapEl.parentNode) return;
+  const SUBTITLE_RE = /^┈┈[^┈\r\n]{1,64}┈┈$/;
+  let cur = wrapEl.previousSibling;
+  while (cur) {
+    if (cur.nodeType === Node.TEXT_NODE) {
+      const raw = cur.textContent || '';
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        cur = cur.previousSibling;
+        continue;
+      }
+      if (SUBTITLE_RE.test(trimmed)) {
+        const doc = wrapEl.ownerDocument || document;
+        const span = doc.createElement('span');
+        span.className = 'hm-slot-subtitle';
+        span.textContent = raw;
+        cur.parentNode.replaceChild(span, cur);
+      }
+      break;
+    }
+    if (cur.nodeType === Node.ELEMENT_NODE) {
+      if (cur.tagName === 'BR') {
+        cur = cur.previousSibling;
+        continue;
+      }
+      if (!cur.querySelector?.('.hm-slot-wrap, img, video, iframe')) {
+        const txt = (cur.textContent || '').trim();
+        if (SUBTITLE_RE.test(txt)) {
+          cur.classList.add('hm-slot-subtitle');
+        }
+      }
+      break;
+    }
+    break;
+  }
 }
 
 function getTagScanSpecs(cfg) {
@@ -2076,6 +2173,7 @@ async function recoverMarkdownMangledTagsFromRawMessage(
         !cacheOnly &&
         allowAutoGenerate &&
         cfg.general.autoGenerate &&
+        !cfg.general.pureMode &&
         !autoGenTriggeredMd5.has(effectiveMd5) &&
         !isTagGenerating(item.normalizedTag);
 
@@ -2225,6 +2323,7 @@ export async function scanElementForImageTags(
         !cacheOnly &&
         allowAutoGenerate &&
         cfg.general.autoGenerate &&
+        !cfg.general.pureMode &&
         !autoGenTriggeredMd5.has(md5Key) &&
         !isTagGenerating(normalizedTag);
 
@@ -2667,6 +2766,7 @@ export async function scanAllMessages({
   autoGenTargetEl = null,
 } = {}) {
   const cfg = getConfig();
+  syncPureModeDomState(cfg);
   if (!cfg.general.enabled) return;
 
   ensureChatObserver();
@@ -2744,7 +2844,7 @@ export async function scanAllMessages({
  */
 async function handleStreamingText(streamText) {
   const cfg = getConfig();
-  if (!cfg.general.enabled || !cfg.general.pregenEnabled) return;
+  if (!cfg.general.enabled || !cfg.general.pregenEnabled || cfg.general.pureMode) return;
   if (typeof streamText !== 'string' || !streamText.includes(cfg.general.startTag)) return;
 
   const safeText = stripProtectedTagBlocks(streamText, cfg);
@@ -2785,7 +2885,12 @@ async function handleStreamingText(streamText) {
 
 async function handleExternalAutoOnMessageReceived() {
   const cfg = getConfig();
-  if (!cfg.general.enabled || cfg.general.insertMode !== 'external' || !cfg.assistant?.autoWriteOnMessage) {
+  if (
+    !cfg.general.enabled ||
+    cfg.general.pureMode ||
+    cfg.general.insertMode !== 'external' ||
+    !cfg.assistant?.autoWriteOnMessage
+  ) {
     return;
   }
   const mesList = Array.from(document.querySelectorAll('.mes_text')).filter((el) => !isUserMessageTextEl(el));
@@ -2887,6 +2992,7 @@ export function startChatRunner() {
 
   if (typeof document !== 'undefined') {
     ensureDocEventDelegation(document);
+    syncPureModeDomState(getConfig());
   }
 
   const endStreamingForFreshAiReply = (preferredMesId = null) => {
@@ -2993,7 +3099,16 @@ export function startChatRunner() {
     }
   }
 
-  onConfigChange((_cfg, reason) => {
+  onConfigChange((nextCfg, reason) => {
+    if (
+      reason === 'pure-mode' ||
+      reason === 'display' ||
+      reason === 'toggle' ||
+      reason === 'import' ||
+      reason === 'legacy-import'
+    ) {
+      syncPureModeDomState(nextCfg);
+    }
     if (reason === 'display' || reason === 'import' || reason === 'legacy-import') {
       refreshAllRenderedSlotsDisplay();
     }

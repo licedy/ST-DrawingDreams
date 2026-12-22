@@ -6,12 +6,19 @@
  */
 
 import { initStBridge } from './core/stBridge.js';
-import { getConfig, importFromLegacyChatu8, initServerLogsStorage } from './core/config.js';
+import {
+  getConfig,
+  importFromLegacyChatu8,
+  initServerLogsStorage,
+  setPureMode,
+  togglePureMode,
+} from './core/config.js';
 import { loadLegacyStegoStorage, initServerGalleryStorage } from './core/storage.js';
 import { syncConfigAssetsToServer } from './core/references.js';
 import { startChatRunner, scanAllMessages, setChatRunnerCallbacks } from './core/chatRunner.js';
 import { createHuimengPanel, showToast } from './ui/panel.js';
 import { mountFab } from './ui/fab.js';
+import { mountQuickReplyPureButton } from './ui/quickReplyBar.js';
 import { syncHuimengTheme } from './ui/themeSync.js';
 import { openEditTagModal } from './ui/editModal.js';
 import { openInpaintModal } from './ui/inpaintModal.js';
@@ -94,6 +101,8 @@ export async function bootstrapHuimeng(options = {}) {
     });
   }
 
+  const qrApi = mountQuickReplyPureButton({ showToast });
+
   setChatRunnerCallbacks({
     onPreview: (payload) => panelApi.openLightbox(payload),
     onNotify: (msg, type) => showToast(msg, type),
@@ -123,6 +132,8 @@ export async function bootstrapHuimeng(options = {}) {
     closePanel: () => panelApi.closePanel(),
     togglePanel: () => panelApi.togglePanel(),
     refreshPanel: () => panelApi.refreshActivePage(),
+    togglePureMode: () => togglePureMode(),
+    setPureMode: (val) => setPureMode(val),
     syncTheme: () => syncHuimengTheme(),
     scanAllMessages,
     getConfig,
@@ -130,6 +141,7 @@ export async function bootstrapHuimeng(options = {}) {
     showToast,
     panel: panelApi,
     fab: fabApi,
+    qr: qrApi,
   };
 
   if (typeof window !== 'undefined') {

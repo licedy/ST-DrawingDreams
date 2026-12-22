@@ -7,6 +7,8 @@ import {
   getConfig,
   saveConfig,
   onConfigChange,
+  setPureMode,
+  togglePureMode,
   createDefaultNaiProfile,
   getActiveNaiProfile,
   getActiveStylePreset,
@@ -511,6 +513,19 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           <span class="hm-brand-ver" title="当前插件版本（与 manifest.json 同步）">v${HUIMENG_VERSION}</span>
         </div>
         <div class="hm-header-actions">
+          <button
+            type="button"
+            class="hm-header-pure-btn"
+            data-action="toggle-pure-mode"
+            aria-pressed="false"
+            title="纯净模式：一键彻底屏蔽所有插图、折叠条与生图按钮"
+          >
+            <svg class="hm-header-pure-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span class="hm-header-pure-label">纯净模式</span>
+          </button>
           ${
             embedded
               ? ''
@@ -611,9 +626,39 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
   }
 
+  const headerPureBtn = backdrop.querySelector('[data-action="toggle-pure-mode"]');
   const syncModeBtn = backdrop.querySelector('[data-action="toggle-sync-mode"]');
   const syncFlipBtn = backdrop.querySelector('[data-action="flip-sync-side"]');
   const dockResizerEl = backdrop.querySelector('[data-action="dock-resizer"]');
+
+  function updateHeaderPureButton(cfg = getConfig()) {
+    if (!headerPureBtn) return;
+    const isPure = Boolean(cfg?.general?.pureMode);
+    headerPureBtn.classList.toggle('is-active', isPure);
+    headerPureBtn.setAttribute('aria-pressed', isPure ? 'true' : 'false');
+    headerPureBtn.title = isPure
+      ? '纯净模式已开启（所有插图与折叠条已屏蔽）· 点击恢复显示'
+      : '纯净模式：一键彻底屏蔽所有插图、折叠条与生图按钮';
+    const labelEl = headerPureBtn.querySelector('.hm-header-pure-label');
+    if (labelEl) {
+      labelEl.textContent = isPure ? '纯净:开' : '纯净模式';
+    }
+    const iconSvg = headerPureBtn.querySelector('.hm-header-pure-icon');
+    if (iconSvg) {
+      iconSvg.innerHTML = isPure
+        ? '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"/><line x1="1" y1="1" x2="23" y2="23"/>'
+        : '<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z"/><circle cx="12" cy="12" r="3"/>';
+    }
+  }
+
+  updateHeaderPureButton();
+  headerPureBtn?.addEventListener('click', () => {
+    const nowPure = togglePureMode();
+    showToast(
+      nowPure ? '已开启纯净模式：所有插图与折叠条已彻底隐藏' : '已退出纯净模式：聊天插图显示已恢复',
+      nowPure ? 'success' : 'info'
+    );
+  });
 
   function canUseSyncMode() {
     return !embedded && typeof window !== 'undefined' && window.innerWidth >= SYNC_MIN_VIEWPORT_WIDTH;
@@ -1643,12 +1688,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       </section>
 
-      <section class="hm-section" data-sec-id="general_display" data-sec-summary="${g.imageScale}% · ${g.imageAlign === 'left' ? '靠左' : g.imageAlign === 'right' ? '靠右' : '居中'}">
+      <section class="hm-section" data-sec-id="general_display" data-sec-summary="${g.pureMode ? '纯净模式:开 · ' : g.collapseByDefault ? '默认折叠 · ' : ''}${g.imageScale}% · ${g.imageAlign === 'left' ? '靠左' : g.imageAlign === 'right' ? '靠右' : '居中'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">
             图片显示与手势
             ${renderHelpBtn(
-              '自定义插图在聊天里的对齐方式、缩放比例与点击/双击手势。\n多张历史图时，轻点图片最左 20% 区域翻上一张、轻点最右 20% 区域翻下一张，点击中间区域打开单张控制台。',
+              '自定义插图在聊天里的对齐方式、缩放比例与点击/双击手势。\n偶尔需要看图可开启「默认折叠图片」（留折叠小条点开即看）；完全不想看任何插图或折叠条时可一键开启「纯净模式」彻底屏蔽。',
               '图片显示与手势说明'
             )}
           </h3>
@@ -1684,9 +1729,15 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
         ${renderToggleHtml({
           id: 'hm-g-collapse',
-          title: '默认折叠图片',
-          desc: '默认展开显示干净图片与右上角 ⋮ 快捷栏；开启后先显示折叠小条，点击再展开',
+          title: '默认折叠图片（偶尔点开看）',
+          desc: '默认展开显示干净图片与右上角 ⋮ 快捷栏；开启后先显示折叠小条，想看哪张点哪张展开',
           checked: g.collapseByDefault,
+        })}
+        ${renderToggleHtml({
+          id: 'hm-g-pureMode',
+          title: '纯净模式（彻底屏蔽所有插图与折叠条）',
+          desc: '完全不想看图时开启：一键把已出图、折叠小条、生图按钮与配图栏全部隐藏并暂停自动出图，关闭后立即原样恢复',
+          checked: Boolean(g.pureMode),
         })}
         ${renderToggleHtml({
           id: 'hm-g-clickPreview',
@@ -1702,10 +1753,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         })}
       </section>
 
-      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.panelSyncMode ? `同步分屏(${g.panelSyncSide === 'right' ? '右' : '左'}) · ` : ''}${g.showFab ? `悬浮球 ${Number(g.fabSize) || 46}px · ${Math.round((g.fabOpacity ?? 0.9) * 100)}%` : '悬浮球已关'}">
+      <section class="hm-section" data-sec-id="general_entry" data-sec-summary="${g.showPureModeQr !== false ? '快回纯净开关 · ' : ''}${g.panelSyncMode ? `同步分屏(${g.panelSyncSide === 'right' ? '右' : '左'}) · ` : ''}${g.showFab ? `悬浮球 ${Number(g.fabSize) || 46}px · ${Math.round((g.fabOpacity ?? 0.9) * 100)}%` : '悬浮球已关'}">
         <div class="hm-section-head">
           <h3 class="hm-section-title">面板显示与快捷入口</h3>
         </div>
+        ${renderToggleHtml({
+          id: 'hm-g-pureQr',
+          title: '在快速回复栏显示「纯净模式」入口',
+          desc: '在酒馆输入框上方的快速回复栏常驻「纯净模式」一键按钮，看文时无需进面板即可随时屏蔽/恢复（亦支持斜杠命令 /绘梦纯净）',
+          checked: g.showPureModeQr !== false,
+        })}
         ${renderToggleHtml({
           id: 'hm-g-syncMode',
           title: '电脑端同步分屏模式（双栏操作）',
@@ -1849,6 +1906,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       saveConfig('display');
     });
 
+    contentEl.querySelector('#hm-g-pureMode')?.addEventListener('change', (e) => {
+      const nowPure = setPureMode(e.target.checked, cfg);
+      showToast(
+        nowPure ? '已开启纯净模式：所有插图与折叠条已彻底隐藏' : '已退出纯净模式：聊天插图显示已恢复',
+        nowPure ? 'success' : 'info'
+      );
+    });
+
     contentEl.querySelector('#hm-g-clickPreview').addEventListener('change', (e) => {
       cfg.general.clickToPreview = e.target.checked;
       saveConfig('display');
@@ -1857,6 +1922,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     contentEl.querySelector('#hm-g-dblRegen').addEventListener('change', (e) => {
       cfg.general.dblClickRegen = e.target.checked;
       saveConfig('display');
+    });
+
+    contentEl.querySelector('#hm-g-pureQr')?.addEventListener('change', (e) => {
+      cfg.general.showPureModeQr = e.target.checked;
+      saveConfig('qr', true);
+      renderGeneralPage();
+      showToast(
+        cfg.general.showPureModeQr
+          ? '已在快速回复栏显示「纯净模式」快捷按钮'
+          : '已从快速回复栏隐藏「纯净模式」按钮'
+      );
     });
 
     contentEl.querySelector('#hm-g-syncMode')?.addEventListener('change', (e) => {
@@ -4417,8 +4493,25 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     }
   }
 
-  // 同步分屏模式下，若后台自动更新了当前画风的预览图，仅原地无感刷新预览盒，不打断草稿输入焦点
+  // 监听外部配置变化（如快速回复栏一键切换纯净模式、或后台自动更新画风预览图）原地同步面板控件
   onConfigChange((nextCfg, reason) => {
+    if (reason === 'pure-mode' || reason === 'import' || reason === 'legacy-import') {
+      updateHeaderPureButton(nextCfg);
+      if ((backdrop.classList.contains('is-open') || embedded) && activeTab === 'general') {
+        const pureChk = contentEl.querySelector('#hm-g-pureMode');
+        if (pureChk) {
+          pureChk.checked = Boolean(nextCfg?.general?.pureMode);
+        }
+        const dispSec = contentEl.querySelector('[data-sec-id="general_display"]');
+        if (dispSec) {
+          const ng = nextCfg?.general || {};
+          const summary = `${ng.pureMode ? '纯净模式:开 · ' : ng.collapseByDefault ? '默认折叠 · ' : ''}${ng.imageScale || 100}% · ${ng.imageAlign === 'left' ? '靠左' : ng.imageAlign === 'right' ? '靠右' : '居中'}`;
+          dispSec.setAttribute('data-sec-summary', summary);
+          const sumSpan = dispSec.querySelector('.hm-sec-summary');
+          if (sumSpan) sumSpan.textContent = summary;
+        }
+      }
+    }
     if (reason !== 'styles-autopreview') return;
     if (!backdrop.classList.contains('is-open') && !embedded) return;
     if (activeTab !== 'studio') return;

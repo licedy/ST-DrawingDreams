@@ -408,6 +408,45 @@ app.get('/', (_req, res) => {
       background: #2c303a;
       border-color: rgba(224, 108, 78, 0.55);
     }
+    .wb-sim-send-form {
+      padding: 8px 14px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      background: rgba(15, 17, 22, 0.48);
+    }
+    .wb-sim-qr-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .wb-sim-qr-hint {
+      font-size: 11.5px;
+      color: #8b93a7;
+      white-space: nowrap;
+    }
+    .wb-sim-qr-bar .qr--buttons {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .wb-dummy-qr {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 26px;
+      padding: 2px 9px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #23262d;
+      color: #cbd5e1;
+      font-size: 12px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .wb-dummy-qr:hover {
+      background: #2c303a;
+    }
     @media (max-width: 960px) {
       .wb-shell:not(.is-mobile) {
         grid-template-columns: 1fr;
@@ -446,6 +485,14 @@ app.get('/', (_req, res) => {
           <div class="wb-mes">
             <div class="wb-mes-name">角色对话示例</div>
             <div class="mes_text" id="wb-sample-mes">&lt;thinking&gt;思考链防误抓演示：image###ignored_inside_thinking###&lt;/thinking&gt;<br/>雨后的石板路映着暖黄街灯，她撑起透明雨伞回过头看向你。<br/>image###1girl, silver hair, transparent umbrella, rainy night street, warm lantern glow, 832x1216###</div>
+          </div>
+        </div>
+        <div id="send_form" class="wb-sim-send-form">
+          <div id="qr--bar" class="wb-sim-qr-bar flex-container flexGap5">
+            <span class="wb-sim-qr-hint">酒馆快速回复栏：</span>
+            <div class="qr--buttons">
+              <button type="button" class="qr--button menu_button interactable wb-dummy-qr" id="wb-dummy-qr-btn">继续剧情</button>
+            </div>
           </div>
         </div>
         <div class="wb-chat-tools">
@@ -568,6 +615,10 @@ app.get('/', (_req, res) => {
       } catch (err) {
         api.showToast('下载插件包失败：' + (err?.message || err), 'error');
       }
+    });
+
+    document.getElementById('wb-dummy-qr-btn')?.addEventListener('click', () => {
+      api.showToast('这是模拟的酒馆快速回复按钮；点旁边的「纯净模式」即可一键屏蔽所有图片与折叠条');
     });
 
     document.getElementById('wb-btn-rescan').addEventListener('click', async () => {
