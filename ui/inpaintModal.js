@@ -111,8 +111,8 @@ export async function openInpaintModal({
   const backdrop = document.createElement('div');
   backdrop.className = 'hm-modal-backdrop';
   backdrop.innerHTML = `
-    <div class="hm-modal-card" role="dialog" aria-modal="true" aria-label="局部重绘">
-      <div class="hm-modal-head">
+    <div class="hm-modal-card hm-modal-card-inpaint" id="hm-ip-card" role="dialog" aria-modal="true" aria-label="局部重绘">
+      <div class="hm-modal-head" id="hm-ip-head">
         <h3 class="hm-modal-title">
           局部重绘
           ${renderHelpBtn(
@@ -122,13 +122,13 @@ export async function openInpaintModal({
         </h3>
         <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
       </div>
-      <div class="hm-modal-body">
+      <div class="hm-modal-body" id="hm-ip-body">
         <div class="hm-cost-tag">
           点数：Opus 常规尺寸（≤1024×1024 且 ≤28 步）<b>0 点数（免费）</b> · 超规格/非 Opus 消耗 <b>付费/订阅点数 (Anlas)</b>
         </div>
         <div class="hm-inpaint-stage" id="hm-ip-stage">
           <div class="hm-inpaint-stack" id="hm-ip-stack">
-            <canvas id="hm-ip-base"></canvas>
+            <canvas id="hm-ip-base" class="hm-inpaint-base-canvas"></canvas>
             <canvas id="hm-ip-display" class="hm-inpaint-mask-canvas"></canvas>
           </div>
         </div>
@@ -137,6 +137,7 @@ export async function openInpaintModal({
           <button type="button" class="hm-btn hm-btn-sm hm-btn-primary" id="hm-ip-brush">画笔涂抹</button>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-ip-eraser">橡皮擦</button>
           <button type="button" class="hm-btn hm-btn-sm" id="hm-ip-clear">清空涂抹</button>
+          <button type="button" class="hm-btn hm-btn-sm hm-inpaint-zoom-btn" id="hm-ip-zoom" title="放大画板以便涂抹手指、五官等细节">放大画板</button>
         </div>
 
         <div class="hm-slider-row">
@@ -156,7 +157,7 @@ export async function openInpaintModal({
           <input type="text" class="hm-input" id="hm-ip-prompt" placeholder="留空则重画涂抹区；可填中文（副 AI 自动改）或英文词" />
         </div>
       </div>
-      <div class="hm-modal-foot">
+      <div class="hm-modal-foot" id="hm-ip-foot">
         <button type="button" class="hm-btn" data-act="close">取消</button>
         <button type="button" class="hm-btn hm-btn-primary" id="hm-ip-submit">开始重绘</button>
       </div>
@@ -174,11 +175,18 @@ export async function openInpaintModal({
     }
   });
 
+  const cardEl = backdrop.querySelector('#hm-ip-card');
+  const headEl = backdrop.querySelector('#hm-ip-head');
+  const bodyEl = backdrop.querySelector('#hm-ip-body');
+  const footEl = backdrop.querySelector('#hm-ip-foot');
+  const stageEl = backdrop.querySelector('#hm-ip-stage');
+  const stackEl = backdrop.querySelector('#hm-ip-stack');
   const baseCanvas = backdrop.querySelector('#hm-ip-base');
   const displayCanvas = backdrop.querySelector('#hm-ip-display');
   const brushBtn = backdrop.querySelector('#hm-ip-brush');
   const eraserBtn = backdrop.querySelector('#hm-ip-eraser');
   const clearBtn = backdrop.querySelector('#hm-ip-clear');
+  const zoomBtn = backdrop.querySelector('#hm-ip-zoom');
   const sizeInput = backdrop.querySelector('#hm-ip-size');
   const sizeVal = backdrop.querySelector('#hm-ip-size-val');
   const strengthInput = backdrop.querySelector('#hm-ip-strength');
@@ -195,8 +203,8 @@ export async function openInpaintModal({
     return;
   }
 
-  const origW = img.naturalWidth || img.width;
-  const origH = img.naturalHeight || img.height;
+  const origW = Math.max(1, img.naturalWidth || img.width || 1);
+  const origH = Math.max(1, img.naturalHeight || img.height || 1);
 
   baseCanvas.width = origW;
   baseCanvas.height = origH;
@@ -205,6 +213,53 @@ export async function openInpaintModal({
 
   const baseCtx = baseCanvas.getContext('2d');
   baseCtx.drawImage(img, 0, 0, origW, origH);
+
+  let isStageExpanded = false;
+  const fitInpaintStage = () => {
+    if (!stageEl || !stackEl || !bodyEl || !cardEl) return;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const stageStyle = window.getComputedStyle(stageEl);
+    const padX = (parseFloat(stageStyle.paddingLeft) || 0) + (parseFloat(stageStyle.paddingRight) || 0);
+    const stageExtraY =
+      (parseFloat(stageStyle.paddingTop) || 0) +
+      (parseFloat(stageStyle.paddingBottom) || 0) +
+      (parseFloat(stageStyle.borderTopWidth) || 0) +
+      (parseFloat(stageStyle.borderBottomWidth) || 0);
+
+    const availW = Math.max(160, stageEl.clientWidth - padX - 2);
+
+    const maxCardH = Math.min(vh * (isStageExpanded ? 0.95 : 0.94), isStageExpanded ? 980 : 920) - 4;
+    const headH = headEl?.offsetHeight || 50;
+    const footH = footEl?.offsetHeight || 54;
+    const bodyStyle = window.getComputedStyle(bodyEl);
+    const bodyPadY = (parseFloat(bodyStyle.paddingTop) || 0) + (parseFloat(bodyStyle.paddingBottom) || 0);
+    const rowGap = parseFloat(bodyStyle.rowGap || bodyStyle.gap) || 9;
+    const siblings = Array.from(bodyEl.children).filter((el) => el !== stageEl && el.offsetParent !== null);
+    const siblingsH = siblings.reduce((sum, el) => sum + el.offsetHeight, 0);
+    const gapsH = siblings.length * rowGap;
+    const fitNoScrollH = maxCardH - headH - footH - bodyPadY - siblingsH - gapsH - stageExtraY;
+
+    const availH = isStageExpanded
+      ? Math.max(300, Math.min(vh * 0.78, 860))
+      : Math.max(240, fitNoScrollH);
+
+    const scale = Math.min(availW / origW, availH / origH);
+    const dispW = Math.max(1, Math.round(origW * scale));
+    const dispH = Math.max(1, Math.round(origH * scale));
+
+    stackEl.style.width = `${dispW}px`;
+    stackEl.style.height = `${dispH}px`;
+  };
+
+  fitInpaintStage();
+
+  zoomBtn?.addEventListener('click', () => {
+    isStageExpanded = !isStageExpanded;
+    cardEl?.classList.toggle('is-expanded', isStageExpanded);
+    zoomBtn.classList.toggle('is-active', isStageExpanded);
+    zoomBtn.textContent = isStageExpanded ? '适屏显示' : '放大画板';
+    fitInpaintStage();
+  });
 
   // 离屏黑白蒙版（黑底 + 白笔）
   const dataCanvas = document.createElement('canvas');
@@ -316,11 +371,17 @@ export async function openInpaintModal({
     e.preventDefault();
     onPointerDown(e.clientX, e.clientY);
   });
+  const onWinResize = () => {
+    if (document.activeElement === promptInput) return;
+    fitInpaintStage();
+  };
   window.addEventListener('mousemove', onWinMouseMove);
   window.addEventListener('mouseup', onPointerUp);
+  window.addEventListener('resize', onWinResize);
   activeInpaintCleanup = () => {
     window.removeEventListener('mousemove', onWinMouseMove);
     window.removeEventListener('mouseup', onPointerUp);
+    window.removeEventListener('resize', onWinResize);
   };
 
   // 手机触摸事件（锁死页面滚动，单指流畅涂抹）

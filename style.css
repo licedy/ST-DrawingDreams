@@ -2071,44 +2071,65 @@
 }
 
 /* 局部重绘涂抹画板 */
+.hm-modal-card.hm-modal-card-inpaint {
+  max-width: 580px;
+  max-height: min(94vh, 920px);
+  max-height: min(94dvh, 920px);
+  transition: max-width 0.16s ease;
+}
+
+.hm-modal-card.hm-modal-card-inpaint.is-expanded {
+  max-width: 760px;
+  max-height: min(95vh, 980px);
+  max-height: min(95dvh, 980px);
+}
+
+.hm-modal-card.hm-modal-card-inpaint .hm-modal-body {
+  padding: 10px 14px;
+  gap: 9px;
+}
+
 .hm-inpaint-stage {
   position: relative;
+  flex: 0 0 auto;
   width: 100%;
+  padding: 6px;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
   background: var(--hm-input-bg);
   border: 1px solid var(--hm-border);
   border-radius: 10px;
-  overflow: hidden;
-  touch-action: none;
   user-select: none;
 }
 
 .hm-inpaint-stack {
   position: relative;
-  display: inline-block;
+  display: block;
+  flex: 0 0 auto;
   max-width: 100%;
   line-height: 0;
+  border-radius: 6px;
+  overflow: hidden;
   touch-action: none;
 }
 
-.hm-inpaint-stack canvas {
+.hm-inpaint-stack canvas,
+.hm-inpaint-base-canvas,
+.hm-inpaint-mask-canvas {
+  position: absolute;
+  inset: 0;
   display: block;
-  max-width: 100%;
-  max-height: 44vh;
-  width: auto;
-  height: auto;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
   touch-action: none;
 }
 
 .hm-inpaint-mask-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100% !important;
-  height: 100% !important;
   cursor: crosshair;
-  touch-action: none;
 }
 
 .hm-inpaint-tools {
@@ -2116,6 +2137,16 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.hm-inpaint-zoom-btn {
+  margin-left: auto;
+}
+
+.hm-inpaint-zoom-btn.is-active {
+  border-color: var(--hm-accent);
+  background: var(--hm-accent-soft);
+  color: var(--hm-accent);
 }
 
 .hm-slider-row {
