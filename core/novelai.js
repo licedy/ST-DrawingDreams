@@ -16,7 +16,7 @@ import {
 } from './config.js';
 import { extractImageBase64FromResponse } from './zip.js';
 import { saveImageToCache, normalizeTagForKey } from './storage.js';
-import { expandCharacterPrompts, parseMultiCharacterPrompt, parseParenthesizedCharacterBlocks } from './characters.js';
+import { expandCharacterPrompts, parseMultiCharacterPrompt } from './characters.js';
 import { applyPromptTriggers } from './triggers.js';
 import {
   resolveVibePayloadForModel,
@@ -385,14 +385,8 @@ export function buildNovelAIRequest(
   const aqt = getAqtForModel(baseModel, profile.aqtEnabled);
   const ucp = getUcpForModel(baseModel, profile.ucpPreset);
 
-  const hasExplicitSceneComp = !isV3 && cleanText.includes('Scene Composition');
-  const parenMc = !hasExplicitSceneComp
-    ? parseParenthesizedCharacterBlocks(cleanText, profile.aiDefaultCoords)
-    : { matched: false, baseScene: cleanText, chars: [], cleanedFlatPrompt: cleanText };
-  const isParenMultiChar = !isV3 && parenMc.matched && parenMc.chars.length >= 2;
-  const isMultiChar = hasExplicitSceneComp || isParenMultiChar;
-
-  let basePromptCore = parenMc.matched && !isParenMultiChar ? parenMc.cleanedFlatPrompt : cleanText;
+  const isMultiChar = !isV3 && cleanText.includes('Scene Composition');
+  let basePromptCore = cleanText;
   let parsedChars = [];
   const matchedCharacters = [];
   const characterNegatives = [];
@@ -417,9 +411,7 @@ export function buildNovelAIRequest(
   };
 
   if (isMultiChar) {
-    const mc = hasExplicitSceneComp
-      ? parseMultiCharacterPrompt(cleanText, profile.aiDefaultCoords)
-      : { baseScene: parenMc.baseScene, chars: parenMc.chars };
+    const mc = parseMultiCharacterPrompt(cleanText, profile.aiDefaultCoords);
     const sceneCharRes = expandCharacterPrompts(mc.baseScene, { messageText: '', cfg });
     basePromptCore = sceneCharRes.prompt;
     collectCharMeta(sceneCharRes);
@@ -431,18 +423,16 @@ export function buildNovelAIRequest(
       const charRes = expandCharacterPrompts(c.prompt, { messageText: '', cfg });
       collectCharMeta(charRes);
       const mergedUc = joinParts([c.uc, ...(charRes.characterNegatives || [])]);
-      const cleanedCharPrompt = applyWordReplacements(charRes.prompt, cfg.styles.replacements)
-        .replace(/\b1boy\b/gi, 'boy')
-        .replace(/\b1girl\b/gi, 'girl')
-        .replace(/^(girl|boy|woman|man|female|male|other)\s*,\s*\1\b/i, '$1');
       return {
         ...c,
-        prompt: cleanedCharPrompt,
+        prompt: applyWordReplacements(charRes.prompt, cfg.styles.replacements)
+          .replace(/\b1boy\b/gi, 'boy')
+          .replace(/\b1girl\b/gi, 'girl'),
         uc: mergedUc,
       };
     });
   } else {
-    const charRes = expandCharacterPrompts(basePromptCore, { messageText, cfg });
+    const charRes = expandCharacterPrompts(cleanText, { messageText, cfg });
     basePromptCore = charRes.prompt;
     collectCharMeta(charRes);
     for (const neg of charRes.characterNegatives || []) {

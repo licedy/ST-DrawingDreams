@@ -218,11 +218,11 @@ app.get('/api/download-worldbook', (_req, res) => {
     return res.status(404).type('text/plain').send('worldbook json not found');
   }
   const buf = fs.readFileSync(wbPath);
-  const utf8Name = encodeURIComponent('绘梦文生图世界书2.5.json');
+  const utf8Name = encodeURIComponent('喵喵文生图2.3.0-绘梦变量版.json');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Disposition', `attachment; filename="huimeng-worldbook-2.5.json"; filename*=UTF-8''${utf8Name}`);
+  res.setHeader('Content-Disposition', `attachment; filename="huimeng-worldbook-2.3.0-var.json"; filename*=UTF-8''${utf8Name}`);
   res.setHeader('Content-Length', buf.length);
   return res.send(buf);
 });
@@ -429,7 +429,7 @@ app.get('/', (_req, res) => {
         <button type="button" class="wb-mode-btn" data-theme="glass-pink">透明玻璃粉</button>
       </div>
       <button type="button" class="wb-btn" id="wb-dl-plugin" style="display:inline-flex;align-items:center;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</button>
-      <button type="button" class="wb-btn" id="wb-dl-worldbook" style="display:inline-flex;align-items:center;background:#2f6f5e;border-color:#2f6f5e;color:#fff;font-weight:600;">下载世界书 2.5 (.json)</button>
+      <button type="button" class="wb-btn" id="wb-dl-worldbook" style="display:inline-flex;align-items:center;background:#2f6f5e;border-color:#2f6f5e;color:#fff;font-weight:600;">下载世界书 2.3.0 变量版 (.json)</button>
     </div>
   </header>
 
@@ -544,8 +544,8 @@ app.get('/', (_req, res) => {
         }
         const cleanBytes = JSON.stringify(parsed);
         const blob = new Blob([cleanBytes], { type: 'application/json;charset=utf-8' });
-        triggerBlobDownload(blob, '绘梦文生图世界书2.5.json');
-        api.showToast('世界书 2.5 纯净 JSON 已生成下载（共 ' + Object.keys(parsed.entries).length + ' 条目）', 'success');
+        triggerBlobDownload(blob, '喵喵文生图2.3.0-绘梦变量版.json');
+        api.showToast('原版 2.3.0 变量版世界书已下载（仅接入 $角色名$ 变量，原提示词零改动）', 'success');
       } catch (err) {
         api.showToast('下载世界书失败：' + (err?.message || err), 'error');
       }
