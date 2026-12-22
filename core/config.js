@@ -77,7 +77,8 @@ export function createDefaultConfig() {
       imageScale: '100', // 100 | 75 | 50 | 25
       collapseByDefault: false,
       pureMode: false, // 纯净模式：一键彻底屏蔽聊天内所有插图、折叠小条、生图按钮与配图栏，并暂停自动出图
-      showPureModeQr: true, // 在酒馆快速回复栏（#qr--bar / 输入框上方）挂载一键「纯净模式」按钮
+      showPureModeQr: true, // 在酒馆快速回复（Quick Reply）中注册并显示「纯净模式」快捷按钮
+      pureQrRegisteredOnce: false, // 已初始化挂载过原生「绘梦」快速回复集（后续尊重用户在酒馆 QR 面板中的排序/收纳调整）
       clickToPreview: true,
       dblClickRegen: true,
       showFab: true,

@@ -1,6 +1,6 @@
 {
   "name": "st-drawing-dreams-preview",
-  "version": "0.4.25",
+  "version": "0.4.26",
   "private": true,
   "description": "Local preview server for the ST-DrawingDreams (绘梦) SillyTavern NovelAI extension",
   "scripts": {

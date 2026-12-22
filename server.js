@@ -430,13 +430,15 @@ app.get('/', (_req, res) => {
       align-items: center;
       gap: 6px;
     }
-    .wb-dummy-qr {
+    .wb-dummy-qr,
+    .wb-sim-qr-bar .qr--button {
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      gap: 5px;
       min-height: 26px;
-      padding: 2px 9px;
-      border-radius: 6px;
+      padding: 2px 10px;
+      border-radius: 999px;
       border: 1px solid rgba(255, 255, 255, 0.14);
       background: #23262d;
       color: #cbd5e1;
@@ -444,8 +446,14 @@ app.get('/', (_req, res) => {
       cursor: pointer;
       user-select: none;
     }
-    .wb-dummy-qr:hover {
+    .wb-dummy-qr:hover,
+    .wb-sim-qr-bar .qr--button:hover {
       background: #2c303a;
+    }
+    .wb-sim-qr-bar .qr--button.is-pure-on {
+      border-color: var(--hm-accent);
+      background: var(--hm-accent-soft);
+      color: var(--hm-accent);
     }
     @media (max-width: 960px) {
       .wb-shell:not(.is-mobile) {

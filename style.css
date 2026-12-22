@@ -5773,49 +5773,19 @@ body.hm-pure-mode easter_egg {
   display: none !important;
 }
 
-/* 酒馆快速回复栏（#qr--bar）与兜底条内的「纯净模式」一键按钮 */
-#huimeng-qr-fallback-bar.hm-qr-fallback-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  width: 100%;
-  padding: 2px 0 4px;
-  box-sizing: border-box;
-}
-
+/* 预览台或无 QuickReplyApi 环境下的 #qr--bar 内降级按钮（真实酒馆由原生 QuickReplyApi 渲染，自动继承酒馆主题胶囊样式） */
 #huimeng-qr-pure-btn.hm-qr-pure-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-height: 26px;
-  padding: 2px 9px;
-  margin: 0;
-  border-radius: 6px;
-  border: 1px solid var(--SmartThemeBorderColor, var(--hm-border-strong));
-  background: var(--SmartThemeBlurTintColor, var(--hm-surface-alt));
-  color: var(--SmartThemeBodyColor, var(--hm-text-soft));
-  font-size: 12px;
-  font-weight: 500;
-  font-family: var(--hm-font);
-  line-height: 1.25;
+  gap: 5px;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
   white-space: nowrap;
-  flex-shrink: 0;
-  box-sizing: border-box;
-  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-#huimeng-qr-pure-btn.hm-qr-pure-btn:hover {
-  border-color: var(--hm-accent-border);
-  color: var(--SmartThemeBodyColor, var(--hm-text));
 }
 
 #huimeng-qr-pure-btn.hm-qr-pure-btn.is-pure-on {
-  background: var(--hm-accent-soft);
   border-color: var(--hm-accent);
   color: var(--hm-accent);
   font-weight: 600;

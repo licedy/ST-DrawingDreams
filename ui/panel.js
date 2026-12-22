@@ -1759,8 +1759,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
         ${renderToggleHtml({
           id: 'hm-g-pureQr',
-          title: '在快速回复栏显示「纯净模式」入口',
-          desc: '在酒馆输入框上方的快速回复栏常驻「纯净模式」一键按钮，看文时无需进面板即可随时屏蔽/恢复（亦支持斜杠命令 /绘梦纯净）',
+          title: '在快速回复中启用「纯净模式」按钮',
+          desc: '自动注册为酒馆原生快速回复集「绘梦」（随快速回复抽屉一起收起/展开、继承酒馆主题样式，也可在酒馆「扩展 → 快速回复」中自由排序或收进子菜单；亦支持命令 /绘梦纯净）',
           checked: g.showPureModeQr !== false,
         })}
         ${renderToggleHtml({
