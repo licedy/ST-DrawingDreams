@@ -1284,6 +1284,9 @@ export async function importConfigJson(jsonText) {
     isPlainObject(parsed.data);
   const payload = isWrappedBundle ? parsed.data : parsed;
   if (!isPlainObject(payload) || (!payload.general && !payload.novelai && !payload.styles)) {
+    if (isPlainObject(parsed?.entries)) {
+      throw new Error('这是酒馆世界书文件，请在酒馆顶栏「世界书 → 导入」中导入');
+    }
     throw new Error('这份文件不是有效的绘梦配置备份');
   }
 

@@ -218,15 +218,19 @@ app.get('/api/download-worldbook', (_req, res) => {
     return res.status(404).type('text/plain').send('worldbook json not found');
   }
   const buf = fs.readFileSync(wbPath);
-  const utf8Name = encodeURIComponent('[喵喵]文生图2.4-绘梦变量适配版.json');
-  res.setHeader('Content-Type', 'application/octet-stream');
+  const utf8Name = encodeURIComponent('绘梦文生图世界书2.5.json');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Disposition', `attachment; filename="huimeng-worldbook-2.4.json"; filename*=UTF-8''${utf8Name}`);
+  res.setHeader('Content-Disposition', `attachment; filename="huimeng-worldbook-2.5.json"; filename*=UTF-8''${utf8Name}`);
   res.setHeader('Content-Length', buf.length);
   return res.send(buf);
 });
 
 app.get('/', (_req, res) => {
+  const wbPath = path.join(ROOT_DIR, 'public', 'assets', 'huimeng-worldbook-2.4.json');
+  const embeddedWbRaw = fs.existsSync(wbPath) ? fs.readFileSync(wbPath, 'utf8') : '';
+  const safeEmbeddedWb = embeddedWbRaw.replace(/<\//g, '<\\/');
   const page = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -424,8 +428,8 @@ app.get('/', (_req, res) => {
         <button type="button" class="wb-mode-btn" data-theme="light">浅白酒馆</button>
         <button type="button" class="wb-mode-btn" data-theme="glass-pink">透明玻璃粉</button>
       </div>
-      <a class="wb-btn" href="/api/download-huimeng" download="ST-DrawingDreams.zip" style="display:inline-flex;align-items:center;text-decoration:none;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</a>
-      <a class="wb-btn" href="/api/download-worldbook" download="huimeng-worldbook-2.4.json" style="display:inline-flex;align-items:center;text-decoration:none;background:#2f6f5e;border-color:#2f6f5e;color:#fff;font-weight:600;">下载世界书 (.json)</a>
+      <button type="button" class="wb-btn" id="wb-dl-plugin" style="display:inline-flex;align-items:center;background:#e06c4e;border-color:#e06c4e;color:#fff;font-weight:600;">下载插件包</button>
+      <button type="button" class="wb-btn" id="wb-dl-worldbook" style="display:inline-flex;align-items:center;background:#2f6f5e;border-color:#2f6f5e;color:#fff;font-weight:600;">下载世界书 2.5 (.json)</button>
     </div>
   </header>
 
@@ -454,6 +458,7 @@ app.get('/', (_req, res) => {
     </div>
   </div>
 
+  <script id="wb-embedded-worldbook" type="application/json">${safeEmbeddedWb}</script>
   <script>
     window.__HUIMENG_MANUAL_BOOT__ = true;
   </script>
@@ -510,6 +515,59 @@ app.get('/', (_req, res) => {
               : '已切换暗黑酒馆主题'
         );
       });
+    });
+
+    function triggerBlobDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+    }
+
+    document.getElementById('wb-dl-worldbook').addEventListener('click', async () => {
+      try {
+        let rawJson = (document.getElementById('wb-embedded-worldbook')?.textContent || '').trim();
+        if (!rawJson) {
+          const resp = await fetch('/api/download-worldbook?t=' + Date.now(), {
+            cache: 'no-store',
+            credentials: 'same-origin',
+          });
+          rawJson = await resp.text();
+        }
+        const parsed = JSON.parse(rawJson);
+        if (!parsed || typeof parsed.entries !== 'object') {
+          throw new Error('世界书 JSON 结构校验未通过');
+        }
+        const cleanBytes = JSON.stringify(parsed);
+        const blob = new Blob([cleanBytes], { type: 'application/json;charset=utf-8' });
+        triggerBlobDownload(blob, '绘梦文生图世界书2.5.json');
+        api.showToast('世界书 2.5 纯净 JSON 已生成下载（共 ' + Object.keys(parsed.entries).length + ' 条目）', 'success');
+      } catch (err) {
+        api.showToast('下载世界书失败：' + (err?.message || err), 'error');
+      }
+    });
+
+    document.getElementById('wb-dl-plugin').addEventListener('click', async () => {
+      try {
+        const resp = await fetch('/api/download-huimeng?t=' + Date.now(), {
+          cache: 'no-store',
+          credentials: 'same-origin',
+        });
+        const ab = await resp.arrayBuffer();
+        const u8 = new Uint8Array(ab);
+        if (u8.length < 4 || u8[0] !== 0x50 || u8[1] !== 0x4b) {
+          throw new Error('下载被浏览器 Cookie 安全策略拦截，请刷新页面后重试');
+        }
+        const blob = new Blob([ab], { type: 'application/zip' });
+        triggerBlobDownload(blob, 'ST-DrawingDreams.zip');
+        api.showToast('绘梦插件包 (.zip) 已开始下载', 'success');
+      } catch (err) {
+        api.showToast('下载插件包失败：' + (err?.message || err), 'error');
+      }
     });
 
     document.getElementById('wb-btn-rescan').addEventListener('click', async () => {

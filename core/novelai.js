@@ -16,7 +16,7 @@ import {
 } from './config.js';
 import { extractImageBase64FromResponse } from './zip.js';
 import { saveImageToCache, normalizeTagForKey } from './storage.js';
-import { expandCharacterPrompts, parseMultiCharacterPrompt } from './characters.js';
+import { expandCharacterPrompts, parseMultiCharacterPrompt, parseParenthesizedCharacterBlocks } from './characters.js';
 import { applyPromptTriggers } from './triggers.js';
 import {
   resolveVibePayloadForModel,
@@ -167,7 +167,7 @@ export function extractAndStripPromptSize(text) {
   if (typeof text !== 'string') {
     return { text: '', width: null, height: null, matched: false };
   }
-  const sizeRegex = /,?\s*(\d{2,4})\s*[xX×]\s*(\d{2,4})(?=[;\s,]|$)/;
+  const sizeRegex = /,?\s*[\(\[]?\s*(\d{3,4})\s*[xX×*]\s*(\d{3,4})\s*[\)\]]?(?=[.;\s,]|$)/;
   const match = text.match(sizeRegex);
   if (match) {
     const w = Math.min(2048, Math.max(64, Math.round(parseInt(match[1], 10) / 64) * 64));
@@ -175,13 +175,14 @@ export function extractAndStripPromptSize(text) {
     const cleaned = text
       .replace(sizeRegex, '')
       .replace(/\bsize\s*:\s*;?\s*/gi, '')
-      .replace(/^\s*[,;]+\s*/, '')
+      .replace(/,\s*,+/g, ', ')
+      .replace(/^[\s,;]+|[\s,;]+$/g, '')
       .trim();
     return { text: cleaned, width: w, height: h, matched: true };
   }
 
   // 兼容简洁关键词：横图/landscape -> 1216x832, 竖图/portrait -> 832x1216, 方图/square -> 1024x1024
-  const orientRegex = /(?:^|[,;\s])(?:size\s*:\s*)?(landscape|portrait|square|横图|竖图|方图)(?=[,;\s]|$)/i;
+  const orientRegex = /(?:^|[,;\s\(\[])(?:size\s*:\s*)?(landscape|portrait|square|横图|竖图|方图)[\)\]]?(?=[.,;\s]|$)/i;
   const oMatch = text.match(orientRegex);
   if (oMatch) {
     const k = oMatch[1].toLowerCase();
@@ -194,7 +195,11 @@ export function extractAndStripPromptSize(text) {
       '方图': [1024, 1024],
     };
     const [w, h] = map[k] || [832, 1216];
-    const cleaned = text.replace(orientRegex, '').replace(/^[,\s;]+|[,\s;]+$/g, '').trim();
+    const cleaned = text
+      .replace(orientRegex, '')
+      .replace(/,\s*,+/g, ', ')
+      .replace(/^[,\s;]+|[,\s;]+$/g, '')
+      .trim();
     return { text: cleaned, width: w, height: h, matched: true };
   }
 
@@ -380,8 +385,14 @@ export function buildNovelAIRequest(
   const aqt = getAqtForModel(baseModel, profile.aqtEnabled);
   const ucp = getUcpForModel(baseModel, profile.ucpPreset);
 
-  const isMultiChar = !isV3 && cleanText.includes('Scene Composition');
-  let basePromptCore = cleanText;
+  const hasExplicitSceneComp = !isV3 && cleanText.includes('Scene Composition');
+  const parenMc = !hasExplicitSceneComp
+    ? parseParenthesizedCharacterBlocks(cleanText, profile.aiDefaultCoords)
+    : { matched: false, baseScene: cleanText, chars: [], cleanedFlatPrompt: cleanText };
+  const isParenMultiChar = !isV3 && parenMc.matched && parenMc.chars.length >= 2;
+  const isMultiChar = hasExplicitSceneComp || isParenMultiChar;
+
+  let basePromptCore = parenMc.matched && !isParenMultiChar ? parenMc.cleanedFlatPrompt : cleanText;
   let parsedChars = [];
   const matchedCharacters = [];
   const characterNegatives = [];
@@ -406,7 +417,9 @@ export function buildNovelAIRequest(
   };
 
   if (isMultiChar) {
-    const mc = parseMultiCharacterPrompt(cleanText, profile.aiDefaultCoords);
+    const mc = hasExplicitSceneComp
+      ? parseMultiCharacterPrompt(cleanText, profile.aiDefaultCoords)
+      : { baseScene: parenMc.baseScene, chars: parenMc.chars };
     const sceneCharRes = expandCharacterPrompts(mc.baseScene, { messageText: '', cfg });
     basePromptCore = sceneCharRes.prompt;
     collectCharMeta(sceneCharRes);
@@ -418,16 +431,18 @@ export function buildNovelAIRequest(
       const charRes = expandCharacterPrompts(c.prompt, { messageText: '', cfg });
       collectCharMeta(charRes);
       const mergedUc = joinParts([c.uc, ...(charRes.characterNegatives || [])]);
+      const cleanedCharPrompt = applyWordReplacements(charRes.prompt, cfg.styles.replacements)
+        .replace(/\b1boy\b/gi, 'boy')
+        .replace(/\b1girl\b/gi, 'girl')
+        .replace(/^(girl|boy|woman|man|female|male|other)\s*,\s*\1\b/i, '$1');
       return {
         ...c,
-        prompt: applyWordReplacements(charRes.prompt, cfg.styles.replacements)
-          .replace(/\b1boy\b/gi, 'boy')
-          .replace(/\b1girl\b/gi, 'girl'),
+        prompt: cleanedCharPrompt,
         uc: mergedUc,
       };
     });
   } else {
-    const charRes = expandCharacterPrompts(cleanText, { messageText, cfg });
+    const charRes = expandCharacterPrompts(basePromptCore, { messageText, cfg });
     basePromptCore = charRes.prompt;
     collectCharMeta(charRes);
     for (const neg of charRes.characterNegatives || []) {
@@ -624,6 +639,12 @@ export function buildNovelAIRequest(
   }
 
   const notes = [];
+  if (isMultiChar && parsedChars.length > 0) {
+    notes.push(`分角色隔离：${parsedChars.length}人`);
+  }
+  if (cfg.general.aiAutoResolution && sizeInfo.matched) {
+    notes.push(`自主画幅：${cleanedParameters.width}×${cleanedParameters.height}`);
+  }
   if (matchedCharacters.length > 0) {
     notes.push(`角色：${matchedCharacters.map((c) => (c.outfit ? `${c.name}(${c.outfit})` : c.name)).join('、')}`);
   }
@@ -631,10 +652,16 @@ export function buildNovelAIRequest(
     notes.push(`触发器：${trigRes.matchedRules.join('；')}`);
   }
 
+  const displayFinalPrompt =
+    isMultiChar && parsedChars.length > 0
+      ? [finalPrompt, ...parsedChars.map((c, idx) => `[角色${idx + 1}] ${c.prompt}`)].join(' | ')
+      : finalPrompt;
+
   return {
     actualModel,
     baseModel,
     finalPrompt,
+    displayFinalPrompt,
     negativePrompt,
     width: cleanedParameters.width,
     height: cleanedParameters.height,
@@ -952,7 +979,7 @@ export function generateImageWithNovelAI(
           vibeCount,
           vibeNames,
           charRefCount,
-          resolvedPrompt: req.finalPrompt,
+          resolvedPrompt: req.displayFinalPrompt || req.finalPrompt,
           negativePrompt: req.negativePrompt,
           rawTag: storageKeyTag,
           editedTag: promptOverride !== null ? effectiveSource : undefined,
@@ -966,7 +993,7 @@ export function generateImageWithNovelAI(
         durationSec,
         styleName: req.styleIsRandom ? `${req.styleName}（随机）` : req.styleName,
         rawTag: effectiveSource,
-        finalPrompt: req.finalPrompt,
+        finalPrompt: req.displayFinalPrompt || req.finalPrompt,
         negativePrompt: req.negativePrompt,
         notes: runtimeNotes.join(' | '),
       });

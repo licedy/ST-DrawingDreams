@@ -608,6 +608,141 @@ export function parseMultiCharacterPrompt(promptText, useAiDefaultCoords = true)
   return { baseScene, chars };
 }
 
+function normalizeCharacterBlockHead(rawFirstSeg) {
+  const seg = String(rawFirstSeg || '').trim();
+  if (!seg) return { isCharHead: false, normalizedHead: '' };
+
+  const unwrapped = seg
+    .replace(/^[+-]?[0-9.]+\s*::\s*/, '')
+    .replace(/\s*::$/, '')
+    .replace(/\s*:\s*[+-]?[0-9.]+$/, '')
+    .trim();
+
+  // 1) girlA / boyA / 1girl / 1boy / womanB / man1 等角色占位头 -> 还原为 NAI V4 原生主语词
+  const roleMatch = unwrapped.match(/^(?:1)?(girl|boy|woman|man|female|male|other)[a-z0-9_-]*$/i);
+  if (roleMatch) {
+    const baseRole = roleMatch[1].toLowerCase();
+    return { isCharHead: true, normalizedHead: baseRole };
+  }
+
+  // 2) 著名 ACGN 角色头，如 1.2::Yuki Makoto(Persona3):: 或 Yuki Makoto (Persona 3):1.2
+  if (/\([^()]+\)/.test(unwrapped) && (/::/.test(seg) || /:\s*[0-9.]+$/.test(seg))) {
+    return { isCharHead: true, normalizedHead: seg };
+  }
+
+  return { isCharHead: false, normalizedHead: seg };
+}
+
+/**
+ * 解析世界书括号分角色语法：(1.2::girlA::, $角色A|...$, 服装, 动作), (1.2::boyA::, $角色B|...$, 服装, 动作)
+ * - 采用平衡括号扫描，完美兼容内部含作品出处的嵌套括号如 (1.2::Yuki Makoto(Persona3)::, ...)
+ * - 多角色（>=2 人）时在 NAI V4 / V4.5 / V5 下自动拆入原生 char_captions 独立注意力通道，彻底杜绝配饰串色与姿势粘连
+ * - 单角色或 NAI V3 下自动剥离无效的伪标签 girlA/boyA 与外层冗余圆括号
+ */
+export function parseParenthesizedCharacterBlocks(promptText, useAiDefaultCoords = true) {
+  if (!promptText || typeof promptText !== 'string') {
+    return { matched: false, baseScene: promptText || '', chars: [], cleanedFlatPrompt: promptText || '' };
+  }
+
+  const spans = [];
+  let depth = 0;
+  let startIdx = -1;
+  let inDollar = false;
+
+  for (let i = 0; i < promptText.length; i++) {
+    const ch = promptText[i];
+    if (ch === '$') {
+      inDollar = !inDollar;
+      continue;
+    }
+    if (inDollar) continue;
+    if (ch === '(') {
+      if (depth === 0) startIdx = i;
+      depth++;
+    } else if (ch === ')' && depth > 0) {
+      depth--;
+      if (depth === 0 && startIdx >= 0) {
+        spans.push({ start: startIdx, end: i + 1, inner: promptText.slice(startIdx + 1, i) });
+        startIdx = -1;
+      }
+    }
+  }
+
+  if (spans.length === 0) {
+    return { matched: false, baseScene: promptText, chars: [], cleanedFlatPrompt: promptText };
+  }
+
+  const charBlocks = [];
+  for (const sp of spans) {
+    const inner = sp.inner.trim();
+    if (!inner) continue;
+    const commaIdx = inner.indexOf(',');
+    const firstSeg = (commaIdx >= 0 ? inner.slice(0, commaIdx) : inner).trim();
+    const restSeg = commaIdx >= 0 ? inner.slice(commaIdx + 1).trim() : '';
+    const headInfo = normalizeCharacterBlockHead(firstSeg);
+    const hasDollarVar = /\$[^$\n]+\$/.test(inner);
+
+    if ((headInfo.isCharHead && (commaIdx >= 0 || /\([^()]+\)/.test(firstSeg))) || (hasDollarVar && commaIdx >= 0)) {
+      const normalizedInner = headInfo.isCharHead
+        ? [headInfo.normalizedHead, restSeg].filter(Boolean).join(', ')
+        : inner;
+      charBlocks.push({
+        start: sp.start,
+        end: sp.end,
+        normalizedInner: normalizedInner.replace(/,\s*,+/g, ', ').replace(/^[\s,]+|[\s,]+$/g, '').trim(),
+        restOnly: restSeg.replace(/,\s*,+/g, ', ').replace(/^[\s,]+|[\s,]+$/g, '').trim(),
+        isGenericRoleHead: /^(girl|boy|woman|man|female|male|other)$/i.test(headInfo.normalizedHead),
+      });
+    }
+  }
+
+  if (charBlocks.length === 0) {
+    return { matched: false, baseScene: promptText, chars: [], cleanedFlatPrompt: promptText };
+  }
+
+  // 构建剔除角色括号后的纯场景 baseScene，以及供单人/V3 使用的清洗平铺串 cleanedFlatPrompt
+  let baseScene = '';
+  let flatOut = '';
+  let cursor = 0;
+  const hasGlobalPersonCount = /\b[1-6](?:girl|boy|woman|man)s?\b/i.test(promptText);
+
+  for (const blk of charBlocks) {
+    const before = promptText.slice(cursor, blk.start);
+    baseScene += before;
+    flatOut += before;
+    // 单人平铺时若顶层已有 1girl/1boy，不再重复塞入冗余 girl/boy 头，彻底去掉伪标签 girlA/boyA
+    const flatReplacement =
+      charBlocks.length === 1 && hasGlobalPersonCount && blk.isGenericRoleHead && blk.restOnly
+        ? blk.restOnly
+        : blk.normalizedInner;
+    flatOut += flatReplacement;
+    cursor = blk.end;
+  }
+  baseScene += promptText.slice(cursor);
+  flatOut += promptText.slice(cursor);
+
+  const tidyCommas = (s) =>
+    s
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\s*,\s*,+\s*/g, ', ')
+      .replace(/^[\s,;]+|[\s,;]+$/g, '')
+      .trim();
+
+  const chars = charBlocks.map((blk, idx) => ({
+    id: idx + 1,
+    prompt: blk.normalizedInner,
+    uc: '',
+    center: useAiDefaultCoords ? { x: 0.5, y: 0.5 } : { x: 0.5, y: 0.5 },
+  }));
+
+  return {
+    matched: true,
+    baseScene: tidyCommas(baseScene),
+    chars,
+    cleanedFlatPrompt: tidyCommas(flatOut),
+  };
+}
+
 /**
  * 从旧版 st-chatu8 导入角色预设（兼容常见旧版字段结构，只读不破坏旧版）
  */
