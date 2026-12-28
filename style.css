@@ -484,6 +484,7 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
   padding: 18px 20px 56px;
   -webkit-overflow-scrolling: touch;
 }
@@ -2053,6 +2054,7 @@
 .hm-modal-body {
   padding: 14px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   display: flex;
   flex-direction: column;
   gap: 12px;

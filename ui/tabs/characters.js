@@ -21,9 +21,10 @@ import {
   buildInlinePromptRulesCopy,
   importLegacyCharacters,
 } from '../../core/characters.js';
-import { saveConfigImage, getConfigImage, deleteConfigImage } from '../../core/references.js';
+import { saveConfigImage, getConfigImage, peekConfigImageSync, deleteConfigImage } from '../../core/references.js';
 import { renderHelpBtn } from '../helpTip.js';
 import { bindCollapsibleSections } from '../collapsible.js';
+import { preserveScrollOnRender } from '../dropdownMemory.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -58,6 +59,10 @@ function readFileAsDataUrl(file) {
 let expandedCharId = null;
 
 export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) {
+  const scrollKey = containerEl?.dataset?.hmActiveTab === 'characters' ? 'panel_tab:characters' : '';
+  return preserveScrollOnRender(
+    containerEl,
+    () => {
   const cfg = getConfig();
   const cCfg = cfg.characters;
   const items = Array.isArray(cCfg.items) ? cCfg.items : [];
@@ -250,9 +255,14 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
     const card = document.createElement('div');
     card.className = 'hm-char-card';
 
+    const syncAvatarUrl = char.refImageId ? peekConfigImageSync(char.refImageId) : null;
+    const avatarInnerHtml = syncAvatarUrl
+      ? `<img src="${escapeHtml(syncAvatarUrl)}" alt="${escapeHtml(char.name)}" />`
+      : escapeHtml((char.name || '角').slice(0, 1));
+
     card.innerHTML = `
       <div class="hm-char-head" data-toggle-char="${escapeHtml(char.id)}">
-        <div class="hm-char-avatar" data-avatar-box="${escapeHtml(char.id)}">${escapeHtml((char.name || '角').slice(0, 1))}</div>
+        <div class="hm-char-avatar" data-avatar-box="${escapeHtml(char.id)}">${avatarInnerHtml}</div>
         <div class="hm-char-info">
           <div class="hm-char-name">${escapeHtml(char.name)}${charDirty ? `<span class="hm-draft-mark">未保存</span>` : ''}</div>
           <div class="hm-char-sub">${activeOutfit ? `锁定服装：${escapeHtml(activeOutfit.name)}` : '不锁服装（仅换外貌/发型）'} · $${escapeHtml(char.name)}$${char.aliases ? `（${escapeHtml(char.aliases)}）` : ''}</div>
@@ -358,8 +368,8 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
 
     listEl.appendChild(card);
 
-    // 异步加载角色头像缩略图
-    if (char.refImageId) {
+    // 异步加载尚未命中内存缓存的角色头像缩略图
+    if (char.refImageId && !syncAvatarUrl) {
       getConfigImage(char.refImageId)
         .then((url) => {
           const box = card.querySelector(`[data-avatar-box="${safeCssEsc(char.id)}"]`);
@@ -565,4 +575,7 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       showToast(`已删除角色「${char.name}」`);
     });
   });
+    },
+    scrollKey
+  );
 }

@@ -31,7 +31,7 @@ import { generateTestPreviewWithNovelAI } from '../core/novelai.js';
 import { getAssistantProvider, getActiveAssistantModel } from '../core/assistant.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { shieldOverlayElement } from './overlayShield.js';
-import { enhanceSelectDropdowns, bindScrollableMemory, closeActiveDropdown } from './dropdownMemory.js';
+import { enhanceSelectDropdowns, bindScrollableMemory, closeActiveDropdown, preserveScrollOnRender } from './dropdownMemory.js';
 
 const DEFAULT_TEST_PROMPT = '1girl, long silver hair, blue eyes, white collared shirt, holding an open book, sitting by sunlit cafe window, upper body, gentle smile';
 const BATCH_COUNT_OPTIONS = [1, 2, 3, 4];
@@ -341,6 +341,7 @@ export function openPresetAuditModal({
   onAppliedToDraft = null,
   onSwitchStyle = null,
   onDataChanged = null,
+  onClose = null,
 } = {}) {
   const existing = document.getElementById('huimeng-preset-audit-modal');
   if (existing) existing.remove();
@@ -416,12 +417,25 @@ export function openPresetAuditModal({
   const followUpMap = new Map(); // compareKey -> { open, input, attachImages, loading, regenTargetIdx, error, history: [] }
   const revisionUndoMap = new Map(); // compareKey -> [{ fixedPrompt, fixedPromptEnd, negativePrompt }]
 
+  let cachedAuditReport = null;
+  let auditReportDirty = true;
+  const markAuditReportDirty = () => {
+    auditReportDirty = true;
+  };
+
   const cancelAllRunningBatches = () => {
     for (const slot of testImgCache.values()) {
       if (slot && slot.running) {
         slot.cancelRequested = true;
       }
     }
+  };
+
+  const closeAuditModal = () => {
+    cancelAllRunningBatches();
+    closeActiveDropdown();
+    modal.remove();
+    onClose?.();
   };
 
   const getTagZh = (rawToken) => {
@@ -731,6 +745,7 @@ export function openPresetAuditModal({
       curCfg.styles.activePresetId = Object.keys(curCfg.styles.presets)[0] || '默认';
     }
     saveConfig('styles', true);
+    markAuditReportDirty();
     onDataChanged?.();
     return true;
   };
@@ -1151,6 +1166,22 @@ export function openPresetAuditModal({
     saveConfig('styles', false);
   };
 
+  modal.innerHTML = `
+    <div class="hm-modal-card hm-modal-card-audit" role="dialog" aria-modal="true" aria-label="画风预设体检与诊断">
+      <div class="hm-modal-head">
+        <h3 class="hm-modal-title">画风预设体检与诊断</h3>
+        <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
+      </div>
+      <div class="hm-audit-tabs" id="hm-pa-tabs-bar"></div>
+      <div class="hm-modal-body" id="hm-pa-modal-body" data-hm-scroll-key="preset_audit:${activeTab}"></div>
+      <div class="hm-modal-foot">
+        <button type="button" class="hm-btn hm-btn-primary" data-act="close">关闭</button>
+      </div>
+    </div>
+  `;
+  const tabsBarEl = modal.querySelector('#hm-pa-tabs-bar');
+  const bodyEl = modal.querySelector('#hm-pa-modal-body');
+
   const renderInner = () => {
     const curCfg = getConfig();
     const presets = curCfg.styles?.presets || {};
@@ -1159,7 +1190,11 @@ export function openPresetAuditModal({
       selectedAiStyle = allNames[0];
     }
 
-    const report = auditAllStylePresets(curCfg);
+    if (auditReportDirty || !cachedAuditReport) {
+      cachedAuditReport = auditAllStylePresets(curCfg);
+      auditReportDirty = false;
+    }
+    const report = cachedAuditReport;
     const providerLabel = getProviderLabel(getAssistantProvider(curCfg));
     const activeModel = getActiveAssistantModel(curCfg) || '未选择模型';
 
@@ -1317,7 +1352,7 @@ export function openPresetAuditModal({
       </div>
     `;
 
-    const scanBodyHtml = (() => {
+    const buildScanBodyHtml = () => {
       const visibleSimPairs = report.similarPairs.filter((pair) => {
         const k = makeSimPairKey(pair.a, pair.b);
         return !dismissedSimKeys.has(k);
@@ -1579,10 +1614,10 @@ export function openPresetAuditModal({
       }
 
       return `${statsHtml}${toolbarHtml}${blocks.join('')}`;
-    })();
+    };
 
     // 标签页 2「整理助手」：独立全库整理顾问页
-    const organizeBodyHtml = (() => {
+    const buildOrganizeBodyHtml = () => {
       return `
         <div class="hm-notice" style="margin-bottom:10px;">
           当前模型：<strong>${escapeHtml(providerLabel)}</strong> · <code>${escapeHtml(activeModel)}</code>（自动结合全库 ${report.totalCount} 套画风摘要与体检结果回答）。
@@ -1645,10 +1680,10 @@ export function openPresetAuditModal({
           }
         </div>
       `;
-    })();
+    };
 
     // 标签页 3「预设诊断」：单套画风常驻提示词展示 + 翻译 + 手动微调 + 实时试画多组对比 + AI 诊断 + 带图追问
-    const diagnoseBodyHtml = (() => {
+    const buildDiagnoseBodyHtml = () => {
       const targetPreset = presets[selectedAiStyle] || {};
       const draft = getOrInitDiagnoseDraft(selectedAiStyle, targetPreset);
       const aiReport = aiSingleResultMap.get(selectedAiStyle) || null;
@@ -1872,10 +1907,10 @@ export function openPresetAuditModal({
           </div>
         </div>
       `;
-    })();
+    };
 
     // 标签页 4「当前对比」：独立专注对比工作台（仅展示当前进入的这一组，不显示其他对比组）
-    const compareBodyHtml = (() => {
+    const buildCompareBodyHtml = () => {
       if (!activeCompare) {
         return `<div class="hm-notice">当前没有正在进行的对比，请先在「快速体检」中选择任意相似对或问题预设点击进入对比。</div>`;
       }
@@ -2110,16 +2145,16 @@ export function openPresetAuditModal({
           </div>
         </div>
       `;
-    })();
+    };
 
     const activeBodyHtml =
       activeTab === 'scan'
-        ? scanBodyHtml
+        ? buildScanBodyHtml()
         : activeTab === 'organize'
-          ? organizeBodyHtml
+          ? buildOrganizeBodyHtml()
           : activeTab === 'compare'
-            ? compareBodyHtml
-            : diagnoseBodyHtml;
+            ? buildCompareBodyHtml()
+            : buildDiagnoseBodyHtml();
 
     const compareTabTitle = activeCompare
       ? activeCompare.type === 'sim'
@@ -2127,33 +2162,37 @@ export function openPresetAuditModal({
         : activeCompare.styleName
       : '';
 
-    modal.innerHTML = `
-      <div class="hm-modal-card hm-modal-card-audit" role="dialog" aria-modal="true" aria-label="画风预设体检与诊断">
-        <div class="hm-modal-head">
-          <h3 class="hm-modal-title">画风预设体检与诊断</h3>
-          <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
-        </div>
-        <div class="hm-audit-tabs">
-          <button type="button" class="hm-audit-tab${activeTab === 'scan' ? ' is-active' : ''}" data-atab="scan">快速体检</button>
-          <button type="button" class="hm-audit-tab${activeTab === 'organize' ? ' is-active' : ''}" data-atab="organize">整理助手</button>
-          <button type="button" class="hm-audit-tab${activeTab === 'diagnose' ? ' is-active' : ''}" data-atab="diagnose">预设诊断</button>
-          ${
-            activeCompare
-              ? `<div class="hm-audit-tab-compare-wrap${activeTab === 'compare' ? ' is-active' : ''}" title="${escapeHtml(compareTabTitle)}">
-                   <button type="button" class="hm-audit-tab-compare-btn" data-atab="compare">当前对比</button>
-                   <button type="button" class="hm-audit-tab-compare-x hm-compare-close" title="结束当前对比" aria-label="结束当前对比">×</button>
-                 </div>`
-              : ''
-          }
-        </div>
-        <div class="hm-modal-body" data-hm-scroll-key="preset_audit:${activeTab}">
-          ${activeBodyHtml}
-        </div>
-        <div class="hm-modal-foot">
-          <button type="button" class="hm-btn hm-btn-primary" data-act="close">关闭</button>
-        </div>
-      </div>
-    `;
+    if (tabsBarEl) {
+      tabsBarEl.innerHTML = `
+        <button type="button" class="hm-audit-tab${activeTab === 'scan' ? ' is-active' : ''}" data-atab="scan">快速体检</button>
+        <button type="button" class="hm-audit-tab${activeTab === 'organize' ? ' is-active' : ''}" data-atab="organize">整理助手</button>
+        <button type="button" class="hm-audit-tab${activeTab === 'diagnose' ? ' is-active' : ''}" data-atab="diagnose">预设诊断</button>
+        ${
+          activeCompare
+            ? `<div class="hm-audit-tab-compare-wrap${activeTab === 'compare' ? ' is-active' : ''}" title="${escapeHtml(compareTabTitle)}">
+                 <button type="button" class="hm-audit-tab-compare-btn" data-atab="compare">当前对比</button>
+                 <button type="button" class="hm-audit-tab-compare-x hm-compare-close" title="结束当前对比" aria-label="结束当前对比">×</button>
+               </div>`
+            : ''
+        }
+      `;
+    }
+
+    const nextScrollKey = `preset_audit:${activeTab}`;
+    if (bodyEl) {
+      const prevScrollKey = bodyEl.dataset.hmScrollKey || '';
+      if (prevScrollKey && prevScrollKey !== nextScrollKey) {
+        bodyEl.innerHTML = '';
+      }
+      bodyEl.dataset.hmScrollKey = nextScrollKey;
+      preserveScrollOnRender(
+        bodyEl,
+        () => {
+          bodyEl.innerHTML = activeBodyHtml;
+        },
+        nextScrollKey
+      );
+    }
 
     // ---------- 顶部测试词 3 模式工作台、组数、防限流间隔与种子事件 ----------
     modal.querySelectorAll('.hm-pa-mode-btn').forEach((btn) => {
@@ -2944,6 +2983,7 @@ export function openPresetAuditModal({
         simEditDrafts.delete(sName);
         issueEditDrafts.delete(sName);
         diagnoseDraftMap.delete(sName);
+        markAuditReportDirty();
         onDataChanged?.();
         renderInner();
         showToast(`已保存画风「${sName}」的修改`, 'success');
@@ -3098,6 +3138,7 @@ export function openPresetAuditModal({
           activeCompare = null;
           if (activeTab === 'compare') activeTab = 'scan';
         }
+        markAuditReportDirty();
         onDataChanged?.();
         renderInner();
         const scopeTxt = scope === 'pos_only' ? '（仅正面）' : scope === 'neg_only' ? '（仅负面）' : '';
@@ -3123,6 +3164,7 @@ export function openPresetAuditModal({
         fixedCount++;
       }
       if (fixedCount > 0) {
+        markAuditReportDirty();
         onDataChanged?.();
         renderInner();
         showToast(`已完成 ${fixedCount} 套画风的本地格式与权重清洗并保存`, 'success');
@@ -3242,6 +3284,7 @@ export function openPresetAuditModal({
           activeCompare = { type: 'issue', styleName: res.name, key: `issue::${res.name}` };
         }
         selectedAiStyle = res.name;
+        markAuditReportDirty();
         if (typeof onDataChanged === 'function') onDataChanged();
         showToast(`画风已改名为「${res.name}」`, 'success');
       }
@@ -3461,6 +3504,7 @@ export function openPresetAuditModal({
         negativePrompt: String(p.negativePrompt || ''),
         source: 'orig',
       });
+      markAuditReportDirty();
       onDataChanged?.();
       renderInner();
       const scopeTxt = scope === 'pos_only' ? '（仅正面）' : scope === 'neg_only' ? '（仅负面）' : '';
@@ -3944,9 +3988,7 @@ export function openPresetAuditModal({
 
   modal.addEventListener('click', (e) => {
     if (e.target === modal || e.target.closest('[data-act="close"]')) {
-      cancelAllRunningBatches();
-      closeActiveDropdown();
-      modal.remove();
+      closeAuditModal();
     }
   });
 

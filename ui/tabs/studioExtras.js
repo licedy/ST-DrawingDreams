@@ -32,6 +32,7 @@ import {
   exportVibeItemAsFile,
   importLegacyVibes,
   resolveVibeItemThumbnail,
+  peekVibeItemThumbnailSync,
   hydrateVibeGroupMetadata,
   ensureVibeStore,
   resolveGroupVibeEntries,
@@ -45,6 +46,7 @@ import {
 } from '../../core/references.js';
 import { renderHelpBtn } from '../helpTip.js';
 import { bindCollapsibleSections } from '../collapsible.js';
+import { preserveScrollOnRender } from '../dropdownMemory.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -132,9 +134,20 @@ function markFilePickerOpening() {
   filePickerOpenUntil = Date.now() + 60000;
 }
 
-export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMutated = null } = {}) {
+export function renderStudioExtras(
+  containerEl,
+  { showToast = () => {}, onVibeMutated = null, skipBindCollapsible = false } = {}
+) {
   const renderToken = ++vibeRenderToken;
-  const rerender = () => renderStudioExtras(containerEl, { showToast, onVibeMutated });
+  const rerender = () => {
+    const hostScroll = containerEl.closest?.('.hm-content') || null;
+    const scrollKey = hostScroll?.dataset?.hmActiveTab ? `panel_tab:${hostScroll.dataset.hmActiveTab}` : '';
+    preserveScrollOnRender(
+      hostScroll,
+      () => renderStudioExtras(containerEl, { showToast, onVibeMutated, skipBindCollapsible: false }),
+      scrollKey
+    );
+  };
   const notifyVibeMutated = () => {
     if (typeof onVibeMutated === 'function') {
       onVibeMutated();
@@ -142,6 +155,13 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     if (containerEl.isConnected && renderToken === vibeRenderToken) {
       rerender();
     }
+  };
+  const renderVibeThumbBoxAttrAndInner = (item, fallbackLabel = 'Vibe', extraAttrs = '') => {
+    const syncUrl = peekVibeItemThumbnailSync(item);
+    if (syncUrl) {
+      return `data-vibe-thumb-id="${escapeHtml(item.id)}" data-thumb-loaded="1"${extraAttrs}><img src="${escapeHtml(syncUrl)}" alt="Vibe 预览" /`;
+    }
+    return `data-vibe-thumb-id="${escapeHtml(item.id)}"${extraAttrs}>${fallbackLabel}`;
   };
   const cfg = getConfig();
   const trigCfg = cfg.triggers || (cfg.triggers = { enabled: false, rules: [] });
@@ -263,7 +283,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
       </div>
 
       <div class="hm-ref-card" style="margin-top:8px;" data-single-vibe-id="${escapeHtml(chosen.id)}">
-        <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(chosen.id)}">Vibe</div>
+        <div class="hm-ref-thumb" ${renderVibeThumbBoxAttrAndInner(chosen, 'Vibe')}></div>
         <div class="hm-ref-body">
           <div class="hm-rule-line" style="justify-content:space-between;gap:6px;">
             <span style="font-weight:600;color:var(--hm-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(chosen.name || '画风滤镜')}</span>
@@ -400,7 +420,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
                     const modelText = avail.map(formatVibeEncodingKeyLabel).filter(Boolean).join('/') || '未编码';
                     return `
                     <button type="button" class="hm-vg-pick-item${inGroup ? ' is-picked' : ''}" data-pick-id="${escapeHtml(f.id)}">
-                      <span class="hm-vg-pick-thumb" data-vibe-thumb-id="${escapeHtml(f.id)}">V</span>
+                      <span class="hm-vg-pick-thumb" ${renderVibeThumbBoxAttrAndInner(f, 'V')}></span>
                       <span class="hm-vg-pick-meta">
                         <span class="hm-vg-pick-name">${escapeHtml(f.name || '画风滤镜')}</span>
                         <span class="hm-vg-pick-sub">${escapeHtml(modelText)}</span>
@@ -444,7 +464,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
 
                 return `
                 <div class="hm-ref-card${isEnabled ? '' : ' is-disabled'}" data-gitem-id="${escapeHtml(entry.id)}">
-                  <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(entry.id)}">Vibe</div>
+                  <div class="hm-ref-thumb" ${renderVibeThumbBoxAttrAndInner(entry, 'Vibe')}></div>
                   <div class="hm-ref-body">
                     <div class="hm-rule-line" style="justify-content:space-between;gap:6px;">
                       <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
@@ -516,7 +536,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
 
                 return `
                 <div class="hm-ref-card" data-lib-id="${escapeHtml(f.id)}">
-                  <div class="hm-ref-thumb" data-vibe-thumb-id="${escapeHtml(f.id)}" title="点下方「换图」可自定义预览图">Vibe</div>
+                  <div class="hm-ref-thumb" ${renderVibeThumbBoxAttrAndInner(f, 'Vibe', ' title="点下方「换图」可自定义预览图"')}></div>
                   <div class="hm-ref-body">
                     <div class="hm-rule-line" style="justify-content:space-between;gap:6px;">
                       <span style="font-weight:600;color:var(--hm-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;">${escapeHtml(f.name || `滤镜 ${i + 1}`)}</span>
@@ -754,16 +774,20 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     </section>
   `;
 
-  // ---------- 异步加载所有缩略图 & 校验编码元数据 ----------
+  // ---------- 异步加载尚未命中内存缓存的缩略图 & 校验编码元数据 ----------
   const libById = new Map(library.map((f) => [f.id, f]));
   containerEl.querySelectorAll('[data-vibe-thumb-id]').forEach((box) => {
+    if (box.dataset.thumbLoaded === '1') return;
     const id = box.dataset.vibeThumbId;
     const item = libById.get(id);
     if (!item) return;
     resolveVibeItemThumbnail(item)
       .then((url) => {
         if (renderToken !== vibeRenderToken) return;
-        if (url) box.innerHTML = `<img src="${escapeHtml(url)}" alt="Vibe 预览" />`;
+        if (url) {
+          box.dataset.thumbLoaded = '1';
+          box.innerHTML = `<img src="${escapeHtml(url)}" alt="Vibe 预览" />`;
+        }
       })
       .catch(() => {});
   });
@@ -1503,5 +1527,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     });
   }
 
-  bindCollapsibleSections(containerEl);
+  if (!skipBindCollapsible) {
+    bindCollapsibleSections(containerEl);
+  }
 }

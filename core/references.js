@@ -53,6 +53,8 @@ function isLegacyHuimengConfigPath(p) {
 const MAX_CONFIG_IMAGE_RUNTIME_CACHE = 300;
 const configImageRuntimeCache = new Map();
 const vibeTextRuntimeCache = new Map();
+const vibeMetaSummaryCache = new Map();
+const vibeExtractedPreviewCache = new Map();
 
 function getRuntimeConfigImage(id) {
   if (!id || !configImageRuntimeCache.has(id)) return null;
@@ -60,6 +62,10 @@ function getRuntimeConfigImage(id) {
   configImageRuntimeCache.delete(id);
   configImageRuntimeCache.set(id, val);
   return val;
+}
+
+export function peekConfigImageSync(id) {
+  return getRuntimeConfigImage(id);
 }
 
 function putRuntimeConfigImage(id, dataUrl) {
@@ -611,7 +617,7 @@ export async function getConfigImage(id, { autoMigrate = true } = {}) {
   const registry = syncedEntry?.path ? null : await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
   const hmEntry = (syncedEntry?.path ? syncedEntry : null) || registry?.[id];
   if (hmEntry && hmEntry.path) {
-    const bytes = await fetchServerBytes(hmEntry.path, { bustCache: true });
+    const bytes = await fetchServerBytes(hmEntry.path, { bustCache: false });
     if (bytes && bytes.byteLength > 0) {
       const mime = detectImageMimeFromBytes(bytes, hmEntry.mimeType || 'image/png');
       const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
@@ -628,7 +634,7 @@ export async function getConfigImage(id, { autoMigrate = true } = {}) {
   // 2) 兼容读取旧版 st-chatu8 酒馆服务端配置存储
   const serverEntry = getLegacyServerConfigStorage()[id];
   if (serverEntry && serverEntry.path) {
-    const bytes = await fetchServerBytes(serverEntry.path, { bustCache: true });
+    const bytes = await fetchServerBytes(serverEntry.path, { bustCache: false });
     if (bytes && bytes.byteLength > 0) {
       const mime = detectImageMimeFromBytes(bytes, serverEntry.mimeType || 'image/png');
       const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
@@ -708,6 +714,8 @@ export async function saveConfigText(text, existingId = '') {
     recordSyncedAssetPath(id, entryMeta);
     await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry);
     vibeTextRuntimeCache.set(id, str);
+    vibeMetaSummaryCache.delete(id);
+    vibeExtractedPreviewCache.delete(id);
     return id;
   } catch (srvErr) {
     try {
@@ -724,6 +732,8 @@ export async function saveConfigText(text, existingId = '') {
         tx.onerror = () => reject(tx.error);
       });
       vibeTextRuntimeCache.set(id, str);
+      vibeMetaSummaryCache.delete(id);
+      vibeExtractedPreviewCache.delete(id);
       return id;
     } catch {
       throw srvErr;
@@ -813,6 +823,8 @@ export async function getConfigText(id, { autoMigrate = true } = {}) {
 export async function deleteConfigImage(id) {
   if (!id) return;
   vibeTextRuntimeCache.delete(id);
+  vibeMetaSummaryCache.delete(id);
+  vibeExtractedPreviewCache.delete(id);
   configImageRuntimeCache.delete(id);
 
   try {
@@ -1072,8 +1084,34 @@ export function extractVibePreviewDataUrl(vibeObj) {
   return null;
 }
 
+export function peekVibeItemThumbnailSync(vibeItem) {
+  if (!vibeItem) return null;
+  if (vibeItem.previewImageId) {
+    const customUrl = getRuntimeConfigImage(vibeItem.previewImageId);
+    if (customUrl) return customUrl;
+  }
+  if (typeof vibeItem._pendingThumbDataUrl === 'string' && vibeItem._pendingThumbDataUrl.startsWith('data:image/')) {
+    return vibeItem._pendingThumbDataUrl;
+  }
+  if (typeof vibeItem.thumbnail === 'string' && vibeItem.thumbnail.startsWith('data:image/')) {
+    return vibeItem.thumbnail;
+  }
+  if (vibeItem.imageId) {
+    const imgUrl = getRuntimeConfigImage(vibeItem.imageId);
+    if (imgUrl) return imgUrl;
+  }
+  const textId = vibeItem.vibeDataId || (vibeItem.encodings ? Object.values(vibeItem.encodings)[0] : '');
+  if (textId && vibeExtractedPreviewCache.has(textId)) {
+    return vibeExtractedPreviewCache.get(textId) || null;
+  }
+  return null;
+}
+
 export async function resolveVibeItemThumbnail(vibeItem) {
   if (!vibeItem) return null;
+  const syncHit = peekVibeItemThumbnailSync(vibeItem);
+  if (syncHit) return syncHit;
+
   if (vibeItem.previewImageId) {
     const customUrl = await getConfigImage(vibeItem.previewImageId).catch(() => null);
     if (customUrl) return customUrl;
@@ -1090,11 +1128,17 @@ export async function resolveVibeItemThumbnail(vibeItem) {
   }
   const textId = vibeItem.vibeDataId || (vibeItem.encodings ? Object.values(vibeItem.encodings)[0] : '');
   if (textId) {
+    if (vibeExtractedPreviewCache.has(textId)) {
+      return vibeExtractedPreviewCache.get(textId) || null;
+    }
     const raw = await getConfigText(textId).catch(() => null);
     const list = parseVibeFileContent(raw);
     if (list[0]) {
-      const preview = extractVibePreviewDataUrl(list[0]);
+      const preview = extractVibePreviewDataUrl(list[0]) || '';
+      vibeExtractedPreviewCache.set(textId, preview);
       if (preview) return preview;
+    } else if (raw !== null) {
+      vibeExtractedPreviewCache.set(textId, '');
     }
   }
   return null;
@@ -1556,32 +1600,50 @@ export async function hydrateVibeGroupMetadata(vibeList) {
       statusById.set(item.id, { readable: Boolean(item.imageId), availableModels: [], hasData: false });
       continue;
     }
-    const raw = await getConfigText(textId).catch(() => null);
-    const parsed = parseVibeFileContent(raw)[0];
-    if (!parsed) {
-      statusById.set(item.id, { readable: false, availableModels: [], hasData: false });
-      continue;
+
+    let summary = vibeMetaSummaryCache.get(textId);
+    if (!summary) {
+      const raw = await getConfigText(textId).catch(() => null);
+      const parsed = parseVibeFileContent(raw)[0];
+      if (!parsed) {
+        statusById.set(item.id, { readable: false, availableModels: [], hasData: false });
+        continue;
+      }
+      const realModels = listAvailableVibeEncodingKeys(parsed);
+      const preview = extractVibePreviewDataUrl(parsed) || '';
+      if (!vibeExtractedPreviewCache.has(textId)) {
+        vibeExtractedPreviewCache.set(textId, preview);
+      }
+      summary = {
+        readable: true,
+        availableModels: realModels,
+        hasData: true,
+        hasEmbeddedImage: Boolean(parsed.image),
+        parsedName: parsed.name ? String(parsed.name).trim().slice(0, 28) : '',
+      };
+      vibeMetaSummaryCache.set(textId, summary);
     }
-    const realModels = listAvailableVibeEncodingKeys(parsed);
+
+    const realModels = summary.availableModels;
     const prevKeyStr = (item.availableModels || []).join(',');
     const nextKeyStr = realModels.join(',');
     if (realModels.length > 0 && prevKeyStr !== nextKeyStr) {
-      item.availableModels = realModels;
+      item.availableModels = [...realModels];
       if (!item.encodings || typeof item.encodings !== 'object') item.encodings = {};
       for (const mk of realModels) {
         item.encodings[mk] = textId;
       }
       changed = true;
     }
-    if ((!item.name || /^.+ #\d+$/.test(item.name) || item.name === '旧版 Vibe') && parsed.name) {
-      item.name = String(parsed.name).trim().slice(0, 28);
+    if ((!item.name || /^.+ #\d+$/.test(item.name) || item.name === '旧版 Vibe') && summary.parsedName) {
+      item.name = summary.parsedName;
       changed = true;
     }
     statusById.set(item.id, {
-      readable: true,
+      readable: summary.readable,
       availableModels: realModels,
-      hasData: true,
-      hasEmbeddedImage: Boolean(parsed.image),
+      hasData: summary.hasData,
+      hasEmbeddedImage: summary.hasEmbeddedImage,
     });
   }
 

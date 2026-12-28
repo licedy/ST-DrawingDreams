@@ -1222,28 +1222,36 @@ export async function getMergedImagesByMd5(md5Key) {
   };
 }
 
+export function peekImageDataUrlSync(imageEntry, preferThumbnail = false) {
+  if (!imageEntry) return null;
+  if (typeof imageEntry._directSrc === 'string' && imageEntry._directSrc) {
+    return imageEntry._directSrc;
+  }
+  if (imageEntry.source === 'server' || imageEntry.source === 'legacy-server') {
+    const targetPath = preferThumbnail && imageEntry.thumbnail_path ? imageEntry.thumbnail_path : imageEntry.path;
+    return targetPath ? normalizeServerUrl(targetPath) : null;
+  }
+  const lookupId = preferThumbnail && imageEntry.thumbnail_uuid ? imageEntry.thumbnail_uuid : imageEntry.uuid;
+  if (!lookupId || !canUseBlobUrl()) return null;
+  const cachedUrl = getCachedBlobUrl(lookupId);
+  if (cachedUrl) return cachedUrl;
+  if (preferThumbnail && imageEntry.uuid && lookupId !== imageEntry.uuid) {
+    const fullCached = getCachedBlobUrl(imageEntry.uuid);
+    if (fullCached) return fullCached;
+  }
+  return null;
+}
+
 export async function resolveImageDataUrl(imageEntry, preferThumbnail = false) {
   if (!imageEntry) return null;
 
-  if (imageEntry.source === 'server' || imageEntry.source === 'legacy-server') {
-    const targetPath = preferThumbnail && imageEntry.thumbnail_path ? imageEntry.thumbnail_path : imageEntry.path;
-    if (!targetPath) return null;
-    return normalizeServerUrl(targetPath);
-  }
+  const syncHit = peekImageDataUrlSync(imageEntry, preferThumbnail);
+  if (syncHit) return syncHit;
 
-  // IndexedDB 读取：优先命中零拷贝 Blob ObjectURL 内存缓存（0ms）
   const lookupId = preferThumbnail && imageEntry.thumbnail_uuid ? imageEntry.thumbnail_uuid : imageEntry.uuid;
   if (!lookupId) return null;
 
   const useBlob = canUseBlobUrl();
-  if (useBlob) {
-    const cachedUrl = getCachedBlobUrl(lookupId);
-    if (cachedUrl) return cachedUrl;
-    if (preferThumbnail && imageEntry.uuid && lookupId !== imageEntry.uuid) {
-      const fullCached = getCachedBlobUrl(imageEntry.uuid);
-      if (fullCached) return fullCached;
-    }
-  }
 
   const inflightKey = `${imageEntry.source || 'db'}:${lookupId}:${useBlob ? 'b' : 'd'}`;
   if (inflightUrlReads.has(inflightKey)) {

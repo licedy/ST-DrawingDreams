@@ -108,6 +108,44 @@ export function closeActiveDropdown() {
 }
 
 /**
+ * 在原地重绘可滚动容器（如 .hm-content / .hm-modal-body）时同步保持当前 scrollTop，
+ * 彻底杜绝 innerHTML 替换瞬间高度归零导致的整页上下跳变与 scrollTop=0 误写入
+ */
+export function preserveScrollOnRender(scrollEl, renderFn, scrollKey = '') {
+  if (!scrollEl || typeof renderFn !== 'function') {
+    return typeof renderFn === 'function' ? renderFn() : undefined;
+  }
+  const hasExistingDom = scrollEl.childElementCount > 0;
+  const targetTop = hasExistingDom
+    ? scrollEl.scrollTop
+    : scrollKey && hasRememberedScroll(scrollKey)
+      ? getRememberedScroll(scrollKey, 0)
+      : 0;
+
+  scrollEl.dataset.hmSuppressScroll = '1';
+  try {
+    const res = renderFn();
+    if (targetTop > 0) {
+      scrollEl.scrollTop = targetTop;
+    }
+    if (scrollKey) {
+      setRememberedScroll(scrollKey, scrollEl.scrollTop);
+    }
+    return res;
+  } finally {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (scrollEl.isConnected) {
+          delete scrollEl.dataset.hmSuppressScroll;
+        }
+      });
+    } else {
+      delete scrollEl.dataset.hmSuppressScroll;
+    }
+  }
+}
+
+/**
  * 为带 data-hm-scroll-key 的可滚动容器（如「+ 挑入滤镜」列表、世界书条目列表、画风预览整理弹窗等）
  * 自动恢复上次滚动位置并持续记忆后续滚动
  */
@@ -125,13 +163,8 @@ export function bindScrollableMemory(rootEl) {
 
     if (hasRememberedScroll(key)) {
       const targetTop = getRememberedScroll(key, 0);
-      el.scrollTop = targetTop;
-      if (typeof requestAnimationFrame === 'function') {
-        requestAnimationFrame(() => {
-          if (el.isConnected) {
-            el.scrollTop = targetTop;
-          }
-        });
+      if (Math.abs(el.scrollTop - targetTop) > 1) {
+        el.scrollTop = targetTop;
       }
     }
 
@@ -140,6 +173,7 @@ export function bindScrollableMemory(rootEl) {
     el.addEventListener(
       'scroll',
       () => {
+        if (el.dataset.hmSuppressScroll === '1') return;
         const curKey = el.dataset.hmScrollKey;
         if (curKey) {
           setRememberedScroll(curKey, el.scrollTop);

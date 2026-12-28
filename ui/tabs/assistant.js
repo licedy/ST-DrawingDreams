@@ -25,7 +25,7 @@ import {
 } from '../../core/cleaner.js';
 import { renderHelpBtn } from '../helpTip.js';
 import { bindCollapsibleSections } from '../collapsible.js';
-import { enhanceSelectDropdowns, bindScrollableMemory } from '../dropdownMemory.js';
+import { enhanceSelectDropdowns, bindScrollableMemory, preserveScrollOnRender } from '../dropdownMemory.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -74,6 +74,10 @@ function ensureCleanerLists(clCfg) {
 }
 
 export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
+  const scrollKey = containerEl?.dataset?.hmActiveTab === 'assistant' ? 'panel_tab:assistant' : '';
+  return preserveScrollOnRender(
+    containerEl,
+    () => {
   const cfg = getConfig();
   const aCfg = cfg.assistant;
   const wbCfg = normalizeWorldBooksConfig(cfg);
@@ -1187,4 +1191,7 @@ export function renderAssistantTab(containerEl, { showToast = () => {} } = {}) {
   });
 
   bindCollapsibleSections(containerEl);
+    },
+    scrollKey
+  );
 }

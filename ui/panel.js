@@ -52,6 +52,7 @@ import {
   listAllCachedImages,
   getStorageStats,
   resolveImageDataUrl,
+  peekImageDataUrlSync,
   pruneCacheOlderThanDays,
   formatBytes,
   loadLegacyStegoStorage,
@@ -64,7 +65,13 @@ import {
 } from '../core/storage.js';
 import { createZipBlob, base64ToUint8 } from '../core/zip.js';
 import { sanitizeImageToCleanPngBlob } from '../core/sanitizer.js';
-import { saveConfigImage, getConfigImage, deleteConfigImage, ensureVibeStore } from '../core/references.js';
+import {
+  saveConfigImage,
+  getConfigImage,
+  peekConfigImageSync,
+  deleteConfigImage,
+  ensureVibeStore,
+} from '../core/references.js';
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { openImageViewerModal } from './imageViewerModal.js';
@@ -78,6 +85,7 @@ import {
   hasRememberedScroll,
   getRememberedScroll,
   setRememberedScroll,
+  preserveScrollOnRender,
 } from './dropdownMemory.js';
 import { renderCharactersTab } from './tabs/characters.js';
 import { renderAssistantTab } from './tabs/assistant.js';
@@ -591,11 +599,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   contentEl.addEventListener(
     'scroll',
     () => {
-      if (suppressContentScrollRecord) return;
+      if (suppressContentScrollRecord || contentEl.dataset.hmSuppressScroll === '1') return;
       setRememberedScroll(`panel_tab:${activeTab}`, contentEl.scrollTop);
     },
     { passive: true }
   );
+
+  function runTabRenderPreservingScroll(tabId, renderFn) {
+    const scrollKey = contentEl.dataset.hmActiveTab === tabId ? `panel_tab:${tabId}` : '';
+    return preserveScrollOnRender(contentEl, renderFn, scrollKey);
+  }
 
   function openLightbox(payload = {}) {
     openImageViewerModal({
@@ -938,6 +951,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     let pendingUploadStyleName = '';
     let thumbObserver = null;
     let activeCardMenu = null;
+    let studioNeedsRefresh = false;
+    const markStudioDirty = () => {
+      studioNeedsRefresh = true;
+    };
 
     const COL_OPTIONS = [
       { value: 0, label: '自动' },
@@ -1006,6 +1023,52 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         });
     };
 
+    const initCols = Number(cfg.styles?.organizerCols) || 0;
+    modal.innerHTML = `
+      <div class="hm-modal-card hm-modal-card-wide" role="dialog" aria-modal="true" aria-label="整理全部画风预览图">
+        <div class="hm-modal-head">
+          <h3 class="hm-modal-title">
+            <span id="hm-so-title-count">整理全部画风预览图</span>
+            ${renderHelpBtn(
+              '这里可以按分组、收藏、状态与关键词快速浏览全部画风预设，并随时点亮星星收藏、给分组或画风改名。\n收藏是虚拟筛选，不影响画风原本所属的分组（例如某画风可同时属于「Q版」分组与「收藏」）。\n开启自动配图后，仅对尚无预览图的画风在首次出图时自动配一张封面（标“自动”），配好后不再自动覆盖；随时可点「换图」或「清除」。',
+              '画风预览整理说明'
+            )}
+          </h3>
+          <div class="hm-btn-group">
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-scan">体检</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-diagnose">诊断</button>
+            <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-organize">整理</button>
+            <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
+          </div>
+        </div>
+        <div class="hm-so-toolbar">
+          <div class="hm-so-toolbar-left">
+            <input type="text" class="hm-input hm-so-search" id="hm-so-search" value="" placeholder="搜索画风名称..." />
+            <div class="hm-so-filter-chips" id="hm-so-status"></div>
+          </div>
+          <div class="hm-so-cols-bar" id="hm-so-cols" title="切换每排显示的画风卡片数量">
+            <span class="hm-so-cols-lbl">每排</span>
+            ${COL_OPTIONS.map(
+              (opt) =>
+                `<button type="button" class="hm-so-col-btn${initCols === opt.value ? ' is-active' : ''}" data-cols="${opt.value}">${opt.label}</button>`
+            ).join('')}
+          </div>
+        </div>
+        <div class="hm-modal-body" id="hm-so-body" data-hm-scroll-key="style_organizer:${escapeHtml(modalGroupFilter)}"></div>
+        <input type="file" id="hm-so-file" accept="image/*" style="display:none;" />
+        <div class="hm-modal-foot">
+          <button type="button" class="hm-btn hm-btn-primary" data-act="close">完成</button>
+        </div>
+      </div>
+    `;
+
+    const titleCountEl = modal.querySelector('#hm-so-title-count');
+    const statusChipsEl = modal.querySelector('#hm-so-status');
+    const colsBarEl = modal.querySelector('#hm-so-cols');
+    const bodyEl = modal.querySelector('#hm-so-body');
+    const searchInput = modal.querySelector('#hm-so-search');
+    const fileInput = modal.querySelector('#hm-so-file');
+
     const renderModalInner = () => {
       cfg = getConfig();
       closeCardMenu();
@@ -1044,42 +1107,42 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       const autoCnt = groupNames.filter((n) => presets[n]?.previewImageId && presets[n]?.previewSource === 'auto').length;
       const manualCnt = groupNames.length - missingCnt - autoCnt;
 
-      modal.innerHTML = `
-        <div class="hm-modal-card hm-modal-card-wide" role="dialog" aria-modal="true" aria-label="整理全部画风预览图">
-          <div class="hm-modal-head">
-            <h3 class="hm-modal-title">
-              整理全部画风预览图（${names.length}/${allNames.length}）
-              ${renderHelpBtn(
-                '这里可以按分组、收藏、状态与关键词快速浏览全部画风预设，并随时点亮星星收藏、给分组或画风改名。\n收藏是虚拟筛选，不影响画风原本所属的分组（例如某画风可同时属于「Q版」分组与「收藏」）。\n开启自动配图后，仅对尚无预览图的画风在首次出图时自动配一张封面（标“自动”），配好后不再自动覆盖；随时可点「换图」或「清除」。',
-                '画风预览整理说明'
-              )}
-            </h3>
-            <div class="hm-btn-group">
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-scan">体检</button>
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-diagnose">诊断</button>
-              <button type="button" class="hm-btn hm-btn-sm" id="hm-so-open-organize">整理</button>
-              <button type="button" class="hm-icon-btn" data-act="close" title="关闭">✕</button>
-            </div>
-          </div>
-          <div class="hm-so-toolbar">
-            <div class="hm-so-toolbar-left">
-              <input type="text" class="hm-input hm-so-search" id="hm-so-search" value="${escapeHtml(searchKeyword)}" placeholder="搜索画风名称..." />
-              <div class="hm-so-filter-chips" id="hm-so-status">
-                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'all' ? ' is-active' : ''}" data-pf="all">全部(${groupNames.length})</button>
-                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'missing' ? ' is-active' : ''}" data-pf="missing">无预览(${missingCnt})</button>
-                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'auto' ? ' is-active' : ''}" data-pf="auto">自动配图(${autoCnt})</button>
-                <button type="button" class="hm-style-group-pill${prevStatusFilter === 'manual' ? ' is-active' : ''}" data-pf="manual">手动(${manualCnt})</button>
-              </div>
-            </div>
-            <div class="hm-so-cols-bar" id="hm-so-cols" title="切换每排显示的画风卡片数量">
-              <span class="hm-so-cols-lbl">每排</span>
-              ${COL_OPTIONS.map(
-                (opt) =>
-                  `<button type="button" class="hm-so-col-btn${savedCols === opt.value ? ' is-active' : ''}" data-cols="${opt.value}">${opt.label}</button>`
-              ).join('')}
-            </div>
-          </div>
-          <div class="hm-modal-body" id="hm-so-body" data-hm-scroll-key="style_organizer:${escapeHtml(modalGroupFilter)}">
+      if (titleCountEl) {
+        titleCountEl.textContent = `整理全部画风预览图（${names.length}/${allNames.length}）`;
+      }
+      if (statusChipsEl) {
+        statusChipsEl.innerHTML = `
+          <button type="button" class="hm-style-group-pill${prevStatusFilter === 'all' ? ' is-active' : ''}" data-pf="all">全部(${groupNames.length})</button>
+          <button type="button" class="hm-style-group-pill${prevStatusFilter === 'missing' ? ' is-active' : ''}" data-pf="missing">无预览(${missingCnt})</button>
+          <button type="button" class="hm-style-group-pill${prevStatusFilter === 'auto' ? ' is-active' : ''}" data-pf="auto">自动配图(${autoCnt})</button>
+          <button type="button" class="hm-style-group-pill${prevStatusFilter === 'manual' ? ' is-active' : ''}" data-pf="manual">手动(${manualCnt})</button>
+        `;
+        statusChipsEl.querySelectorAll('.hm-style-group-pill').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            prevStatusFilter = btn.dataset.pf || 'all';
+            renderModalInner();
+          });
+        });
+      }
+      if (colsBarEl) {
+        colsBarEl.querySelectorAll('.hm-so-col-btn').forEach((b) => {
+          b.classList.toggle('is-active', Number(b.dataset.cols) === savedCols);
+        });
+      }
+
+      const nextScrollKey = `style_organizer:${modalGroupFilter}`;
+      const prevScrollKey = bodyEl?.dataset?.hmScrollKey || '';
+      if (bodyEl && prevScrollKey && prevScrollKey !== nextScrollKey) {
+        bodyEl.innerHTML = '';
+      }
+      if (bodyEl) {
+        bodyEl.dataset.hmScrollKey = nextScrollKey;
+      }
+
+      preserveScrollOnRender(
+        bodyEl,
+        () => {
+          bodyEl.innerHTML = `
             <div class="hm-style-group-pills" id="hm-so-groups">
               <button type="button" class="hm-style-group-pill${modalGroupFilter === STYLE_ALL_GROUP ? ' is-active' : ''}" data-sg="${STYLE_ALL_GROUP}">全部分组（${allNames.length}）</button>
               <button type="button" class="hm-style-group-pill is-fav-pill${modalGroupFilter === STYLE_FAV_GROUP ? ' is-active' : ''}" data-sg="${STYLE_FAV_GROUP}">★ 收藏（${favNames.length}）</button>
@@ -1131,12 +1194,17 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                         const hasPrev = Boolean(p.previewImageId);
                         const isAuto = hasPrev && p.previewSource === 'auto';
                         const isRenamingCard = renamingCardName === name;
+                        const syncPrevUrl = hasPrev ? peekConfigImageSync(p.previewImageId) : null;
                         return `
                           <div class="hm-style-card${isActive ? ' is-active' : ''}" data-sname="${escapeHtml(name)}">
-                            <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}">
+                            <div class="hm-style-card-thumb" data-sprev="${escapeHtml(p.previewImageId || '')}"${syncPrevUrl ? ' data-loaded="1" style="cursor:zoom-in;"' : ''}>
                               ${isActive ? `<span class="hm-style-active-badge">使用中</span>` : ''}
                               ${isAuto ? `<span class="hm-style-auto-badge" title="首次出图自动配图，不会再被自动覆盖">自动</span>` : ''}
-                              <span>${hasPrev ? '加载中...' : '未设预览图'}</span>
+                              ${
+                                syncPrevUrl
+                                  ? `<img src="${escapeHtml(syncPrevUrl)}" alt="画风预览" loading="lazy" />`
+                                  : `<span>${hasPrev ? '加载中...' : '未设预览图'}</span>`
+                              }
                             </div>
                             <div class="hm-style-card-head">
                               <button type="button" class="hm-star-btn hm-star-btn-xs hm-so-fav${isFav ? ' is-fav' : ''}" title="${isFav ? '取消收藏' : '加入收藏'}" aria-label="${isFav ? '取消收藏' : '加入收藏'}">${renderStarSvg(isFav)}</button>
@@ -1170,80 +1238,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                       .join('')
               }
             </div>
-            <input type="file" id="hm-so-file" accept="image/*" style="display:none;" />
-          </div>
-          <div class="hm-modal-foot">
-            <button type="button" class="hm-btn hm-btn-primary" data-act="close">完成</button>
-          </div>
-        </div>
-      `;
+          `;
+        },
+        nextScrollKey
+      );
 
-      const fileInput = modal.querySelector('#hm-so-file');
-      const bodyEl = modal.querySelector('#hm-so-body');
-      const gridEl = modal.querySelector('#hm-so-grid');
-      const searchInput = modal.querySelector('#hm-so-search');
-
-      const openAuditFromOrganizer = (initialTab) => {
-        closeOrganizerModal();
-        openPresetAuditModal({
-          focusStyleName: cfg.styles.activePresetId,
-          initialTab,
-          showToast,
-          openLightbox,
-          onAppliedToDraft: () => {
-            if (activeTab === 'studio') renderStudioPage();
-          },
-          onSwitchStyle: () => {
-            if (activeTab === 'studio') renderStudioPage();
-          },
-          onDataChanged: () => {
-            if (activeTab === 'studio') renderStudioPage();
-          },
-        });
-      };
-
-      modal.querySelector('#hm-so-open-scan')?.addEventListener('click', () => openAuditFromOrganizer('scan'));
-      modal.querySelector('#hm-so-open-diagnose')?.addEventListener('click', () => openAuditFromOrganizer('diagnose'));
-      modal.querySelector('#hm-so-open-organize')?.addEventListener('click', () => openAuditFromOrganizer('organize'));
-
-      // 列数切换：直接原地改 CSS Grid 列数，零重绘零闪图！
-      modal.querySelectorAll('#hm-so-cols .hm-so-col-btn').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const colsVal = Number(btn.dataset.cols) || 0;
-          cfg.styles.organizerCols = colsVal;
-          saveConfig('styles', false);
-          applyGridCols(gridEl, colsVal);
-          modal.querySelectorAll('#hm-so-cols .hm-so-col-btn').forEach((b) => {
-            b.classList.toggle('is-active', Number(b.dataset.cols) === colsVal);
-          });
-        });
-      });
-
-      // 搜索过滤（轻量防抖，保留输入框焦点与光标）
-      let searchTimer = null;
-      searchInput?.addEventListener('input', (e) => {
-        searchKeyword = e.target.value;
-        const caret = e.target.selectionStart ?? searchKeyword.length;
-        clearTimeout(searchTimer);
-        searchTimer = setTimeout(() => {
-          renderModalInner();
-          const nextInput = modal.querySelector('#hm-so-search');
-          if (nextInput) {
-            nextInput.focus();
-            try { nextInput.setSelectionRange(caret, caret); } catch {}
-          }
-        }, 120);
-      });
-
-      // 预览状态筛选
-      modal.querySelectorAll('#hm-so-status .hm-style-group-pill').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          prevStatusFilter = btn.dataset.pf || 'all';
-          renderModalInner();
-        });
-      });
-
-      modal.querySelectorAll('#hm-so-groups .hm-style-group-pill').forEach((btn) => {
+      bodyEl.querySelectorAll('#hm-so-groups .hm-style-group-pill').forEach((btn) => {
         btn.addEventListener('click', () => {
           modalGroupFilter = btn.dataset.sg || STYLE_ALL_GROUP;
           if (modalGroupFilter !== STYLE_ALL_GROUP && modalGroupFilter !== STYLE_FAV_GROUP) {
@@ -1255,13 +1255,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
 
       // 整理器内直接建组 / 改分组名
-      modal.querySelector('#hm-so-new-group')?.addEventListener('click', () => {
+      bodyEl.querySelector('#hm-so-new-group')?.addEventListener('click', () => {
         modalGroupEditor = modalGroupEditor === 'new' ? '' : 'new';
         renamingCardName = '';
         renderModalInner();
-        modal.querySelector('#hm-so-group-input')?.focus();
+        bodyEl.querySelector('#hm-so-group-input')?.focus();
       });
-      modal.querySelector('#hm-so-ren-group')?.addEventListener('click', () => {
+      bodyEl.querySelector('#hm-so-ren-group')?.addEventListener('click', () => {
         if (modalGroupEditor === 'rename') {
           modalGroupEditor = '';
         } else {
@@ -1270,13 +1270,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
         renamingCardName = '';
         renderModalInner();
-        const inp = modal.querySelector('#hm-so-group-input');
+        const inp = bodyEl.querySelector('#hm-so-group-input');
         inp?.focus();
         inp?.select();
       });
-      modal.querySelector('#hm-so-group-target')?.addEventListener('change', (e) => {
+      bodyEl.querySelector('#hm-so-group-target')?.addEventListener('change', (e) => {
         modalRenameGroupTarget = e.target.value;
-        const inp = modal.querySelector('#hm-so-group-input');
+        const inp = bodyEl.querySelector('#hm-so-group-input');
         if (inp) {
           inp.value = modalRenameGroupTarget;
           inp.focus();
@@ -1284,7 +1284,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
       });
       const submitModalGroupEdit = () => {
-        const name = (modal.querySelector('#hm-so-group-input')?.value || '').trim().slice(0, 20);
+        const name = (bodyEl.querySelector('#hm-so-group-input')?.value || '').trim().slice(0, 20);
         if (modalGroupEditor === 'new') {
           if (!name || name === STYLE_ALL_GROUP || name === STYLE_FAV_GROUP || name === '全部分组' || name === '收藏') {
             return showToast('请输入有效的分组名称', 'error');
@@ -1295,29 +1295,29 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           modalRenameGroupTarget = name;
           modalGroupEditor = '';
           saveConfig('styles', true);
+          markStudioDirty();
           renderModalInner();
-          if (activeTab === 'studio') renderStudioPage();
           showToast(`已新建画风分组「${name}」`, 'success');
         } else if (modalGroupEditor === 'rename') {
           const oldName = isModalRealGroup
             ? modalGroupFilter
-            : modal.querySelector('#hm-so-group-target')?.value || modalRenameGroupTarget;
+            : bodyEl.querySelector('#hm-so-group-target')?.value || modalRenameGroupTarget;
           const res = renameStyleGroupInConfig(oldName, name, cfg);
           if (!res.ok) return showToast(res.error, 'error');
           if (modalGroupFilter === oldName) modalGroupFilter = res.name;
           modalRenameGroupTarget = res.name;
           modalGroupEditor = '';
+          markStudioDirty();
           renderModalInner();
-          if (activeTab === 'studio') renderStudioPage();
           if (!res.unchanged) showToast(`分组已改名为「${res.name}」`, 'success');
         }
       };
-      modal.querySelector('#hm-so-group-ok')?.addEventListener('click', submitModalGroupEdit);
-      modal.querySelector('#hm-so-group-cancel')?.addEventListener('click', () => {
+      bodyEl.querySelector('#hm-so-group-ok')?.addEventListener('click', submitModalGroupEdit);
+      bodyEl.querySelector('#hm-so-group-cancel')?.addEventListener('click', () => {
         modalGroupEditor = '';
         renderModalInner();
       });
-      modal.querySelector('#hm-so-group-input')?.addEventListener('keydown', (e) => {
+      bodyEl.querySelector('#hm-so-group-input')?.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
           submitModalGroupEdit();
@@ -1328,8 +1328,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
       });
 
-      // IntersectionObserver 缩略图视口懒加载（160+ 套预设秒开不卡顿）
-      const thumbBoxes = Array.from(modal.querySelectorAll('[data-sprev]')).filter((b) => b.dataset.sprev);
+      // IntersectionObserver 缩略图视口懒加载（已命中内存缓存的直接跳过异步，零闪图）
+      const thumbBoxes = Array.from(bodyEl.querySelectorAll('[data-sprev]')).filter(
+        (b) => b.dataset.sprev && b.dataset.loaded !== '1'
+      );
       if (typeof IntersectionObserver !== 'undefined' && bodyEl && thumbBoxes.length > 0) {
         thumbObserver = new IntersectionObserver(
           (entries) => {
@@ -1373,7 +1375,6 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         anchorBtn.classList.add('is-open');
         anchorBtn.setAttribute('aria-expanded', 'true');
 
-        // 智能视口定位：避免被卡片 overflow 裁切或超出 360px 窄屏边缘
         const rect = anchorBtn.getBoundingClientRect();
         const menuW = menuEl.offsetWidth || 96;
         const menuH = menuEl.offsetHeight || 136;
@@ -1437,7 +1438,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
                 ? CSS.escape(sName)
                 : String(sName).replace(/["\\]/g, '\\$&');
-            const inp = modal.querySelector(`.hm-style-card[data-sname="${safeName}"] .hm-so-ren-input`);
+            const inp = bodyEl.querySelector(`.hm-style-card[data-sname="${safeName}"] .hm-so-ren-input`);
             inp?.focus();
             inp?.select();
             return;
@@ -1460,8 +1461,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               syncPresetAssetFieldToBaseline('style', sName, 'previewImageId', '', cfg);
               syncPresetAssetFieldToBaseline('style', sName, 'previewSource', '', cfg);
               saveConfig('styles-preview', true);
+              markStudioDirty();
               renderModalInner();
-              if (activeTab === 'studio') renderStudioPage();
               showToast(`已清除「${sName}」的预览图`);
             }
             return;
@@ -1498,30 +1499,76 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             }
             if (renamingCardName === sName) renamingCardName = '';
             saveConfig('styles', true);
+            markStudioDirty();
             renderModalInner();
-            if (activeTab === 'studio') renderStudioPage();
             showToast(`已删除画风「${sName}」`);
           }
         });
       };
 
-      modal.querySelectorAll('.hm-style-card').forEach((card) => {
+      bodyEl.querySelectorAll('.hm-style-card').forEach((card) => {
         const sName = card.dataset.sname;
+        const thumbBox = card.querySelector('.hm-style-card-thumb');
+        if (thumbBox && thumbBox.dataset.loaded === '1') {
+          const imgEl = thumbBox.querySelector('img');
+          if (imgEl?.src) {
+            thumbBox.onclick = () => {
+              openLightbox({ src: imgEl.src, rawTag: sName });
+            };
+          }
+        }
+
         card.querySelector('.hm-so-fav')?.addEventListener('click', (e) => {
           e.stopPropagation();
           const nowFav = toggleStyleFavorite(sName, cfg);
-          renderModalInner();
-          if (activeTab === 'studio') renderStudioPage();
+          markStudioDirty();
+          if (modalGroupFilter === STYLE_FAV_GROUP) {
+            renderModalInner();
+          } else {
+            const favBtn = e.currentTarget;
+            favBtn.classList.toggle('is-fav', nowFav);
+            favBtn.title = nowFav ? '取消收藏' : '加入收藏';
+            favBtn.setAttribute('aria-label', nowFav ? '取消收藏' : '加入收藏');
+            favBtn.innerHTML = renderStarSvg(nowFav);
+            const favPill = bodyEl.querySelector('#hm-so-groups .is-fav-pill');
+            if (favPill) {
+              favPill.textContent = `★ 收藏（${getFavoriteStylePresetNames(cfg).length}）`;
+            }
+          }
           showToast(nowFav ? `已收藏画风「${sName}」` : `已取消收藏「${sName}」`, nowFav ? 'success' : 'info');
         });
-        card.querySelector('.hm-so-use')?.addEventListener('click', () => {
+
+        card.querySelector('.hm-so-use')?.addEventListener('click', (e) => {
           if (cfg.styles.activePresetId === sName) return;
           cfg.styles.activePresetId = sName;
           saveConfig('styles', true);
-          renderModalInner();
-          if (activeTab === 'studio') renderStudioPage();
+          markStudioDirty();
+          // 原地 0ms 切换当前卡片状态，零 DOM 重建零闪屏
+          bodyEl.querySelectorAll('.hm-style-card.is-active').forEach((prevCard) => {
+            prevCard.classList.remove('is-active');
+            prevCard.querySelector('.hm-style-active-badge')?.remove();
+            const prevUseBtn = prevCard.querySelector('.hm-so-use');
+            if (prevUseBtn) {
+              prevUseBtn.classList.remove('is-current');
+              prevUseBtn.disabled = false;
+              prevUseBtn.textContent = '使用';
+            }
+          });
+          card.classList.add('is-active');
+          const curThumb = card.querySelector('.hm-style-card-thumb');
+          if (curThumb && !curThumb.querySelector('.hm-style-active-badge')) {
+            const badge = document.createElement('span');
+            badge.className = 'hm-style-active-badge';
+            badge.textContent = '使用中';
+            curThumb.prepend(badge);
+          }
+          const curUseBtn = e.currentTarget;
+          curUseBtn.classList.add('is-current');
+          curUseBtn.disabled = true;
+          curUseBtn.textContent = '当前';
           showToast(`已切换画风为「${sName}」`, 'success');
         });
+
         card.querySelector('.hm-so-more')?.addEventListener('click', (e) => {
           e.stopPropagation();
           openCardMenu(e.currentTarget, sName);
@@ -1532,8 +1579,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           const res = renameStylePresetInConfig(sName, nextName, cfg);
           if (!res.ok) return showToast(res.error, 'error');
           renamingCardName = '';
+          markStudioDirty();
           renderModalInner();
-          if (activeTab === 'studio') renderStudioPage();
           if (!res.unchanged) showToast(`画风已改名为「${res.name}」`, 'success');
         };
         card.querySelector('.hm-so-ren-ok')?.addEventListener('click', submitCardRename);
@@ -1553,40 +1600,109 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         });
       });
 
-      fileInput.addEventListener('change', async (e) => {
-        const file = e.target.files?.[0];
-        const targetStyleName = pendingUploadStyleName;
-        if (!file || !targetStyleName) {
-          pendingUploadStyleName = '';
-          return;
-        }
-        const targetPreset = cfg.styles.presets[targetStyleName];
-        if (!targetPreset) {
-          pendingUploadStyleName = '';
-          return;
-        }
-        try {
-          const thumbUrl = await compressPreviewFile(file, 2048);
-          const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
-          targetPreset.previewImageId = id;
-          targetPreset.previewSource = 'manual';
-          syncPresetAssetFieldToBaseline('style', targetStyleName, 'previewImageId', id, cfg);
-          syncPresetAssetFieldToBaseline('style', targetStyleName, 'previewSource', 'manual', cfg);
-          pendingUploadStyleName = '';
-          saveConfig('styles-preview', true);
-          renderModalInner();
-          if (activeTab === 'studio') renderStudioPage();
-          showToast(`已更新「${targetStyleName}」的预览图`, 'success');
-        } catch (err) {
-          showToast(err?.message || '上传预览图失败', 'error');
-        } finally {
-          fileInput.value = '';
-          pendingUploadStyleName = '';
-        }
-      });
-
       bindScrollableMemory(modal);
     };
+
+    const closeOrganizerModal = ({ flushStudio = true } = {}) => {
+      pendingUploadStyleName = '';
+      try { unsubOrganizerCfg(); } catch {}
+      closeCardMenu();
+      disconnectThumbObserver();
+      closeActiveDropdown();
+      modal.remove();
+      if (flushStudio && studioNeedsRefresh && activeTab === 'studio') {
+        studioNeedsRefresh = false;
+        renderStudioPage();
+      }
+    };
+
+    const openAuditFromOrganizer = (initialTab) => {
+      let auditDirtied = studioNeedsRefresh;
+      studioNeedsRefresh = false;
+      closeOrganizerModal({ flushStudio: false });
+      openPresetAuditModal({
+        focusStyleName: cfg.styles.activePresetId,
+        initialTab,
+        showToast,
+        openLightbox,
+        onAppliedToDraft: () => {
+          auditDirtied = false;
+          if (activeTab === 'studio') renderStudioPage();
+        },
+        onSwitchStyle: () => {
+          auditDirtied = false;
+          if (activeTab === 'studio') renderStudioPage();
+        },
+        onDataChanged: () => {
+          auditDirtied = true;
+        },
+        onClose: () => {
+          if (auditDirtied && activeTab === 'studio') {
+            auditDirtied = false;
+            renderStudioPage();
+          }
+        },
+      });
+    };
+
+    modal.querySelector('#hm-so-open-scan')?.addEventListener('click', () => openAuditFromOrganizer('scan'));
+    modal.querySelector('#hm-so-open-diagnose')?.addEventListener('click', () => openAuditFromOrganizer('diagnose'));
+    modal.querySelector('#hm-so-open-organize')?.addEventListener('click', () => openAuditFromOrganizer('organize'));
+
+    // 列数切换：直接原地改 CSS Grid 列数，零重绘零闪图！
+    colsBarEl?.querySelectorAll('.hm-so-col-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const colsVal = Number(btn.dataset.cols) || 0;
+        cfg.styles.organizerCols = colsVal;
+        saveConfig('styles', false);
+        applyGridCols(bodyEl?.querySelector('#hm-so-grid'), colsVal);
+        colsBarEl.querySelectorAll('.hm-so-col-btn').forEach((b) => {
+          b.classList.toggle('is-active', Number(b.dataset.cols) === colsVal);
+        });
+      });
+    });
+
+    // 搜索过滤（输入框常驻不销毁，零焦点抖动）
+    let searchTimer = null;
+    searchInput?.addEventListener('input', (e) => {
+      searchKeyword = e.target.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        renderModalInner();
+      }, 110);
+    });
+
+    fileInput?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      const targetStyleName = pendingUploadStyleName;
+      if (!file || !targetStyleName) {
+        pendingUploadStyleName = '';
+        return;
+      }
+      const targetPreset = cfg.styles.presets[targetStyleName];
+      if (!targetPreset) {
+        pendingUploadStyleName = '';
+        return;
+      }
+      try {
+        const thumbUrl = await compressPreviewFile(file, 2048);
+        const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
+        targetPreset.previewImageId = id;
+        targetPreset.previewSource = 'manual';
+        syncPresetAssetFieldToBaseline('style', targetStyleName, 'previewImageId', id, cfg);
+        syncPresetAssetFieldToBaseline('style', targetStyleName, 'previewSource', 'manual', cfg);
+        pendingUploadStyleName = '';
+        saveConfig('styles-preview', true);
+        markStudioDirty();
+        renderModalInner();
+        showToast(`已更新「${targetStyleName}」的预览图`, 'success');
+      } catch (err) {
+        showToast(err?.message || '上传预览图失败', 'error');
+      } finally {
+        fileInput.value = '';
+        pendingUploadStyleName = '';
+      }
+    });
 
     const unsubOrganizerCfg = onConfigChange((_nextCfg, reason) => {
       if (!modal.isConnected) {
@@ -1604,15 +1720,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       }
     });
 
-    const closeOrganizerModal = () => {
-      pendingUploadStyleName = '';
-      try { unsubOrganizerCfg(); } catch {}
-      closeCardMenu();
-      disconnectThumbObserver();
-      closeActiveDropdown();
-      modal.remove();
-    };
-    modal._hmCleanup = closeOrganizerModal;
+    modal._hmCleanup = () => closeOrganizerModal({ flushStudio: false });
 
     modal.addEventListener('click', (e) => {
       if (e.target === modal || e.target.closest('[data-act="close"]')) {
@@ -1628,6 +1736,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   /* ==================== Page 1: 总控与出图 ==================== */
   function renderGeneralPage() {
+    return runTabRenderPreservingScroll('general', () => {
     const cfg = getConfig();
     const g = cfg.general;
 
@@ -2030,10 +2139,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
 
     bindCollapsibleSections(contentEl);
+    });
   }
 
   /* ==================== Page 2: 画室参数 ==================== */
   function renderStudioPage() {
+    return runTabRenderPreservingScroll('studio', () => {
     const cfg = getConfig();
     const profile = getActiveNaiProfile(cfg);
     const { groups: styleGroups, activeGroup: styleActiveGroup } = ensureStyleGroups(cfg);
@@ -2448,11 +2559,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
 
         <!-- 当前画风预览图与所属分组条 -->
+        ${(() => {
+          const syncStylePrevUrl = stylePreset.previewImageId ? peekConfigImageSync(stylePreset.previewImageId) : null;
+          const autoBadgeHtml =
+            stylePreset.previewImageId && stylePreset.previewSource === 'auto'
+              ? `<span class="hm-style-auto-badge" title="首次出图自动配图，不会再被自动覆盖">自动</span>`
+              : '';
+          const innerHtml = syncStylePrevUrl
+            ? `<img src="${escapeHtml(syncStylePrevUrl)}" alt="画风预览" />`
+            : `<span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>`;
+          return `
         <div class="hm-style-preview-row">
-          <div class="hm-style-preview-box${stylePreset.previewImageId ? ' has-img' : ''}" id="hm-style-preview-box">
-            ${stylePreset.previewImageId && stylePreset.previewSource === 'auto' ? `<span class="hm-style-auto-badge" title="首次出图自动配图，不会再被自动覆盖">自动</span>` : ''}
-            <span>${stylePreset.previewImageId ? '加载中' : '暂无预览'}</span>
-          </div>
+          <div class="hm-style-preview-box${stylePreset.previewImageId ? ' has-img' : ''}" id="hm-style-preview-box"${syncStylePrevUrl ? ' data-sync-loaded="1" style="cursor:zoom-in;"' : ''}>
+            ${autoBadgeHtml}
+            ${innerHtml}
+          </div>`;
+        })()}
           <div class="hm-style-preview-ops">
             <div class="hm-style-preview-name-row">
               <button type="button" class="hm-star-btn${stylePreset.favorite ? ' is-fav' : ''}" id="hm-s-fav-style" title="${stylePreset.favorite ? '已收藏（点击取消收藏，不影响原分组）' : '点击收藏该画风（不影响原分组）'}" aria-label="${stylePreset.favorite ? '取消收藏' : '加入收藏'}">${renderStarSvg(Boolean(stylePreset.favorite))}</button>
@@ -3011,34 +3133,57 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     const stylePrevBox = contentEl.querySelector('#hm-style-preview-box');
     if (stylePrevBox && stylePreset.previewImageId) {
-      const autoBadge = stylePreset.previewSource === 'auto' ? `<span class="hm-style-auto-badge" title="首次出图自动配图，不会再被自动覆盖">自动</span>` : '';
-      getConfigImage(stylePreset.previewImageId)
-        .then((url) => {
-          if (!stylePrevBox.isConnected) return;
-          if (url) {
-            stylePrevBox.innerHTML = `${autoBadge}<img src="${escapeHtml(url)}" alt="画风预览" />`;
-            stylePrevBox.style.cursor = 'zoom-in';
-            stylePrevBox.onclick = () => {
-              openLightbox({ src: url, rawTag: styleId });
-            };
-          } else {
-            stylePrevBox.innerHTML = `${autoBadge}<span>图已丢失</span>`;
-          }
-        })
-        .catch(() => {
-          if (stylePrevBox.isConnected) stylePrevBox.innerHTML = `${autoBadge}<span>读取失败</span>`;
-        });
+      const syncLoadedUrl =
+        stylePrevBox.dataset.syncLoaded === '1' ? peekConfigImageSync(stylePreset.previewImageId) : null;
+      if (syncLoadedUrl) {
+        stylePrevBox.onclick = () => {
+          openLightbox({ src: syncLoadedUrl, rawTag: styleId });
+        };
+      } else {
+        const autoBadge = stylePreset.previewSource === 'auto' ? `<span class="hm-style-auto-badge" title="首次出图自动配图，不会再被自动覆盖">自动</span>` : '';
+        getConfigImage(stylePreset.previewImageId)
+          .then((url) => {
+            if (!stylePrevBox.isConnected) return;
+            if (url) {
+              stylePrevBox.innerHTML = `${autoBadge}<img src="${escapeHtml(url)}" alt="画风预览" />`;
+              stylePrevBox.style.cursor = 'zoom-in';
+              stylePrevBox.onclick = () => {
+                openLightbox({ src: url, rawTag: styleId });
+              };
+            } else {
+              stylePrevBox.innerHTML = `${autoBadge}<span>图已丢失</span>`;
+            }
+          })
+          .catch(() => {
+            if (stylePrevBox.isConnected) stylePrevBox.innerHTML = `${autoBadge}<span>读取失败</span>`;
+          });
+      }
     }
 
     const openStyleAuditTab = (initialTab) => {
+      let studioAuditDirty = false;
       openPresetAuditModal({
         focusStyleName: styleId,
         initialTab,
         showToast,
         openLightbox,
-        onAppliedToDraft: () => renderStudioPage(),
-        onSwitchStyle: () => renderStudioPage(),
-        onDataChanged: () => renderStudioPage(),
+        onAppliedToDraft: () => {
+          studioAuditDirty = false;
+          renderStudioPage();
+        },
+        onSwitchStyle: () => {
+          studioAuditDirty = false;
+          renderStudioPage();
+        },
+        onDataChanged: () => {
+          studioAuditDirty = true;
+        },
+        onClose: () => {
+          if (studioAuditDirty && activeTab === 'studio') {
+            studioAuditDirty = false;
+            renderStudioPage();
+          }
+        },
       });
     };
 
@@ -3500,6 +3645,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     if (extrasBox) {
       renderStudioExtras(extrasBox, {
         showToast,
+        skipBindCollapsible: true,
         onVibeMutated: () => {
           if (activeTab === 'studio') renderStudioPage();
         },
@@ -3507,6 +3653,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     }
 
     bindCollapsibleSections(contentEl);
+    });
   }
 
   /* ==================== Page 3: 图库与缓存 ==================== */
@@ -3622,6 +3769,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   }
 
   function renderGalleryPageShell() {
+    return runTabRenderPreservingScroll('gallery', () => {
     const cfg = getConfig();
     const quickDelete = Boolean(cfg.storage?.quickDelete);
     const packClean = Boolean(cfg.storage?.packClean);
@@ -3849,11 +3997,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                 }
               </button>
             </div>
-            ${
-              selectedItems.length > deletableSelected.length
-                ? `<div class="hm-hint" style="margin-top:4px;">已选 ${selectedItems.length} 张，其中 ${selectedItems.length - deletableSelected.length} 张旧版服务端老图可打包下载但删除时自动跳过。</div>`
-                : ''
-            }
+            <div class="hm-hint" id="hm-gal-legacy-sel-hint" style="margin-top:4px;${selectedItems.length > deletableSelected.length ? '' : 'display:none;'}">已选 ${selectedItems.length} 张，其中 ${selectedItems.length - deletableSelected.length} 张旧版服务端老图可打包下载但删除时自动跳过。</div>
             ${
               !quickDelete && inlineMode === 'confirm-batch-delete'
                 ? `<div class="hm-inline-bar" id="hm-gal-batch-confirm-bar" style="margin-top:7px;">
@@ -4026,9 +4170,57 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       renderGalleryPageShell();
     });
 
+    const getLiveSelectedItems = () => galleryItems.filter((it) => selectedGalleryKeys.has(getGalleryItemKey(it)));
+    const getLiveDeletableSelected = () => getLiveSelectedItems().filter((it) => it.source !== 'legacy-server');
+
+    const syncGallerySelectionUiInPlace = () => {
+      if (inlineMode === 'confirm-batch-delete') {
+        inlineMode = null;
+        contentEl.querySelector('#hm-gal-batch-confirm-bar')?.remove();
+      }
+      const liveSel = getLiveSelectedItems();
+      const liveDel = liveSel.filter((it) => it.source !== 'legacy-server');
+      contentEl.querySelectorAll('#hm-gal-grid .hm-thumb-card[data-gkey]').forEach((cardEl) => {
+        const k = cardEl.dataset.gkey || '';
+        const sel = selectedGalleryKeys.has(k);
+        cardEl.classList.toggle('is-selected', sel);
+        const chk = cardEl.querySelector('.hm-thumb-check');
+        if (chk) {
+          chk.classList.toggle('is-checked', sel);
+          chk.textContent = sel ? '✓' : '';
+        }
+      });
+      const clearBtn = contentEl.querySelector('#hm-gal-select-clear');
+      if (clearBtn) clearBtn.textContent = `清空(${liveSel.length})`;
+      const zipBtn = contentEl.querySelector('#hm-gal-batch-zip');
+      if (zipBtn) {
+        zipBtn.disabled = liveSel.length === 0;
+        zipBtn.textContent = `打包下载 ZIP（${liveSel.length}）`;
+      }
+      const delBtn = contentEl.querySelector('#hm-gal-batch-del');
+      if (delBtn) {
+        delBtn.disabled = liveDel.length === 0 || galleryDeleting;
+        delBtn.textContent = galleryDeleting
+          ? '删除中...'
+          : quickDelete
+            ? `直接删除（${liveDel.length}）`
+            : `批量删除（${liveDel.length}）`;
+      }
+      const hintEl = contentEl.querySelector('#hm-gal-legacy-sel-hint');
+      if (hintEl) {
+        const skippedCnt = liveSel.length - liveDel.length;
+        if (skippedCnt > 0) {
+          hintEl.style.display = '';
+          hintEl.textContent = `已选 ${liveSel.length} 张，其中 ${skippedCnt} 张旧版服务端老图可打包下载但删除时自动跳过。`;
+        } else {
+          hintEl.style.display = 'none';
+        }
+      }
+    };
+
     contentEl.querySelector('#hm-gal-select-page')?.addEventListener('click', () => {
       pageSlice.forEach((it) => selectedGalleryKeys.add(getGalleryItemKey(it)));
-      renderGalleryPageShell();
+      syncGallerySelectionUiInPlace();
     });
 
     contentEl.querySelector('#hm-gal-invert-page')?.addEventListener('click', () => {
@@ -4037,22 +4229,21 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         if (selectedGalleryKeys.has(k)) selectedGalleryKeys.delete(k);
         else selectedGalleryKeys.add(k);
       });
-      renderGalleryPageShell();
+      syncGallerySelectionUiInPlace();
     });
 
     contentEl.querySelector('#hm-gal-select-all')?.addEventListener('click', () => {
       filteredItems.forEach((it) => selectedGalleryKeys.add(getGalleryItemKey(it)));
-      renderGalleryPageShell();
+      syncGallerySelectionUiInPlace();
     });
 
     contentEl.querySelector('#hm-gal-select-clear')?.addEventListener('click', () => {
       selectedGalleryKeys.clear();
-      if (inlineMode === 'confirm-batch-delete') inlineMode = null;
-      renderGalleryPageShell();
+      syncGallerySelectionUiInPlace();
     });
 
     contentEl.querySelector('#hm-gal-batch-zip')?.addEventListener('click', (e) => {
-      packAndDownloadSelected(selectedItems, {
+      packAndDownloadSelected(getLiveSelectedItems(), {
         cleanMetadata: Boolean(cfg.storage?.packClean),
         btnEl: e.currentTarget,
       });
@@ -4075,7 +4266,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     const executeBatchDelete = async () => {
       if (galleryDeleting) return;
-      const toDelete = [...deletableSelected];
+      const toDelete = [...getLiveDeletableSelected()];
       if (toDelete.length === 0) return;
       galleryDeleting = true;
       inlineMode = null;
@@ -4141,7 +4332,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     };
 
     contentEl.querySelector('#hm-gal-batch-del')?.addEventListener('click', () => {
-      if (deletableSelected.length === 0 || galleryDeleting) return;
+      const liveDel = getLiveDeletableSelected();
+      if (liveDel.length === 0 || galleryDeleting) return;
       if (quickDelete || inlineMode === 'confirm-batch-delete') {
         executeBatchDelete();
         return;
@@ -4184,8 +4376,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         const key = getGalleryItemKey(item);
         const isSelected = selectedGalleryKeys.has(key);
         const canQuickDel = quickDelete && !gallerySelectMode && item.source !== 'legacy-server';
+        const syncThumbSrc = peekImageDataUrlSync(item, true);
         const card = document.createElement('div');
         card.className = `hm-thumb-card${isSelected ? ' is-selected' : ''}`;
+        card.dataset.gkey = key;
         card.innerHTML = `
           <div class="hm-thumb-media">
             ${
@@ -4198,7 +4392,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                 ? `<button type="button" class="hm-thumb-qdel" title="直接删除（免确认）" aria-label="直接删除">×</button>`
                 : ''
             }
-            <span class="hm-thumb-loading" style="font-size:11px;color:var(--hm-text-muted);">加载中...</span>
+            ${
+              syncThumbSrc
+                ? `<img src="${escapeHtml(syncThumbSrc)}" alt="缓存缩略图" loading="lazy" referrerpolicy="no-referrer" />`
+                : `<span class="hm-thumb-loading" style="font-size:11px;color:var(--hm-text-muted);">加载中...</span>`
+            }
           </div>
           <div class="hm-thumb-meta">
             <span class="hm-thumb-prompt">${escapeHtml(
@@ -4211,22 +4409,24 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         `;
         gridEl.appendChild(card);
 
-        resolveImageDataUrl(item, true).then((thumbSrc) => {
-          const media = card.querySelector('.hm-thumb-media');
-          if (!media) return;
-          const loader = media.querySelector('.hm-thumb-loading');
-          if (thumbSrc) {
-            const img = document.createElement('img');
-            img.src = thumbSrc;
-            img.alt = '缓存缩略图';
-            img.loading = 'lazy';
-            img.referrerPolicy = 'no-referrer';
-            if (loader) loader.replaceWith(img);
-            else media.appendChild(img);
-          } else if (loader) {
-            loader.textContent = '无法加载';
-          }
-        });
+        if (!syncThumbSrc) {
+          resolveImageDataUrl(item, true).then((thumbSrc) => {
+            const media = card.querySelector('.hm-thumb-media');
+            if (!media) return;
+            const loader = media.querySelector('.hm-thumb-loading');
+            if (thumbSrc) {
+              const img = document.createElement('img');
+              img.src = thumbSrc;
+              img.alt = '缓存缩略图';
+              img.loading = 'lazy';
+              img.referrerPolicy = 'no-referrer';
+              if (loader) loader.replaceWith(img);
+              else media.appendChild(img);
+            } else if (loader) {
+              loader.textContent = '无法加载';
+            }
+          });
+        }
 
         card.querySelector('.hm-thumb-qdel')?.addEventListener('click', async (e) => {
           e.preventDefault();
@@ -4283,7 +4483,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
           if (gallerySelectMode) {
             if (selectedGalleryKeys.has(key)) selectedGalleryKeys.delete(key);
             else selectedGalleryKeys.add(key);
-            renderGalleryPageShell();
+            syncGallerySelectionUiInPlace();
             return;
           }
           const fullSrc = await resolveImageDataUrl(item, false);
@@ -4301,10 +4501,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     }
     bindCollapsibleSections(contentEl);
+    });
   }
 
   /* ==================== Page 4: 记录与备份 ==================== */
   function renderLogsPage() {
+    return runTabRenderPreservingScroll('logs', () => {
     const cfg = getConfig();
     const legacy = getLegacyChatu8Settings();
     const logs = cfg.logs || [];
@@ -4477,6 +4679,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     });
 
     bindCollapsibleSections(contentEl);
+    });
   }
 
   /* ==================== Page 5: 角色与换装 ==================== */
@@ -4491,6 +4694,10 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
   function renderActivePage() {
     closeActiveDropdown();
+    const switchingTab = contentEl.dataset.hmActiveTab !== activeTab;
+    if (switchingTab) {
+      contentEl.innerHTML = '';
+    }
     contentEl.dataset.hmActiveTab = activeTab;
     suppressContentScrollRecord = true;
     const tabScrollKey = `panel_tab:${activeTab}`;
