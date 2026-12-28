@@ -2244,6 +2244,39 @@ export async function scanElementForImageTags(
         .finally(() => {
           delete slot.dataset.hmRefreshing;
         });
+    } else if (forceRehydrate && (imgEl || isCollapsed) && !generatingNow && !slot.dataset.hmRefreshing) {
+      slot.dataset.hmRefreshing = '1';
+      const md5Key = slot.dataset.hmMd5 || computeTagMd5(tag);
+      getCachedImageByTag(md5Key)
+        .then((cached) => {
+          if (!slot.isConnected) return;
+          if (!cached || !cached.src) {
+            slot.dataset.hmCollapsed = 'false';
+            slot.dataset.hmHydrated = '1';
+            renderSlotContent(slot, tag, md5Key, null, { loading: false });
+            return;
+          }
+          const prevCached = slotStateByWrap.get(slot)?.cached;
+          const prevEntry = prevCached?.entry;
+          const nextEntry = cached.entry;
+          const changed =
+            !prevCached ||
+            prevEntry?.uuid !== nextEntry?.uuid ||
+            prevEntry?.path !== nextEntry?.path ||
+            prevCached.total !== cached.total ||
+            prevCached.index !== cached.index ||
+            Boolean(imgEl && imgEl.complete && imgEl.naturalWidth === 0);
+          if (changed) {
+            slot.dataset.hmHydrated = '1';
+            renderSlotContent(slot, tag, md5Key, cached);
+          } else {
+            slotStateByWrap.set(slot, { tag, md5Key, cached });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          delete slot.dataset.hmRefreshing;
+        });
     } else if (imgEl && !slotStateByWrap.has(slot)) {
       // 无感恢复内存 slotState（DOM 被酒馆克隆/重写时确保翻页、⋮ 菜单立刻可用）
       ensureSlotState(slot)

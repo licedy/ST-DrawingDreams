@@ -50,7 +50,7 @@ function isLegacyHuimengConfigPath(p) {
   return typeof p === 'string' && p.includes(`/${LEGACY_HUIMENG_CONFIG_FOLDER}/`);
 }
 
-const MAX_CONFIG_IMAGE_RUNTIME_CACHE = 96;
+const MAX_CONFIG_IMAGE_RUNTIME_CACHE = 300;
 const configImageRuntimeCache = new Map();
 const vibeTextRuntimeCache = new Map();
 
@@ -542,17 +542,20 @@ export async function saveConfigImage(dataUrl, existingId = '') {
     mime = detectImageMimeFromBytes(bytes, 'image/png');
   }
   const fullDataUrl = `data:${mime};base64,${cleanB64}`;
+  putRuntimeConfigImage(id, fullDataUrl);
 
   // 优先直接写入酒馆正常存储空间（user/images/drawing_dreams_config/），并同步记录真实路径到 assetPaths（跟随 TauriTavern 跨端同步）
   try {
     const assetMap = getSyncedAssetPathsMap();
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
     const prevCandidates = [assetMap[id]?.path, registry[id]?.path].filter(Boolean);
+    const uploadFilename =
+      existingId && prevCandidates.length > 0 ? `${id}_${Date.now().toString(36)}` : id;
     const uploaded = await uploadServerFile({
       base64: cleanB64,
       format: mimeToExt(mime),
       folder: DRAWING_DREAMS_CONFIG_FOLDER,
-      filename: id,
+      filename: uploadFilename,
     });
     // 上传成功后，仅清理与新落盘路径不同的旧路径（例如格式变更或从 /huimeng_config/ 搬家）
     for (const oldP of new Set(prevCandidates)) {
@@ -608,7 +611,7 @@ export async function getConfigImage(id, { autoMigrate = true } = {}) {
   const registry = syncedEntry?.path ? null : await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
   const hmEntry = (syncedEntry?.path ? syncedEntry : null) || registry?.[id];
   if (hmEntry && hmEntry.path) {
-    const bytes = await fetchServerBytes(hmEntry.path);
+    const bytes = await fetchServerBytes(hmEntry.path, { bustCache: true });
     if (bytes && bytes.byteLength > 0) {
       const mime = detectImageMimeFromBytes(bytes, hmEntry.mimeType || 'image/png');
       const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;
@@ -625,7 +628,7 @@ export async function getConfigImage(id, { autoMigrate = true } = {}) {
   // 2) 兼容读取旧版 st-chatu8 酒馆服务端配置存储
   const serverEntry = getLegacyServerConfigStorage()[id];
   if (serverEntry && serverEntry.path) {
-    const bytes = await fetchServerBytes(serverEntry.path);
+    const bytes = await fetchServerBytes(serverEntry.path, { bustCache: true });
     if (bytes && bytes.byteLength > 0) {
       const mime = detectImageMimeFromBytes(bytes, serverEntry.mimeType || 'image/png');
       const dataUrl = `data:${mime};base64,${uint8ToBase64(bytes)}`;

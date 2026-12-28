@@ -3210,26 +3210,38 @@ export function openPresetAuditModal({
       const res = renameStylePresetInConfig(oldName, nextName, curCfg);
       if (!res.ok) return showToast(res.error, 'error');
       if (!res.unchanged) {
-        if (diagnoseDraftMap.has(oldName)) {
-          diagnoseDraftMap.set(res.name, diagnoseDraftMap.get(oldName));
-          diagnoseDraftMap.delete(oldName);
+        const migrateMapKey = (mapObj, fromK, toK) => {
+          if (mapObj.has(fromK)) {
+            mapObj.set(toK, mapObj.get(fromK));
+            mapObj.delete(fromK);
+          }
+        };
+        migrateMapKey(diagnoseDraftMap, oldName, res.name);
+        migrateMapKey(simEditDrafts, oldName, res.name);
+        migrateMapKey(issueEditDrafts, oldName, res.name);
+        if (aiSingleResultMap.has(oldName)) {
+          const prevRes = aiSingleResultMap.get(oldName);
+          aiSingleResultMap.set(res.name, { ...prevRes, styleName: res.name });
+          aiSingleResultMap.delete(oldName);
         }
-        if (aiResultCache.has(oldName)) {
-          aiResultCache.set(res.name, aiResultCache.get(oldName));
-          aiResultCache.delete(oldName);
+        for (const prefix of ['ai::', 'issue::']) {
+          const oldKey = `${prefix}${oldName}`;
+          const newKey = `${prefix}${res.name}`;
+          migrateMapKey(testImgCache, oldKey, newKey);
+          migrateMapKey(followUpMap, oldKey, newKey);
+          migrateMapKey(abScopeMap, oldKey, newKey);
+          migrateMapKey(revisionUndoMap, oldKey, newKey);
+          if (transEnabledKeys.has(oldKey)) {
+            transEnabledKeys.delete(oldKey);
+            transEnabledKeys.add(newKey);
+          }
         }
-        const oldKey = `ai::${oldName}`;
-        const newKey = `ai::${res.name}`;
-        if (pairCompareMap.has(oldKey)) {
-          pairCompareMap.set(newKey, pairCompareMap.get(oldKey));
-          pairCompareMap.delete(oldKey);
-        }
-        if (followUpChatMap.has(oldKey)) {
-          followUpChatMap.set(newKey, followUpChatMap.get(oldKey));
-          followUpChatMap.delete(oldKey);
+        if (customCompareA === oldName) customCompareA = res.name;
+        if (customCompareB === oldName) customCompareB = res.name;
+        if (activeCompare?.type === 'issue' && activeCompare.styleName === oldName) {
+          activeCompare = { type: 'issue', styleName: res.name, key: `issue::${res.name}` };
         }
         selectedAiStyle = res.name;
-        report = auditAllStylePresets(curCfg);
         if (typeof onDataChanged === 'function') onDataChanged();
         showToast(`画风已改名为「${res.name}」`, 'success');
       }

@@ -12,6 +12,7 @@ import { getConfig, saveConfig, getStorageCompressionMode, LEGACY_EXTENSION_ID }
 import { uint8ToBase64, base64ToUint8 } from './zip.js';
 import {
   normalizeServerUrl,
+  normalizeDeletePath,
   uploadServerFile,
   deleteServerFile,
   fetchServerBytes,
@@ -1817,6 +1818,15 @@ async function fetchUrlBytesSafe(url) {
   return fetchServerBytes(url);
 }
 
+function matchGalleryImageEntry(x, item) {
+  if (!x || !item) return false;
+  if (item.uuid && x.uuid) return x.uuid === item.uuid;
+  if (item.path && x.path) return normalizeDeletePath(x.path) === normalizeDeletePath(item.path);
+  if (item.thumbnail_uuid && x.thumbnail_uuid) return x.thumbnail_uuid === item.thumbnail_uuid;
+  if (item.date && x.date) return Number(x.date) === Number(item.date);
+  return false;
+}
+
 /**
  * 删除单张缓存图片（可选捕获内存快照用于一键撤销恢复）
  */
@@ -1827,7 +1837,7 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
     const metadata = await getIdbMetadata();
     const group = metadata[item.md5];
     if (group && Array.isArray(group.images)) {
-      const idx = group.images.findIndex((x) => x.uuid === item.uuid);
+      const idx = group.images.findIndex((x) => matchGalleryImageEntry(x, item));
       if (idx !== -1) {
         const removed = group.images[idx];
         let undoRecord = null;
@@ -1879,7 +1889,7 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
     const legacyMetadata = await getLegacyIdbMetadata();
     const group = legacyMetadata[item.md5];
     if (group && Array.isArray(group.images)) {
-      const idx = group.images.findIndex((x) => x.uuid === item.uuid);
+      const idx = group.images.findIndex((x) => matchGalleryImageEntry(x, item));
       if (idx !== -1) {
         const removed = group.images[idx];
         let undoRecord = null;
@@ -1932,7 +1942,7 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
     const hmServer = await ensureHuimengServerStorage();
     const group = hmServer[item.md5];
     if (group && Array.isArray(group.images)) {
-      const idx = group.images.findIndex((x) => x.uuid === item.uuid);
+      const idx = group.images.findIndex((x) => matchGalleryImageEntry(x, item));
       if (idx !== -1) {
         const removed = group.images[idx];
         let undoRecord = null;
@@ -2522,29 +2532,174 @@ export async function findCachedEntryBySrc(src) {
   return null;
 }
 
+async function runBoundedConcurrency(list, limit, worker) {
+  const arr = Array.isArray(list) ? list : [];
+  if (arr.length === 0) return;
+  const maxWorkers = Math.max(1, Math.min(limit || 6, arr.length));
+  let cursor = 0;
+  const runners = Array.from({ length: maxWorkers }, async () => {
+    while (cursor < arr.length) {
+      const i = cursor++;
+      await worker(arr[i], i);
+    }
+  });
+  await Promise.all(runners);
+}
+
 /**
- * 批量删除选中的缓存图片（自动跳过只读旧版服务端索引条目，可选返回撤销快照）
+ * 批量删除选中的缓存图片（单次读写索引清单 + 并发清理底层文件，毫秒级响应，支持可选撤销快照）
  */
 export async function deleteCachedImagesBatch(items, { captureUndo = false } = {}) {
   let deletedCount = 0;
   let skippedLegacyCount = 0;
-  const undoRecords = [];
+  const validItems = [];
   for (const item of items || []) {
-    if (!item) continue;
+    if (!item || !item.md5) continue;
     if (item.source === 'legacy-server') {
       skippedLegacyCount++;
       continue;
     }
-    try {
-      const res = await deleteCachedImageWithUndo(item, { captureUndo });
-      if (res.deleted) {
-        deletedCount++;
-        if (res.undoRecord) undoRecords.push(res.undoRecord);
-      }
-    } catch {
-      skippedLegacyCount++;
+    validItems.push(item);
+  }
+  if (validItems.length === 0) {
+    return { deletedCount: 0, skippedLegacyCount, undoRecords: [] };
+  }
+
+  const needDb = validItems.some((it) => (it.source || 'db') === 'db');
+  const needLegacyDb = validItems.some((it) => it.source === 'legacy-db');
+  const needServer = validItems.some((it) => it.source === 'server');
+
+  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+    needDb ? getIdbMetadata() : Promise.resolve(null),
+    needLegacyDb ? getLegacyIdbMetadata() : Promise.resolve(null),
+    needServer ? ensureHuimengServerStorage() : Promise.resolve(null),
+  ]);
+
+  const ctx = needServer ? getStContext() : null;
+  const defaultCharName = ctx?.currentCharacterName ? ctx.currentCharacterName() : '';
+
+  let dbDirty = false;
+  let legacyDbDirty = false;
+  let serverDirty = false;
+
+  const matchedTasks = [];
+  const dbDeleteKeys = [];
+  const legacyDbDeleteKeys = [];
+  const serverDeletePaths = [];
+
+  for (const item of validItems) {
+    const src = item.source || 'db';
+    const storeObj = src === 'db' ? metadata : src === 'legacy-db' ? legacyMetadata : src === 'server' ? hmServer : null;
+    if (!storeObj) continue;
+    const group = storeObj[item.md5];
+    if (!group || !Array.isArray(group.images)) continue;
+    const idx = group.images.findIndex((x) => matchGalleryImageEntry(x, item));
+    if (idx === -1) continue;
+
+    const prevGroupIndex = Number.isInteger(group.index) ? group.index : 0;
+    const removed = group.images[idx];
+    const rawTag = group.rawTag || group.change || removed.genParams?.rawTag || '';
+
+    group.images.splice(idx, 1);
+    if (group.images.length === 0) {
+      delete storeObj[item.md5];
+    } else if (group.index >= group.images.length) {
+      group.index = group.images.length - 1;
+    }
+
+    deletedCount++;
+    matchedTasks.push({
+      source: src,
+      md5: item.md5,
+      rawTag,
+      originalIndex: idx,
+      prevGroupIndex,
+      removed,
+      charName: removed.genParams?.characterName || defaultCharName,
+    });
+
+    if (src === 'db') {
+      dbDirty = true;
+      if (removed.uuid) dbDeleteKeys.push(removed.uuid);
+      if (removed.thumbnail_uuid) dbDeleteKeys.push(removed.thumbnail_uuid);
+    } else if (src === 'legacy-db') {
+      legacyDbDirty = true;
+      if (removed.uuid) legacyDbDeleteKeys.push(removed.uuid);
+      if (removed.thumbnail_uuid) legacyDbDeleteKeys.push(removed.thumbnail_uuid);
+    } else if (src === 'server') {
+      serverDirty = true;
+      if (removed.path) serverDeletePaths.push(removed.path);
+      if (removed.thumbnail_path) serverDeletePaths.push(removed.thumbnail_path);
     }
   }
+
+  const undoRecords = [];
+  if (captureUndo && matchedTasks.length > 0) {
+    const capturedByIndex = new Array(matchedTasks.length).fill(null);
+    await runBoundedConcurrency(matchedTasks, 6, async (task, taskIdx) => {
+      try {
+        let fullBytes = null;
+        let thumbBytes = null;
+        if (task.source === 'db') {
+          const fullRec = task.removed.uuid ? await idbGet(task.removed.uuid).catch(() => null) : null;
+          const thumbRec = task.removed.thumbnail_uuid ? await idbGet(task.removed.thumbnail_uuid).catch(() => null) : null;
+          fullBytes = fullRec?.data
+            ? new Uint8Array(fullRec.data instanceof Uint8Array ? fullRec.data : new Uint8Array(fullRec.data))
+            : null;
+          thumbBytes = thumbRec?.data
+            ? new Uint8Array(thumbRec.data instanceof Uint8Array ? thumbRec.data : new Uint8Array(thumbRec.data))
+            : null;
+        } else if (task.source === 'legacy-db') {
+          const fullRec = task.removed.uuid ? await legacyIdbGet(task.removed.uuid).catch(() => null) : null;
+          const thumbRec = task.removed.thumbnail_uuid ? await legacyIdbGet(task.removed.thumbnail_uuid).catch(() => null) : null;
+          fullBytes = fullRec?.data
+            ? new Uint8Array(fullRec.data instanceof Uint8Array ? fullRec.data : new Uint8Array(fullRec.data))
+            : null;
+          thumbBytes = thumbRec?.data
+            ? new Uint8Array(thumbRec.data instanceof Uint8Array ? thumbRec.data : new Uint8Array(thumbRec.data))
+            : null;
+        } else if (task.source === 'server') {
+          fullBytes = await fetchUrlBytesSafe(task.removed.path);
+          thumbBytes = await fetchUrlBytesSafe(task.removed.thumbnail_path);
+        }
+        if (fullBytes) {
+          capturedByIndex[taskIdx] = {
+            source: task.source,
+            md5: task.md5,
+            rawTag: task.rawTag,
+            originalIndex: task.originalIndex,
+            prevGroupIndex: task.prevGroupIndex,
+            entry: JSON.parse(JSON.stringify(task.removed)),
+            fullBytes,
+            thumbBytes,
+            ...(task.source === 'server' ? { charName: task.charName } : {}),
+          };
+        }
+      } catch {
+        // 单张撤销快照读取失败不阻断批量删除
+      }
+    });
+    for (const rec of capturedByIndex) {
+      if (rec) undoRecords.push(rec);
+    }
+  }
+
+  for (const key of dbDeleteKeys) revokeCachedBlobUrl(key);
+  for (const key of legacyDbDeleteKeys) revokeCachedBlobUrl(key);
+
+  if (serverDirty) {
+    invalidateTagFingerprintIndex();
+  }
+
+  await Promise.all([
+    dbDirty ? setIdbMetadata(metadata) : Promise.resolve(),
+    legacyDbDirty ? setLegacyIdbMetadata(legacyMetadata) : Promise.resolve(),
+    serverDirty ? saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }) : Promise.resolve(),
+    runBoundedConcurrency(dbDeleteKeys, 6, (key) => idbDelete(key).catch(() => {})),
+    runBoundedConcurrency(legacyDbDeleteKeys, 6, (key) => legacyIdbDelete(key).catch(() => {})),
+    runBoundedConcurrency(serverDeletePaths, 6, (p) => deleteServerFile(p).catch(() => {})),
+  ]);
+
   return { deletedCount, skippedLegacyCount, undoRecords };
 }
 

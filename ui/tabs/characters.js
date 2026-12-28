@@ -175,6 +175,13 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
   // 顶部开关与按钮事件
   containerEl.querySelector('#hm-ch-enabled').addEventListener('change', (e) => {
     cCfg.enabled = e.target.checked;
+    const swSec = containerEl.querySelector('[data-sec-id="chars_switches"]');
+    if (swSec) {
+      const sumText = cCfg.enabled ? '已启用' : '已关闭';
+      swSec.setAttribute('data-sec-summary', sumText);
+      const sumSpan = swSec.querySelector('.hm-sec-summary');
+      if (sumSpan) sumSpan.textContent = sumText;
+    }
     saveConfig('characters');
   });
 
@@ -383,8 +390,17 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       const dirty = isPresetDirty('character', char.id, cfg);
       const bar = card.querySelector('.hm-cf-draft-bar');
       const headNameEl = card.querySelector('.hm-char-name');
+      const headSubEl = card.querySelector('.hm-char-sub');
+      const avatarEl = card.querySelector(`[data-avatar-box="${safeCssEsc(char.id)}"]`);
       if (headNameEl) {
         headNameEl.innerHTML = `${escapeHtml(char.name)}${dirty ? `<span class="hm-draft-mark">未保存</span>` : ''}`;
+      }
+      if (avatarEl && !char.refImageId) {
+        avatarEl.textContent = (char.name || '角').slice(0, 1);
+      }
+      if (headSubEl) {
+        const curOutfit = getActiveOutfit(char);
+        headSubEl.innerHTML = `${curOutfit ? `锁定服装：${escapeHtml(curOutfit.name)}` : '不锁服装（仅换外貌/发型）'} · $${escapeHtml(char.name)}$${char.aliases ? `（${escapeHtml(char.aliases)}）` : ''}`;
       }
       if (bar) bar.hidden = !dirty;
     };
@@ -406,15 +422,13 @@ export function renderCharactersTab(containerEl, { showToast = () => {} } = {}) 
       showToast(`已还原角色「${char.name}」到上次保存状态`);
     });
 
-    // 展开区编辑事件（先实时作用于内存试画，点击「保存角色」才写入持久化）
-    card.querySelector('.hm-cf-name').addEventListener('input', (e) => {
+    // 展开区编辑事件（先实时作用于内存试画，点击「保存角色」才写入持久化；失焦不销毁 DOM，防止吞掉后续按钮点击）
+    const syncCharName = (e) => {
       char.name = e.target.value.trim() || '未命名角色';
       updateCharDraftUi();
-    });
-    card.querySelector('.hm-cf-name').addEventListener('change', (e) => {
-      char.name = e.target.value.trim() || '未命名角色';
-      renderCharactersTab(containerEl, { showToast });
-    });
+    };
+    card.querySelector('.hm-cf-name').addEventListener('input', syncCharName);
+    card.querySelector('.hm-cf-name').addEventListener('change', syncCharName);
 
     const syncCharAliases = (e) => {
       char.aliases = e.target.value.trim();

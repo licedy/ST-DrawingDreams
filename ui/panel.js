@@ -491,9 +491,14 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   let galleryPageSize = 24;
   let gallerySelectMode = false;
   let galleryPacking = false;
+  let galleryDeleting = false;
   let lastCustomVibeAddIdx = 0;
   let suppressContentScrollRecord = false;
   const selectedGalleryKeys = new Set();
+
+  if (!embedded) {
+    (mountTarget || document.body).querySelectorAll('#huimeng-root').forEach((el) => el.remove());
+  }
 
   // 创建主容器
   const backdrop = document.createElement('div');
@@ -913,9 +918,12 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   }
 
   function openStylePreviewOrganizerModal() {
-    const cfg = getConfig();
+    let cfg = getConfig();
     const existing = document.getElementById('huimeng-style-organizer');
-    if (existing) existing.remove();
+    if (existing) {
+      try { existing._hmCleanup?.(); } catch {}
+      existing.remove();
+    }
 
     const modal = document.createElement('div');
     modal.id = 'huimeng-style-organizer';
@@ -927,6 +935,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     let modalGroupEditor = ''; // '' | 'new' | 'rename'
     let modalRenameGroupTarget = '';
     let renamingCardName = '';
+    let pendingUploadStyleName = '';
     let thumbObserver = null;
     let activeCardMenu = null;
 
@@ -998,6 +1007,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     };
 
     const renderModalInner = () => {
+      cfg = getConfig();
       closeCardMenu();
       disconnectThumbObserver();
       const { groups: styleGroups } = ensureStyleGroups(cfg);
@@ -1168,17 +1178,13 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
       `;
 
-      let pendingUploadStyleName = '';
       const fileInput = modal.querySelector('#hm-so-file');
       const bodyEl = modal.querySelector('#hm-so-body');
       const gridEl = modal.querySelector('#hm-so-grid');
       const searchInput = modal.querySelector('#hm-so-search');
 
       const openAuditFromOrganizer = (initialTab) => {
-        closeCardMenu();
-        disconnectThumbObserver();
-        closeActiveDropdown();
-        modal.remove();
+        closeOrganizerModal();
         openPresetAuditModal({
           focusStyleName: cfg.styles.activePresetId,
           initialTab,
@@ -1453,7 +1459,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               p.previewSource = '';
               syncPresetAssetFieldToBaseline('style', sName, 'previewImageId', '', cfg);
               syncPresetAssetFieldToBaseline('style', sName, 'previewSource', '', cfg);
-              saveConfig('styles', true);
+              saveConfig('styles-preview', true);
               renderModalInner();
               if (activeTab === 'studio') renderStudioPage();
               showToast(`已清除「${sName}」的预览图`);
@@ -1549,20 +1555,28 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
       fileInput.addEventListener('change', async (e) => {
         const file = e.target.files?.[0];
-        if (!file || !pendingUploadStyleName) return;
-        const targetPreset = cfg.styles.presets[pendingUploadStyleName];
-        if (!targetPreset) return;
+        const targetStyleName = pendingUploadStyleName;
+        if (!file || !targetStyleName) {
+          pendingUploadStyleName = '';
+          return;
+        }
+        const targetPreset = cfg.styles.presets[targetStyleName];
+        if (!targetPreset) {
+          pendingUploadStyleName = '';
+          return;
+        }
         try {
           const thumbUrl = await compressPreviewFile(file, 2048);
           const id = await saveConfigImage(thumbUrl, targetPreset.previewImageId || '');
           targetPreset.previewImageId = id;
           targetPreset.previewSource = 'manual';
-          syncPresetAssetFieldToBaseline('style', pendingUploadStyleName, 'previewImageId', id, cfg);
-          syncPresetAssetFieldToBaseline('style', pendingUploadStyleName, 'previewSource', 'manual', cfg);
-          saveConfig('styles', true);
+          syncPresetAssetFieldToBaseline('style', targetStyleName, 'previewImageId', id, cfg);
+          syncPresetAssetFieldToBaseline('style', targetStyleName, 'previewSource', 'manual', cfg);
+          pendingUploadStyleName = '';
+          saveConfig('styles-preview', true);
           renderModalInner();
           if (activeTab === 'studio') renderStudioPage();
-          showToast(`已更新「${pendingUploadStyleName}」的预览图`, 'success');
+          showToast(`已更新「${targetStyleName}」的预览图`, 'success');
         } catch (err) {
           showToast(err?.message || '上传预览图失败', 'error');
         } finally {
@@ -1574,12 +1588,35 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       bindScrollableMemory(modal);
     };
 
+    const unsubOrganizerCfg = onConfigChange((_nextCfg, reason) => {
+      if (!modal.isConnected) {
+        unsubOrganizerCfg();
+        return;
+      }
+      if (pendingUploadStyleName) return;
+      if (
+        reason === 'styles-autopreview' ||
+        reason === 'styles-preview' ||
+        reason === 'import' ||
+        reason === 'legacy-import'
+      ) {
+        renderModalInner();
+      }
+    });
+
+    const closeOrganizerModal = () => {
+      pendingUploadStyleName = '';
+      try { unsubOrganizerCfg(); } catch {}
+      closeCardMenu();
+      disconnectThumbObserver();
+      closeActiveDropdown();
+      modal.remove();
+    };
+    modal._hmCleanup = closeOrganizerModal;
+
     modal.addEventListener('click', (e) => {
       if (e.target === modal || e.target.closest('[data-act="close"]')) {
-        closeCardMenu();
-        disconnectThumbObserver();
-        closeActiveDropdown();
-        modal.remove();
+        closeOrganizerModal();
       }
     });
 
@@ -3025,7 +3062,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         stylePreset.previewSource = 'manual';
         syncPresetAssetFieldToBaseline('style', styleId, 'previewImageId', imgId, cfg);
         syncPresetAssetFieldToBaseline('style', styleId, 'previewSource', 'manual', cfg);
-        saveConfig('styles', true);
+        saveConfig('styles-preview', true);
         renderStudioPage();
         showToast(`已更新画风「${styleId}」的预览图`, 'success');
       } catch (err) {
@@ -3042,7 +3079,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         stylePreset.previewSource = '';
         syncPresetAssetFieldToBaseline('style', styleId, 'previewImageId', '', cfg);
         syncPresetAssetFieldToBaseline('style', styleId, 'previewSource', '', cfg);
-        saveConfig('styles', true);
+        saveConfig('styles-preview', true);
         renderStudioPage();
         showToast(`已清除画风「${styleId}」的预览图`);
       }
@@ -3800,8 +3837,16 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                 <input type="checkbox" id="hm-gal-pack-clean" ${packClean ? 'checked' : ''} />
                 <span>去元数据</span>
               </label>
-              <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-batch-del"${deletableSelected.length === 0 ? ' disabled' : ''}>
-                ${quickDelete ? '直接删除' : '批量删除'}（${deletableSelected.length}）
+              <button type="button" class="hm-btn hm-btn-sm hm-btn-danger" id="hm-gal-batch-del"${deletableSelected.length === 0 || galleryDeleting ? ' disabled' : ''}>
+                ${
+                  galleryDeleting
+                    ? '删除中...'
+                    : quickDelete
+                      ? `直接删除（${deletableSelected.length}）`
+                      : inlineMode === 'confirm-batch-delete'
+                        ? `再点确认删除（${deletableSelected.length}）`
+                        : `批量删除（${deletableSelected.length}）`
+                }
               </button>
             </div>
             ${
@@ -3811,7 +3856,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             }
             ${
               !quickDelete && inlineMode === 'confirm-batch-delete'
-                ? `<div class="hm-inline-bar" style="margin-top:7px;">
+                ? `<div class="hm-inline-bar" id="hm-gal-batch-confirm-bar" style="margin-top:7px;">
                      <span style="font-size:12px;color:#fca5a5;">确认永久删除已选中的 ${deletableSelected.length} 张缓存图？</span>
                      <button type="button" class="hm-btn hm-btn-xs hm-btn-danger" id="hm-gal-batch-confirm">确认删除</button>
                      <button type="button" class="hm-btn hm-btn-xs" id="hm-gal-batch-cancel">取消</button>
@@ -3929,7 +3974,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       } catch (err) {
         showToast(err?.message || '清理失败', 'error');
       }
-      loadGalleryAndRender();
+      await loadGalleryAndRender();
+      scanAllMessages({ forceRehydrate: true, allowAutoGenerate: false }).catch(() => {});
     });
 
     // 全部 / 仅当前角色 筛选切换
@@ -4012,15 +4058,46 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       });
     });
 
+    const syncGalleryDataSilently = async () => {
+      try {
+        const [stats, items] = await Promise.all([getStorageStats(), listAllCachedImages()]);
+        galleryStats = stats;
+        galleryItems = items;
+        const validKeys = new Set(items.map(getGalleryItemKey));
+        for (const k of Array.from(selectedGalleryKeys)) {
+          if (!validKeys.has(k)) selectedGalleryKeys.delete(k);
+        }
+        if (activeTab === 'gallery') renderGalleryPageShell();
+      } catch {
+        // 静默对账失败时不打断已有乐观 UI
+      }
+    };
+
     const executeBatchDelete = async () => {
-      const toDelete = deletableSelected;
+      if (galleryDeleting) return;
+      const toDelete = [...deletableSelected];
       if (toDelete.length === 0) return;
+      galleryDeleting = true;
       inlineMode = null;
+
+      // 立即乐观移除已选图片并重绘当前页，零等待即时反馈
+      const deletedKeys = new Set(toDelete.map(getGalleryItemKey));
+      for (const it of toDelete) {
+        const k = getGalleryItemKey(it);
+        selectedGalleryKeys.delete(k);
+        galleryStats.totalCount = Math.max(0, galleryStats.totalCount - 1);
+        if (it.source === 'db' || it.source === 'legacy-db') {
+          galleryStats.dbCount = Math.max(0, galleryStats.dbCount - 1);
+        } else if (it.source === 'server') {
+          galleryStats.serverCount = Math.max(0, galleryStats.serverCount - 1);
+        }
+        galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(it.size) || 0));
+      }
+      galleryItems = galleryItems.filter((it) => !deletedKeys.has(getGalleryItemKey(it)));
+      if (activeTab === 'gallery') renderGalleryPageShell();
+
       try {
         const res = await deleteCachedImagesBatch(toDelete, { captureUndo: Boolean(quickDelete) });
-        const deletedKeys = new Set(toDelete.map(getGalleryItemKey));
-        toDelete.forEach((it) => selectedGalleryKeys.delete(getGalleryItemKey(it)));
-        galleryItems = galleryItems.filter((it) => !deletedKeys.has(getGalleryItemKey(it)));
         const msg =
           res.skippedLegacyCount > 0
             ? `已批量删除 ${res.deletedCount} 张（跳过 ${res.skippedLegacyCount} 张只读老图）`
@@ -4040,8 +4117,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
               try {
                 const restored = await restoreDeletedImages(snaps);
                 if (restored.restoredCount > 0) {
-                  await loadGalleryAndRender();
-                  scanAllMessages({ forceRehydrate: true }).catch(() => {});
+                  await syncGalleryDataSilently();
+                  scanAllMessages({ forceRehydrate: true, allowAutoGenerate: false }).catch(() => {});
                   if (!silent) {
                     showToast(`已恢复 ${restored.restoredCount} 张图片`, 'success', { durationMs: 1700 });
                   }
@@ -4056,18 +4133,22 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
       } catch (err) {
         showToast(err?.message || '批量删除失败', 'error');
+      } finally {
+        galleryDeleting = false;
+        await syncGalleryDataSilently();
+        scanAllMessages({ forceRehydrate: true, allowAutoGenerate: false }).catch(() => {});
       }
-      loadGalleryAndRender();
     };
 
     contentEl.querySelector('#hm-gal-batch-del')?.addEventListener('click', () => {
-      if (deletableSelected.length === 0) return;
-      if (quickDelete) {
+      if (deletableSelected.length === 0 || galleryDeleting) return;
+      if (quickDelete || inlineMode === 'confirm-batch-delete') {
         executeBatchDelete();
         return;
       }
       inlineMode = 'confirm-batch-delete';
       renderGalleryPageShell();
+      contentEl.querySelector('#hm-gal-batch-confirm-bar')?.scrollIntoView({ block: 'nearest' });
     });
 
     contentEl.querySelector('#hm-gal-batch-cancel')?.addEventListener('click', () => {
@@ -4162,6 +4243,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
             }
             galleryStats.totalBytes = Math.max(0, galleryStats.totalBytes - (Number(item.size) || 0));
             renderGalleryPageShell();
+            scanAllMessages({ forceRehydrate: true, allowAutoGenerate: false }).catch(() => {});
             if (delRes?.undoRecord) {
               const undoSnap = delRes.undoRecord;
               const galOrdinal = (galleryPage - 1) * galleryPageSize + sliceIdx + 1;
@@ -4178,8 +4260,8 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
                   try {
                     const restored = await restoreDeletedImages([undoSnap]);
                     if (restored.restoredCount > 0) {
-                      await loadGalleryAndRender();
-                      scanAllMessages({ forceRehydrate: true }).catch(() => {});
+                      await syncGalleryDataSilently();
+                      scanAllMessages({ forceRehydrate: true, allowAutoGenerate: false }).catch(() => {});
                       if (!silent) {
                         showToast('已恢复图片', 'success', { durationMs: 1600 });
                       }
@@ -4512,14 +4594,31 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         }
       }
     }
-    if (reason !== 'styles-autopreview') return;
+    if (reason !== 'styles-autopreview' && reason !== 'styles-preview') return;
     if (!backdrop.classList.contains('is-open') && !embedded) return;
     if (activeTab !== 'studio') return;
     const prevBox = contentEl.querySelector('#hm-style-preview-box');
     if (!prevBox) return;
     const curStyleId = nextCfg?.styles?.activePresetId;
     const curPreset = curStyleId ? nextCfg?.styles?.presets?.[curStyleId] : null;
-    if (!curPreset?.previewImageId) return;
+    const uploadBtn = contentEl.querySelector('#hm-s-upload-style-prev');
+    const hintEl = contentEl.querySelector('#hm-style-preview-hint');
+    if (!curPreset?.previewImageId) {
+      prevBox.classList.remove('has-img');
+      prevBox.innerHTML = '<span>暂无预览</span>';
+      prevBox.style.cursor = '';
+      prevBox.onclick = null;
+      if (uploadBtn) uploadBtn.textContent = '传图';
+      contentEl.querySelector('#hm-s-clear-style-prev')?.remove();
+      if (hintEl) {
+        hintEl.textContent =
+          nextCfg?.styles?.autoPreviewFromGen !== false
+            ? '暂无预览 · 首次出图自动配图'
+            : '传图后按原图清晰度保存';
+      }
+      return;
+    }
+    if (uploadBtn) uploadBtn.textContent = '换图';
     const badgeHtml =
       curPreset.previewSource === 'auto'
         ? `<span class="hm-style-auto-badge" title="首次出图自动配图，不会再被自动覆盖">自动</span>`
@@ -4531,9 +4630,11 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         prevBox.innerHTML = `${badgeHtml}<img src="${escapeHtml(url)}" alt="画风预览" />`;
         prevBox.style.cursor = 'zoom-in';
         prevBox.onclick = () => openLightbox({ src: url, rawTag: curStyleId });
-        const hintEl = contentEl.querySelector('#hm-style-preview-hint');
-        if (hintEl && curPreset.previewSource === 'auto') {
-          hintEl.textContent = '自动配图 · 已有封面不再覆盖';
+        if (hintEl) {
+          hintEl.textContent =
+            curPreset.previewSource === 'auto'
+              ? '自动配图 · 已有封面不再覆盖'
+              : '手动封面 · 点左侧图可放大';
         }
       })
       .catch(() => {});

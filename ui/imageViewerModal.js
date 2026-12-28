@@ -359,7 +359,7 @@ export async function openImageViewerModal({
         presets[targetName].previewSource = 'manual';
         syncPresetAssetFieldToBaseline('style', targetName, 'previewImageId', imgId, cfg);
         syncPresetAssetFieldToBaseline('style', targetName, 'previewSource', 'manual', cfg);
-        saveConfig('styles', true);
+        saveConfig('styles-preview', true);
         stylePickerOpen = false;
         renderStylePicker();
         showToast(`已设为画风「${targetName}」的预览图`, 'success');
@@ -782,6 +782,7 @@ export async function openImageViewerModal({
         showToast('已删除当前图片', 'success');
       }
       if (typeof onDeleted === 'function') onDeleted(deletedEntry);
+      scanAllMessages({ forceRehydrate: true, allowAutoGenerate: false }).catch(() => {});
       if (items.length === 0) {
         if (slotEl) await refreshSlotByElement(slotEl);
         toggleFullscreen(false);

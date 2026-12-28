@@ -126,6 +126,11 @@ let renamingFilterId = '';
 let renamingSingleVibe = false;
 let pendingThumbFilterId = '';
 let vibeRenderToken = 0;
+let filePickerOpenUntil = 0;
+
+function markFilePickerOpening() {
+  filePickerOpenUntil = Date.now() + 60000;
+}
 
 export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMutated = null } = {}) {
   const renderToken = ++vibeRenderToken;
@@ -133,7 +138,8 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
   const notifyVibeMutated = () => {
     if (typeof onVibeMutated === 'function') {
       onVibeMutated();
-    } else {
+    }
+    if (containerEl.isConnected && renderToken === vibeRenderToken) {
       rerender();
     }
   };
@@ -769,10 +775,11 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
         if (changed) {
           saveConfig('references');
           const hasActiveInteraction =
+            Date.now() < filePickerOpenUntil ||
             Boolean(document.querySelector('.hm-dd-portal')) ||
             Boolean(document.activeElement && containerEl.contains(document.activeElement) && document.activeElement.tagName === 'INPUT');
           if (!hasActiveInteraction) {
-            renderStudioExtras(containerEl, { showToast });
+            rerender();
             return;
           }
         }
@@ -806,7 +813,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     trigCfg.rules.push(createTriggerRule({ value: styleNames[0] || '' }));
     trigCfg.enabled = true;
     saveConfig('triggers');
-    renderStudioExtras(containerEl, { showToast });
+    rerender();
   });
   containerEl.querySelectorAll('[data-tidx]').forEach((card) => {
     const idx = Number(card.dataset.tidx);
@@ -825,7 +832,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
         rule.value = styleNames[0] || '';
       }
       saveConfig('triggers');
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
     const valCtrl = card.querySelector('.hm-tr-val');
     if (valCtrl) {
@@ -845,7 +852,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     card.querySelector('.hm-tr-del').addEventListener('click', () => {
       trigCfg.rules.splice(idx, 1);
       saveConfig('triggers');
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
   });
 
@@ -853,7 +860,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
   containerEl.querySelector('#hm-vibe-enabled').addEventListener('change', (e) => {
     refCfg.vibeEnabled = e.target.checked;
     saveConfig('references');
-    renderStudioExtras(containerEl, { showToast });
+    rerender();
   });
   containerEl.querySelector('#hm-vibe-group-enabled').addEventListener('change', (e) => {
     refCfg.vibeGroupEnabled = e.target.checked;
@@ -863,7 +870,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     groupEditorMode = '';
     groupPickerOpen = false;
     saveConfig('references', true);
-    renderStudioExtras(containerEl, { showToast });
+    rerender();
   });
   containerEl.querySelector('#hm-vibe-norm')?.addEventListener('change', (e) => {
     refCfg.normalizeStrength = e.target.checked;
@@ -876,7 +883,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
       groupEditorMode = '';
       confirmDeleteFilterId = '';
       renamingFilterId = '';
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
   });
 
@@ -885,6 +892,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
   // - 旧版 Vibe 分组 .json → 同时存入「滤镜库」并建立对应「方案分组」，自动切到「方案分组」展示
   const naiv4Input = containerEl.querySelector('#hm-vibe-naiv4-input');
   naiv4Input.addEventListener('change', async (e) => {
+    filePickerOpenUntil = 0;
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
     let totalVibes = 0;
@@ -915,12 +923,12 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
           refCfg.vibeEnabled = true;
           refCfg.vibeGroupEnabled = true;
           saveConfig('references', true);
-          if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+          notifyVibeMutated();
           showToast(`已导入 ${totalGroups} 个分组共 ${totalVibes} 条滤镜（已切至「${lastGroupName}」）`, 'success');
         } else {
           vibeSubTab = 'library';
           saveConfig('references', true);
-          if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+          notifyVibeMutated();
           showToast(`已导入 ${totalVibes} 条滤镜到「滤镜库」`, 'success');
         }
       }
@@ -952,7 +960,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
   const handleRevertVibeDraft = () => {
     if (!isPresetDirty(vibeDraftScope, vibeDraftId, cfg)) return;
     revertPresetDraft(vibeDraftScope, vibeDraftId, cfg);
-    renderStudioExtras(containerEl, { showToast });
+    notifyVibeMutated();
     showToast(`已还原 ${vibeDraftLabel} 到上次保存状态`);
   };
 
@@ -1185,19 +1193,20 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     containerEl.querySelector('#hm-vg-pick-toggle')?.addEventListener('click', () => {
       if (isAllMode) return;
       groupPickerOpen = !groupPickerOpen;
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
     containerEl.querySelector('#hm-vg-pick-close')?.addEventListener('click', () => {
       groupPickerOpen = false;
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
     containerEl.querySelector('#hm-vg-go-lib')?.addEventListener('click', () => {
       groupPickerOpen = false;
       vibeSubTab = 'library';
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
     });
 
     containerEl.querySelector('#hm-vibe-import-group-btn')?.addEventListener('click', () => {
+      markFilePickerOpening();
       naiv4Input.click();
     });
 
@@ -1211,7 +1220,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
           if (it) it.enabled = true;
         });
       }
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
       showToast(isAllMode ? '已临时启用全部滤镜（点保存后永久生效）' : '已临时启用本组全部滤镜（点保存后永久生效）');
     });
     containerEl.querySelector('#hm-vibe-all-off')?.addEventListener('click', () => {
@@ -1224,7 +1233,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
           if (it) it.enabled = false;
         });
       }
-      renderStudioExtras(containerEl, { showToast });
+      rerender();
       showToast(isAllMode ? '已临时停用全部滤镜（点保存后永久生效）' : '已临时停用本组全部滤镜（点保存后永久生效）');
     });
 
@@ -1240,7 +1249,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
             addVibeToGroup(activeGroupId, vibeId, cfg);
             refCfg.vibeEnabled = true;
           }
-          renderStudioExtras(containerEl, { showToast });
+          rerender();
         });
       });
     }
@@ -1257,7 +1266,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
         } else if (entry._groupItem) {
           entry._groupItem.enabled = e.target.checked;
         }
-        renderStudioExtras(containerEl, { showToast });
+        rerender();
       });
 
       const gvSliderEl = card.querySelector('.hm-gv-str');
@@ -1279,19 +1288,26 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
       if (!isAllMode) {
         card.querySelector('.hm-gv-remove')?.addEventListener('click', () => {
           removeVibeFromGroup(activeGroupId, vibeId, cfg);
-          renderStudioExtras(containerEl, { showToast });
+          rerender();
           showToast(`已从「${activeGroupId}」暂移出（点保存后永久生效）`);
         });
       }
     });
   } else {
     // ---------- 页签 2：滤镜库事件 ----------
-    containerEl.querySelector('#hm-vibe-file-btn')?.addEventListener('click', () => naiv4Input.click());
+    containerEl.querySelector('#hm-vibe-file-btn')?.addEventListener('click', () => {
+      markFilePickerOpening();
+      naiv4Input.click();
+    });
 
     // 上传普通图片 → 只添加到滤镜库（不强制塞进分组）
     const vibeFile = containerEl.querySelector('#hm-vibe-file');
-    containerEl.querySelector('#hm-vibe-upload')?.addEventListener('click', () => vibeFile?.click());
+    containerEl.querySelector('#hm-vibe-upload')?.addEventListener('click', () => {
+      markFilePickerOpening();
+      vibeFile?.click();
+    });
     vibeFile?.addEventListener('change', async (e) => {
+      filePickerOpenUntil = 0;
       const file = e.target.files?.[0];
       if (!file) return;
       try {
@@ -1310,7 +1326,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
         });
         syncPresetBaselineOnly('vibeAll', '', cfg);
         saveConfig('references', true);
-        if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+        notifyVibeMutated();
         showToast('已加入滤镜库，点「编码」后即可在方案分组中选用', 'success');
       } catch (err) {
         showToast(err?.message || '上传失败', 'error');
@@ -1331,7 +1347,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
       refreshAllPresetBaselines(cfg);
       saveConfig('references', true);
       if (res.groupCount > 0) vibeSubTab = 'groups';
-      if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+      notifyVibeMutated();
       if (res.importedCount > 0) {
         showToast(`已继承 ${res.importedCount} 条滤镜与 ${res.groupCount} 个方案分组`, 'success');
       } else if (res.repairedCount > 0) {
@@ -1344,6 +1360,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
     // 滤镜库共享「换预览图」文件选择器
     const thumbFileInput = containerEl.querySelector('#hm-vibe-thumb-input');
     thumbFileInput?.addEventListener('change', async (e) => {
+      filePickerOpenUntil = 0;
       const file = e.target.files?.[0];
       const targetId = pendingThumbFilterId;
       pendingThumbFilterId = '';
@@ -1356,8 +1373,9 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
         const imgId = await saveConfigImage(compressed, targetFilter.previewImageId || '');
         targetFilter.previewImageId = imgId;
         targetFilter.thumbnail = '';
+        delete targetFilter._pendingThumbDataUrl;
         saveConfig('references', true);
-        if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+        notifyVibeMutated();
         showToast(`已更换「${targetFilter.name || '滤镜'}」的预览图`, 'success');
       } catch (err) {
         showToast(err?.message || '更换预览图失败', 'error');
@@ -1426,6 +1444,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
 
       card.querySelector('.hm-lib-thumb')?.addEventListener('click', () => {
         pendingThumbFilterId = vibeId;
+        markFilePickerOpening();
         thumbFileInput?.click();
       });
 
@@ -1451,7 +1470,7 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
         } catch (err) {
           showToast(err?.message || 'Vibe 编码失败', 'error');
         } finally {
-          if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+          notifyVibeMutated();
         }
       });
 
@@ -1467,18 +1486,18 @@ export function renderStudioExtras(containerEl, { showToast = () => {}, onVibeMu
       card.querySelector('.hm-lib-del')?.addEventListener('click', () => {
         confirmDeleteFilterId = confirmDeleteFilterId === vibeId ? '' : vibeId;
         renamingFilterId = '';
-        renderStudioExtras(containerEl, { showToast });
+        rerender();
       });
       card.querySelector('.hm-lib-del-no')?.addEventListener('click', () => {
         confirmDeleteFilterId = '';
-        renderStudioExtras(containerEl, { showToast });
+        rerender();
       });
       card.querySelector('.hm-lib-del-yes')?.addEventListener('click', async () => {
         confirmDeleteFilterId = '';
         await deleteVibeFromLibrary(vibeId, cfg);
         refreshAllPresetBaselines(cfg);
         saveConfig('references', true);
-        if (containerEl.isConnected) renderStudioExtras(containerEl, { showToast });
+        notifyVibeMutated();
         showToast('已从滤镜库删除');
       });
     });
