@@ -349,6 +349,18 @@ export function mountQuickReplyPureButton({ showToast } = {}) {
     ensureQrBarObserver(qrBar);
   }
 
+  function disconnectQrBarObserver() {
+    if (observer) {
+      try {
+        observer.disconnect();
+      } catch {
+        // 忽略
+      }
+      observer = null;
+    }
+    observedHost = null;
+  }
+
   async function syncMount({ forceAttachGlobal = false } = {}) {
     if (forceAttachGlobal) {
       pendingNativeForceAttach = true;
@@ -359,7 +371,9 @@ export function mountQuickReplyPureButton({ showToast } = {}) {
       const attachFlag = pendingNativeForceAttach;
       pendingNativeForceAttach = false;
       const handledByNative = await syncViaNativeQuickReplyApi({ forceAttachGlobal: attachFlag });
-      if (!handledByNative) {
+      if (handledByNative) {
+        disconnectQrBarObserver();
+      } else {
         syncDomFallbackInQrBar();
       }
     } catch (err) {
@@ -387,16 +401,11 @@ export function mountQuickReplyPureButton({ showToast } = {}) {
   function ensureQrBarObserver(qrBarEl) {
     if (!qrBarEl || typeof MutationObserver === 'undefined') return;
     if (observer && observedHost === qrBarEl) return;
-    if (observer) {
-      try {
-        observer.disconnect();
-      } catch {
-        // 忽略
-      }
-    }
+    disconnectQrBarObserver();
     observedHost = qrBarEl;
     observer = new MutationObserver((mutations) => {
       if (getNativeQuickReplyApi()) {
+        disconnectQrBarObserver();
         scheduleSync(40);
         return;
       }

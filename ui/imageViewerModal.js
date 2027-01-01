@@ -11,6 +11,7 @@ import {
   setActiveImageIndex,
   deleteCachedImageWithUndo,
   restoreDeletedImages,
+  ensureEntryGenParams,
   formatBytes,
 } from '../core/storage.js';
 import { getConfig, saveConfig, syncPresetAssetFieldToBaseline } from '../core/config.js';
@@ -385,6 +386,18 @@ export async function openImageViewerModal({
     const gp = ent.genParams || {};
     const pm = cur._pngMeta || {};
 
+    // 按需水合外置 gallery_params.png 完整生图参数（日常聊天零加载，打开参数面板或切图即时补齐）
+    if (cur.entry && cur.entry.hasExtParams && !cur._extParamsHydrated) {
+      cur._extParamsHydrated = true;
+      ensureEntryGenParams(cur.entry, cur.entry.md5 || effectiveMd5)
+        .then(() => {
+          if (activeViewerEl === backdrop && items[currentIndex] === cur) {
+            renderParamsPanel();
+          }
+        })
+        .catch(() => {});
+    }
+
     // 如果尚未尝试解析 PNG 内嵌元数据，异步解析一次并刷新参数面板（兼容旧图 / 无 genParams 的图）
     if (cur.src && !cur._pngMetaTried) {
       cur._pngMetaTried = true;
@@ -580,6 +593,21 @@ export async function openImageViewerModal({
       imgEl.src = cur.src;
     } else if (cur.thumbSrc) {
       imgEl.src = cur.thumbSrc;
+    }
+
+    if (cur.entry && cur.entry.hasExtParams && !cur._extParamsHydrated) {
+      cur._extParamsHydrated = true;
+      ensureEntryGenParams(cur.entry, cur.entry.md5 || effectiveMd5)
+        .then(() => {
+          if (activeViewerEl === backdrop && reqSeq === renderReqSeq) {
+            if (!effectiveRawTag) {
+              effectiveRawTag = cur.entry?.genParams?.displayPrompt || cur.entry?.genParams?.rawTag || '';
+            }
+            renderStylePicker();
+            renderParamsPanel();
+          }
+        })
+        .catch(() => {});
     }
 
     renderThumbs();

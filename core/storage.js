@@ -29,6 +29,7 @@ export const LEGACY_IDB_VERSION = 6;
 export const IDB_STORE = 'tupianhuancun';
 export const IDB_METADATA_KEY = 'tupianshuju';
 export const GALLERY_INDEX_MANIFEST = 'gallery_index';
+export const GALLERY_PARAMS_MANIFEST = 'gallery_params';
 export const DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER = 'drawing_dreams_gallery';
 export const DRAWING_DREAMS_AUDIT_FOLDER = 'drawing_dreams_audit';
 export const LEGACY_HUIMENG_GALLERY_FALLBACK_FOLDER = 'huimeng_gallery';
@@ -137,9 +138,15 @@ function ensureFlushListeners() {
 }
 
 let tagFingerprintMap = null;
+let tagFingerprintLegacyFlag = null;
+
+function isLegacyCompatEnabled() {
+  return Boolean(getConfig()?.general?.legacyCompatScan);
+}
 
 function invalidateTagFingerprintIndex() {
   tagFingerprintMap = null;
+  tagFingerprintLegacyFlag = null;
 }
 
 export function invalidateIdbMetadataCache() {
@@ -151,6 +158,7 @@ export function invalidateIdbMetadataCache() {
     legacyDbExistsCache = null;
   }
   tagFingerprintMap = null;
+  tagFingerprintLegacyFlag = null;
 }
 
 function generateUUID() {
@@ -286,19 +294,39 @@ async function idbDelete(id) {
   });
 }
 
+let idbDatabasesQueryPromise = null;
+
+async function queryExistingIdbNames() {
+  if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') return null;
+  if (!idbDatabasesQueryPromise) {
+    idbDatabasesQueryPromise = Promise.resolve()
+      .then(() => indexedDB.databases())
+      .then((list) => {
+        if (!Array.isArray(list)) return null;
+        const names = new Set();
+        for (const item of list) {
+          if (item && item.name) names.add(item.name);
+        }
+        primaryDbExistsCache = names.has(IDB_NAME);
+        legacyDbExistsCache = names.has(LEGACY_IDB_NAME);
+        return names;
+      })
+      .catch(() => null)
+      .finally(() => {
+        idbDatabasesQueryPromise = null;
+      });
+  }
+  return idbDatabasesQueryPromise;
+}
+
 async function hasExistingGalleryIdb() {
   if (dbInstance || primaryDbExistsCache === true) return true;
+  if (primaryDbExistsCache === false) return false;
   if (typeof indexedDB === 'undefined') return false;
   if (typeof indexedDB.databases === 'function') {
-    try {
-      const list = await indexedDB.databases();
-      if (Array.isArray(list)) {
-        const exists = list.some((d) => d && d.name === IDB_NAME);
-        if (exists) primaryDbExistsCache = true;
-        return exists;
-      }
-    } catch {
-      // 不支持枚举时回退常规打开主库
+    const names = await queryExistingIdbNames();
+    if (names) {
+      return Boolean(primaryDbExistsCache);
     }
   }
   return true;
@@ -315,14 +343,9 @@ export async function hasExistingLegacyGalleryIdb() {
     legacyDbExistsCache = false;
     return false;
   }
-  try {
-    const list = await indexedDB.databases();
-    if (Array.isArray(list)) {
-      legacyDbExistsCache = list.some((d) => d && d.name === LEGACY_IDB_NAME);
-      return legacyDbExistsCache;
-    }
-  } catch {
-    // 枚举异常时视为不存在，绝不盲目 open 创建旧库
+  const names = await queryExistingIdbNames();
+  if (names) {
+    return Boolean(legacyDbExistsCache);
   }
   legacyDbExistsCache = false;
   return false;
@@ -607,6 +630,14 @@ export async function loadLegacyStegoStorage(forceReload = false) {
   return legacyStegoPromise;
 }
 
+export function isLegacyStegoReady() {
+  return legacyStegoLoaded;
+}
+
+let memoLegacyS1 = undefined;
+let memoLegacyS2 = undefined;
+let memoLegacyMerged = null;
+
 function getLegacyServerStorage() {
   const ctx = getStContext();
   const fromSettings = ctx.extensionSettings?.[LEGACY_EXTENSION_ID]?.jiuguanStorage;
@@ -615,6 +646,9 @@ function getLegacyServerStorage() {
   if (!s1 && !s2) return {};
   if (!s2) return s1;
   if (!s1) return s2;
+  if (memoLegacyMerged && memoLegacyS1 === s1 && memoLegacyS2 === s2) {
+    return memoLegacyMerged;
+  }
   // 合并两份旧版索引（同名 MD5 合并图片列表，避免丢旧图）
   const merged = { ...s2 };
   for (const [md5Key, group] of Object.entries(s1)) {
@@ -631,14 +665,167 @@ function getLegacyServerStorage() {
       };
     }
   }
+  memoLegacyS1 = s1;
+  memoLegacyS2 = s2;
+  memoLegacyMerged = merged;
   return merged;
 }
 
 let galleryInitPromise = null;
+let galleryParamsInitPromise = null;
+let gallerySlimScheduled = false;
+
+const SLIM_GEN_PARAMS_KEYS = new Set([
+  'characterName',
+  'category',
+  'isAuditTest',
+  'auditLabel',
+  'styleName',
+  'model',
+  'editedTag',
+]);
+
+function getEntryParamKey(entry, md5Key = '') {
+  if (!entry || typeof entry !== 'object') return '';
+  if (entry.uuid) return String(entry.uuid);
+  if (entry.path) return normalizeDeletePath(entry.path);
+  if (md5Key && entry.date) return `${md5Key}_${entry.date}`;
+  return '';
+}
+
+function buildSlimGenParamsStub(gp) {
+  if (!gp || typeof gp !== 'object') return null;
+  const stub = {};
+  if (gp.characterName) stub.characterName = gp.characterName;
+  if (gp.category) stub.category = gp.category;
+  if (gp.isAuditTest === true) stub.isAuditTest = true;
+  if (gp.auditLabel) stub.auditLabel = gp.auditLabel;
+  if (gp.styleName) stub.styleName = gp.styleName;
+  if (gp.model) stub.model = gp.model;
+  if (gp.editedTag && gp.editedTag !== gp.rawTag) {
+    stub.editedTag = gp.editedTag;
+  }
+  return Object.keys(stub).length > 0 ? stub : null;
+}
+
+function isHeavyInlineGenParams(gp) {
+  if (!gp || typeof gp !== 'object') return false;
+  for (const k of Object.keys(gp)) {
+    if (!SLIM_GEN_PARAMS_KEYS.has(k)) return true;
+  }
+  return false;
+}
+
+export async function ensureGalleryParamsStore() {
+  if (isServerManifestLoaded(GALLERY_PARAMS_MANIFEST)) {
+    return peekServerManifest(GALLERY_PARAMS_MANIFEST, {});
+  }
+  if (galleryParamsInitPromise) return galleryParamsInitPromise;
+  galleryParamsInitPromise = loadServerManifest(GALLERY_PARAMS_MANIFEST, {}).finally(() => {
+    galleryParamsInitPromise = null;
+  });
+  return galleryParamsInitPromise;
+}
+
+function attachHydratedParamsFromMap(entry, paramsMap, md5Key = '') {
+  if (!entry || typeof entry !== 'object' || !paramsMap || typeof paramsMap !== 'object') {
+    return entry?.genParams || null;
+  }
+  const key = getEntryParamKey(entry, md5Key || entry.md5 || '');
+  const ext = key ? paramsMap[key] : null;
+  if (ext && typeof ext === 'object') {
+    entry.genParams = entry.genParams ? { ...ext, ...entry.genParams, ...ext } : { ...ext };
+  }
+  return entry.genParams || null;
+}
 
 /**
- * 初始化外置图库索引（user/images/drawing_dreams_data/gallery_index.png，自动搬家兼容旧 huimeng_data）
- * - 自动将早期版本写在 settings.json (cfg.storage.serverStorage) 里的索引无损迁出并清空，彻底消除 settings.json 体积膨胀
+ * 按需为单张图片条目水合完整生成参数（打开单张看图器 / 编辑 Tag / 局部重绘时调用，日常聊天零开销）
+ */
+export async function ensureEntryGenParams(entry, md5Key = '') {
+  if (!entry || typeof entry !== 'object') return null;
+  if (entry.source && entry.source !== 'server') {
+    return entry.genParams || null;
+  }
+  if (!entry.hasExtParams && isHeavyInlineGenParams(entry.genParams)) {
+    return entry.genParams;
+  }
+  if (isServerManifestLoaded(GALLERY_PARAMS_MANIFEST)) {
+    return attachHydratedParamsFromMap(entry, peekServerManifest(GALLERY_PARAMS_MANIFEST, {}), md5Key);
+  }
+  const paramsMap = await ensureGalleryParamsStore();
+  return attachHydratedParamsFromMap(entry, paramsMap, md5Key);
+}
+
+function hasUnmigratedHeavyServerParams(serverIndex) {
+  if (!serverIndex || typeof serverIndex !== 'object') return false;
+  for (const group of Object.values(serverIndex)) {
+    if (!group || !Array.isArray(group.images)) continue;
+    for (const img of group.images) {
+      if (img && (!img.hasExtParams || isHeavyInlineGenParams(img.genParams)) && isHeavyInlineGenParams(img.genParams)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function scheduleSlimGalleryIndexMigration() {
+  if (gallerySlimScheduled) return;
+  gallerySlimScheduled = true;
+  const runner = async () => {
+    try {
+      const serverIndex = peekServerManifest(GALLERY_INDEX_MANIFEST, {});
+      if (!hasUnmigratedHeavyServerParams(serverIndex)) return;
+      const paramsMap = await ensureGalleryParamsStore();
+      let paramsChanged = false;
+      const pendingSlimTargets = [];
+
+      for (const [md5Key, group] of Object.entries(serverIndex)) {
+        if (!group || !Array.isArray(group.images)) continue;
+        for (const img of group.images) {
+          if (!img || !isHeavyInlineGenParams(img.genParams)) continue;
+          const pKey = getEntryParamKey(img, md5Key);
+          if (!pKey) continue;
+          paramsMap[pKey] = { ...(paramsMap[pKey] || {}), ...img.genParams };
+          paramsChanged = true;
+          pendingSlimTargets.push(img);
+        }
+      }
+
+      if (!paramsChanged || pendingSlimTargets.length === 0) return;
+
+      // 先将完整参数安全落盘至 gallery_params.png，确认成功后再瘦身 gallery_index.png，杜绝中途关闭丢参数
+      const savedParamsOk = await saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap, { immediate: true });
+      if (!savedParamsOk) return;
+
+      for (const img of pendingSlimTargets) {
+        img.genParams = buildSlimGenParamsStub(img.genParams);
+        img.hasExtParams = true;
+      }
+      await saveServerManifest(GALLERY_INDEX_MANIFEST, serverIndex, { immediate: true });
+    } catch {
+      // 空闲期迁移异常静默忽略，内存与原索引仍完整保留
+    } finally {
+      gallerySlimScheduled = false;
+    }
+  };
+
+  if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+    window.requestIdleCallback(() => {
+      runner();
+    }, { timeout: 6000 });
+  } else {
+    setTimeout(() => {
+      runner();
+    }, 3200);
+  }
+}
+
+/**
+ * 初始化外置图库轻量索引（user/images/drawing_dreams_data/gallery_index.png，自动搬家兼容旧 huimeng_data）
+ * - 启动期仅加载轻量索引，重型生图参数独立存放于 gallery_params.png 按需懒加载
+ * - 若检测到历史未拆分的臃肿内联 genParams，自动在浏览器空闲期无损拆分瘦身，不阻塞首屏启动
  */
 export async function initServerGalleryStorage() {
   if (galleryInitPromise) return galleryInitPromise;
@@ -675,6 +862,9 @@ export async function initServerGalleryStorage() {
       if (mergedAny) {
         await saveServerManifest(GALLERY_INDEX_MANIFEST, serverIndex, { immediate: true });
       }
+    }
+    if (hasUnmigratedHeavyServerParams(serverIndex)) {
+      scheduleSlimGalleryIndexMigration();
     }
     invalidateTagFingerprintIndex();
     return serverIndex;
@@ -1150,9 +1340,10 @@ export async function getMergedImagesByMd5(md5Key) {
 
   let preferredIndex = 0;
   let hasPrimaryIndex = false;
+  const legacyEnabled = isLegacyCompatEnabled();
 
-  // 1) 原版酒馆服务端索引（只读兼容）
-  const legacyServer = getLegacyServerStorage()[md5Key];
+  // 1) 原版酒馆服务端索引（仅开启旧版兼容扫描时只读合并）
+  const legacyServer = legacyEnabled ? getLegacyServerStorage()[md5Key] : null;
   if (legacyServer && Array.isArray(legacyServer.images)) {
     preferredIndex = legacyServer.index || 0;
     for (const img of legacyServer.images) {
@@ -1164,11 +1355,11 @@ export async function getMergedImagesByMd5(md5Key) {
   const [hmServerMap, metadata, legacyMetadata] = await Promise.all([
     ensureHuimengServerStorage(),
     getIdbMetadata(),
-    getLegacyIdbMetadata(),
+    legacyEnabled ? getLegacyIdbMetadata() : Promise.resolve({}),
   ]);
 
-  // 2) 历史旧库浏览器 IndexedDB (chatu8_gallery -> tupianhuancun，仅当已存在时只读兼容)
-  const legacyDbEntry = legacyMetadata[md5Key];
+  // 2) 历史旧库浏览器 IndexedDB (chatu8_gallery -> tupianhuancun，仅开启旧版兼容且已存在时只读合并)
+  const legacyDbEntry = legacyEnabled ? legacyMetadata[md5Key] : null;
   if (legacyDbEntry && Array.isArray(legacyDbEntry.images)) {
     preferredIndex = legacyDbEntry.index ?? preferredIndex;
     for (const img of legacyDbEntry.images) {
@@ -1361,7 +1552,8 @@ function buildCompactTagFingerprint(text) {
 }
 
 async function getTagFingerprintMap() {
-  if (tagFingerprintMap) return tagFingerprintMap;
+  const legacyEnabled = isLegacyCompatEnabled();
+  if (tagFingerprintMap && tagFingerprintLegacyFlag === legacyEnabled) return tagFingerprintMap;
   const map = new Map();
   const indexBucket = (bucket) => {
     if (!bucket || typeof bucket !== 'object') return;
@@ -1383,14 +1575,17 @@ async function getTagFingerprintMap() {
   };
   const [metadata, legacyMetadata, hmServer] = await Promise.all([
     getIdbMetadata(),
-    getLegacyIdbMetadata(),
+    legacyEnabled ? getLegacyIdbMetadata() : Promise.resolve({}),
     ensureHuimengServerStorage(),
   ]);
   indexBucket(hmServer);
   indexBucket(metadata);
-  indexBucket(legacyMetadata);
-  indexBucket(getLegacyServerStorage());
+  if (legacyEnabled) {
+    indexBucket(legacyMetadata);
+    indexBucket(getLegacyServerStorage());
+  }
   tagFingerprintMap = map;
+  tagFingerprintLegacyFlag = legacyEnabled;
   return map;
 }
 
@@ -1410,19 +1605,21 @@ export async function findCachedImageForTag(rawContent, normalizedTag = '') {
     if (direct) return direct;
   }
 
+  const legacyEnabled = isLegacyCompatEnabled();
+
   // 2) 全内存检查常见旧版 MD5 变体（零额外 I/O）
   const [metadata, legacyMetadata, hmServer] = await Promise.all([
     getIdbMetadata(),
-    getLegacyIdbMetadata(),
+    legacyEnabled ? getLegacyIdbMetadata() : Promise.resolve({}),
     ensureHuimengServerStorage(),
   ]);
-  const legacyServer = getLegacyServerStorage();
+  const legacyServer = legacyEnabled ? getLegacyServerStorage() : {};
   const hasMd5Bucket = (k) =>
     Boolean(
       (hmServer[k]?.images && hmServer[k].images.length > 0) ||
       (metadata[k]?.images && metadata[k].images.length > 0) ||
-      (legacyMetadata[k]?.images && legacyMetadata[k].images.length > 0) ||
-      (legacyServer[k]?.images && legacyServer[k].images.length > 0)
+      (legacyEnabled && legacyMetadata[k]?.images && legacyMetadata[k].images.length > 0) ||
+      (legacyEnabled && legacyServer[k]?.images && legacyServer[k].images.length > 0)
     );
 
   const rawStr = typeof rawContent === 'string' ? rawContent : '';
@@ -1627,7 +1824,10 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
         }
       }
 
-      const hmServer = await ensureHuimengServerStorage();
+      const [hmServer, paramsMap] = await Promise.all([
+        ensureHuimengServerStorage(),
+        ensureGalleryParamsStore(),
+      ]);
       const entryObj = {
         uuid,
         path: imagePath,
@@ -1638,8 +1838,13 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
         format,
         size: imageBytes.byteLength,
         thumbnail_size: thumbBytes ? thumbBytes.byteLength : 0,
-        genParams: enrichedGenParams,
+        genParams: buildSlimGenParamsStub(enrichedGenParams),
+        hasExtParams: true,
       };
+      const paramKey = getEntryParamKey(entryObj, md5Key);
+      if (paramKey) {
+        paramsMap[paramKey] = enrichedGenParams;
+      }
 
       if (!hmServer[md5Key]) {
         hmServer[md5Key] = { images: [entryObj], index: 0, change: '', rawTag };
@@ -1653,12 +1858,15 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
       const newIndex = Math.max(0, merged.images.length - 1);
       hmServer[md5Key].index = newIndex;
       invalidateTagFingerprintIndex();
-      await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+      await Promise.all([
+        saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }),
+        paramKey ? saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap) : Promise.resolve(true),
+      ]);
 
       return {
         md5: md5Key,
         src: normalizeServerUrl(imagePath),
-        entry: { ...entryObj, source: 'server' },
+        entry: { ...entryObj, genParams: enrichedGenParams, source: 'server' },
         index: newIndex,
         total: merged.images.length,
         images: merged.images,
@@ -1735,10 +1943,19 @@ export async function saveImageToCache(rawTag, dataUrl, { genParams = null } = {
 
 /**
  * 列出所有缓存图片（用于图库画廊与空间统计，按时间倒序）
+ * - 默认水合外置 gallery_params.png 以支持按提示词全文搜索与图库大图参数展示；仅统计空间时可传 includeFullParams: false 跳过参数加载
  */
-export async function listAllCachedImages() {
+export async function listAllCachedImages({ includeFullParams = true } = {}) {
   const items = [];
   const seen = new Set();
+  const legacyEnabled = isLegacyCompatEnabled();
+
+  const [metadata, legacyMetadata, hmServer, paramsMap] = await Promise.all([
+    getIdbMetadata(),
+    legacyEnabled ? getLegacyIdbMetadata() : Promise.resolve({}),
+    ensureHuimengServerStorage(),
+    includeFullParams ? ensureGalleryParamsStore() : Promise.resolve(null),
+  ]);
 
   const collect = (bucket, source) => {
     if (!bucket || typeof bucket !== 'object') return;
@@ -1750,11 +1967,20 @@ export async function listAllCachedImages() {
         const key = `${source}_${img.uuid || img.path || img.date}`;
         if (seen.has(key)) continue;
         seen.add(key);
+        let effectiveGenParams = img.genParams || null;
+        if (source === 'server' && paramsMap) {
+          const pKey = getEntryParamKey(img, md5Key);
+          const extGp = pKey ? paramsMap[pKey] : null;
+          if (extGp && typeof extGp === 'object') {
+            effectiveGenParams = effectiveGenParams ? { ...effectiveGenParams, ...extGp } : { ...extGp };
+          }
+        }
         items.push({
           ...img,
+          genParams: effectiveGenParams,
           md5: md5Key,
           source,
-          rawTag: img.genParams?.rawTag || groupPrompt || '',
+          rawTag: effectiveGenParams?.rawTag || groupPrompt || '',
           date: img.date || 0,
           size: Number(img.size) || 0,
           thumbnail_size: Number(img.thumbnail_size) || 0,
@@ -1763,22 +1989,19 @@ export async function listAllCachedImages() {
     }
   };
 
-  const [metadata, legacyMetadata, hmServer] = await Promise.all([
-    getIdbMetadata(),
-    getLegacyIdbMetadata(),
-    ensureHuimengServerStorage(),
-  ]);
   collect(hmServer, 'server');
   collect(metadata, 'db');
-  collect(legacyMetadata, 'legacy-db');
-  collect(getLegacyServerStorage(), 'legacy-server');
+  if (legacyEnabled) {
+    collect(legacyMetadata, 'legacy-db');
+    collect(getLegacyServerStorage(), 'legacy-server');
+  }
 
   items.sort((a, b) => (b.date || 0) - (a.date || 0));
   return items;
 }
 
 export async function getStorageStats() {
-  const items = await listAllCachedImages();
+  const items = await listAllCachedImages({ includeFullParams: false });
   let totalBytes = 0;
   let dbCount = 0;
   let primaryDbCount = 0;
@@ -1947,25 +2170,38 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
 
   if (item.source === 'server') {
     const ctx = getStContext();
-    const hmServer = await ensureHuimengServerStorage();
+    const [hmServer, paramsMap] = await Promise.all([
+      ensureHuimengServerStorage(),
+      ensureGalleryParamsStore(),
+    ]);
     const group = hmServer[item.md5];
     if (group && Array.isArray(group.images)) {
       const idx = group.images.findIndex((x) => matchGalleryImageEntry(x, item));
       if (idx !== -1) {
         const removed = group.images[idx];
+        const paramKey = getEntryParamKey(removed, item.md5);
+        const fullGenParams =
+          paramKey && paramsMap[paramKey]
+            ? { ...(removed.genParams || {}), ...paramsMap[paramKey] }
+            : removed.genParams || null;
         let undoRecord = null;
         if (captureUndo) {
           const fullBytes = await fetchUrlBytesSafe(removed.path);
           const thumbBytes = await fetchUrlBytesSafe(removed.thumbnail_path);
           if (fullBytes) {
-            const charName = removed.genParams?.characterName || (ctx.currentCharacterName ? ctx.currentCharacterName() : '');
+            const charName =
+              fullGenParams?.characterName || (ctx.currentCharacterName ? ctx.currentCharacterName() : '');
+            const snapshotEntry = JSON.parse(JSON.stringify(removed));
+            if (fullGenParams) {
+              snapshotEntry.genParams = JSON.parse(JSON.stringify(fullGenParams));
+            }
             undoRecord = {
               source: 'server',
               md5: item.md5,
-              rawTag: group.rawTag || group.change || removed.genParams?.rawTag || '',
+              rawTag: group.rawTag || group.change || fullGenParams?.rawTag || '',
               originalIndex: idx,
               prevGroupIndex: Number.isInteger(group.index) ? group.index : 0,
-              entry: JSON.parse(JSON.stringify(removed)),
+              entry: snapshotEntry,
               fullBytes,
               thumbBytes,
               charName,
@@ -1974,6 +2210,11 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
         }
 
         group.images.splice(idx, 1);
+        let paramsDirty = false;
+        if (paramKey && Object.prototype.hasOwnProperty.call(paramsMap, paramKey)) {
+          delete paramsMap[paramKey];
+          paramsDirty = true;
+        }
         for (const p of [removed.path, removed.thumbnail_path].filter(Boolean)) {
           await deleteServerFile(p);
         }
@@ -1983,7 +2224,10 @@ export async function deleteCachedImageWithUndo(item, { captureUndo = true } = {
           group.index = group.images.length - 1;
         }
         invalidateTagFingerprintIndex();
-        await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+        await Promise.all([
+          saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }),
+          paramsDirty ? saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap) : Promise.resolve(true),
+        ]);
         return { deleted: true, undoRecord };
       }
     }
@@ -2023,15 +2267,20 @@ export async function restoreDeletedImages(undoRecords) {
   // 无论原记录是浏览器 db / legacy-db 还是 server，撤销恢复优先回写到酒馆正常存储空间；若离线则回退写入主库 drawing_dreams_gallery
   const allToRestore = [...dbRecords, ...serverRecords];
   if (allToRestore.length > 0) {
-    const hmServer = await ensureHuimengServerStorage();
+    const [hmServer, paramsMap] = await Promise.all([
+      ensureHuimengServerStorage(),
+      ensureGalleryParamsStore(),
+    ]);
     let primaryMeta = null;
+    let paramsDirty = false;
     for (const rec of allToRestore) {
       const entry = JSON.parse(JSON.stringify(rec.entry));
+      const fullGp = entry.genParams ? JSON.parse(JSON.stringify(entry.genParams)) : null;
       const format = entry.format || 'png';
       const ts = entry.date || Date.now();
       const folder = isAuditGalleryItem(entry)
         ? DRAWING_DREAMS_AUDIT_FOLDER
-        : rec.charName || entry.genParams?.characterName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
+        : rec.charName || fullGp?.characterName || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
       try {
         const up = await uploadServerFile({
           base64: uint8ToBase64(rec.fullBytes),
@@ -2056,6 +2305,14 @@ export async function restoreDeletedImages(undoRecords) {
           }
         }
 
+        const paramKey = getEntryParamKey(entry, rec.md5);
+        if (fullGp && paramKey) {
+          paramsMap[paramKey] = fullGp;
+          paramsDirty = true;
+          entry.genParams = buildSlimGenParamsStub(fullGp);
+          entry.hasExtParams = true;
+        }
+
         if (!hmServer[rec.md5]) {
           hmServer[rec.md5] = { images: [], index: 0, change: '', rawTag: rec.rawTag || '' };
         }
@@ -2072,8 +2329,9 @@ export async function restoreDeletedImages(undoRecords) {
         md5Set.add(rec.md5);
         restoredEntries.push({
           ...entry,
+          genParams: fullGp || entry.genParams,
           md5: rec.md5,
-          rawTag: rec.rawTag || group.rawTag || entry.genParams?.rawTag || '',
+          rawTag: rec.rawTag || group.rawTag || fullGp?.rawTag || '',
           source: 'server',
         });
       } catch {
@@ -2081,6 +2339,8 @@ export async function restoreDeletedImages(undoRecords) {
         try {
           const uuid = entry.uuid || generateUUID();
           entry.uuid = uuid;
+          entry.genParams = fullGp || entry.genParams;
+          delete entry.hasExtParams;
           delete entry.path;
           delete entry.thumbnail_path;
           await idbPut({
@@ -2121,7 +2381,10 @@ export async function restoreDeletedImages(undoRecords) {
     }
     if (serverRestoredCount > 0) {
       invalidateTagFingerprintIndex();
-      await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+      await Promise.all([
+        saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }),
+        paramsDirty ? saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap) : Promise.resolve(true),
+      ]);
     }
     if (dbFallbackRestoredCount > 0 && primaryMeta) {
       await setIdbMetadata(primaryMeta);
@@ -2172,15 +2435,24 @@ export async function pruneCacheOlderThanDays(days) {
     await setIdbMetadata(metadata);
   }
 
-  // 2) 清理绘梦自身酒馆外置索引及图片文件
-  const hmServer = await ensureHuimengServerStorage();
+  // 2) 清理绘梦自身酒馆外置索引、外置参数清单及图片文件
+  const [hmServer, paramsMap] = await Promise.all([
+    ensureHuimengServerStorage(),
+    ensureGalleryParamsStore(),
+  ]);
   let serverDirty = false;
+  let paramsDirty = false;
   for (const md5Key of Object.keys(hmServer)) {
     const group = hmServer[md5Key];
     if (!group || !Array.isArray(group.images)) continue;
     const kept = [];
     for (const img of group.images) {
       if (!img.isVideo && (img.date || 0) < cutoff) {
+        const pKey = getEntryParamKey(img, md5Key);
+        if (pKey && Object.prototype.hasOwnProperty.call(paramsMap, pKey)) {
+          delete paramsMap[pKey];
+          paramsDirty = true;
+        }
         for (const p of [img.path, img.thumbnail_path].filter(Boolean)) {
           await deleteServerFile(p);
         }
@@ -2199,7 +2471,10 @@ export async function pruneCacheOlderThanDays(days) {
   }
   if (serverDirty) {
     invalidateTagFingerprintIndex();
-    await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+    await Promise.all([
+      saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }),
+      paramsDirty ? saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap) : Promise.resolve(true),
+    ]);
   }
 
   return removedCount;
@@ -2211,10 +2486,11 @@ export async function pruneCacheOlderThanDays(days) {
  * - 上传校验成功后按需清理对应浏览器 IndexedDB 二进制块，释放浏览器缓存占用（不动旧库 vocabularies/tags 等其他表）
  */
 export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBrowserCache = true } = {}) {
-  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+  const [metadata, legacyMetadata, hmServer, paramsMap] = await Promise.all([
     getIdbMetadata(true),
     getLegacyIdbMetadata(true),
     ensureHuimengServerStorage(),
+    ensureGalleryParamsStore(),
   ]);
   const ctx = getStContext();
   const fallbackChar = (ctx.currentCharacterName ? ctx.currentCharacterName() : '') || DRAWING_DREAMS_GALLERY_FALLBACK_FOLDER;
@@ -2245,6 +2521,7 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
   let primaryIdbChanged = false;
   let legacyIdbChanged = false;
   let serverChanged = false;
+  let paramsChanged = false;
   const migratedPrimaryByMd5 = new Map();
   const migratedLegacyByMd5 = new Map();
 
@@ -2316,6 +2593,7 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
       }
 
       const rawTag = group.rawTag || group.change || img.genParams?.rawTag || '';
+      const fullGp = img.genParams || (rawTag ? { rawTag } : null);
       const serverEntry = {
         uuid: img.uuid,
         path: mainUp.path,
@@ -2326,8 +2604,14 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
         format,
         size: fullBytes.byteLength,
         thumbnail_size: thumbByteLen,
-        genParams: img.genParams || (rawTag ? { rawTag } : null),
+        genParams: buildSlimGenParamsStub(fullGp),
+        hasExtParams: Boolean(fullGp),
       };
+      const paramKey = getEntryParamKey(serverEntry, md5Key);
+      if (fullGp && paramKey) {
+        paramsMap[paramKey] = fullGp;
+        paramsChanged = true;
+      }
 
       if (!hmServer[md5Key]) {
         hmServer[md5Key] = {
@@ -2354,7 +2638,10 @@ export async function migrateBrowserGalleryToServer({ onProgress = null, cleanBr
 
   if (serverChanged) {
     invalidateTagFingerprintIndex();
-    await saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true });
+    await Promise.all([
+      saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }),
+      paramsChanged ? saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap, { immediate: true }) : Promise.resolve(true),
+    ]);
   }
 
   if (cleanBrowserCache) {
@@ -2577,10 +2864,11 @@ export async function deleteCachedImagesBatch(items, { captureUndo = false } = {
   const needLegacyDb = validItems.some((it) => it.source === 'legacy-db');
   const needServer = validItems.some((it) => it.source === 'server');
 
-  const [metadata, legacyMetadata, hmServer] = await Promise.all([
+  const [metadata, legacyMetadata, hmServer, paramsMap] = await Promise.all([
     needDb ? getIdbMetadata() : Promise.resolve(null),
     needLegacyDb ? getLegacyIdbMetadata() : Promise.resolve(null),
     needServer ? ensureHuimengServerStorage() : Promise.resolve(null),
+    needServer ? ensureGalleryParamsStore() : Promise.resolve(null),
   ]);
 
   const ctx = needServer ? getStContext() : null;
@@ -2589,6 +2877,7 @@ export async function deleteCachedImagesBatch(items, { captureUndo = false } = {
   let dbDirty = false;
   let legacyDbDirty = false;
   let serverDirty = false;
+  let paramsDirty = false;
 
   const matchedTasks = [];
   const dbDeleteKeys = [];
@@ -2606,7 +2895,16 @@ export async function deleteCachedImagesBatch(items, { captureUndo = false } = {
 
     const prevGroupIndex = Number.isInteger(group.index) ? group.index : 0;
     const removed = group.images[idx];
-    const rawTag = group.rawTag || group.change || removed.genParams?.rawTag || '';
+    let fullGenParams = removed.genParams || null;
+    if (src === 'server' && paramsMap) {
+      const pKey = getEntryParamKey(removed, item.md5);
+      if (pKey && paramsMap[pKey]) {
+        fullGenParams = { ...(removed.genParams || {}), ...paramsMap[pKey] };
+        delete paramsMap[pKey];
+        paramsDirty = true;
+      }
+    }
+    const rawTag = group.rawTag || group.change || fullGenParams?.rawTag || '';
 
     group.images.splice(idx, 1);
     if (group.images.length === 0) {
@@ -2622,8 +2920,8 @@ export async function deleteCachedImagesBatch(items, { captureUndo = false } = {
       rawTag,
       originalIndex: idx,
       prevGroupIndex,
-      removed,
-      charName: removed.genParams?.characterName || defaultCharName,
+      removed: fullGenParams ? { ...removed, genParams: fullGenParams } : removed,
+      charName: fullGenParams?.characterName || defaultCharName,
     });
 
     if (src === 'db') {
@@ -2703,6 +3001,7 @@ export async function deleteCachedImagesBatch(items, { captureUndo = false } = {
     dbDirty ? setIdbMetadata(metadata) : Promise.resolve(),
     legacyDbDirty ? setLegacyIdbMetadata(legacyMetadata) : Promise.resolve(),
     serverDirty ? saveServerManifest(GALLERY_INDEX_MANIFEST, hmServer, { immediate: true }) : Promise.resolve(),
+    paramsDirty ? saveServerManifest(GALLERY_PARAMS_MANIFEST, paramsMap) : Promise.resolve(),
     runBoundedConcurrency(dbDeleteKeys, 6, (key) => idbDelete(key).catch(() => {})),
     runBoundedConcurrency(legacyDbDeleteKeys, 6, (key) => legacyIdbDelete(key).catch(() => {})),
     runBoundedConcurrency(serverDeletePaths, 6, (p) => deleteServerFile(p).catch(() => {})),

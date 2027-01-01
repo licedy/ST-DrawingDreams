@@ -309,20 +309,39 @@ export async function initServerConfigRegistry() {
   return loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
 }
 
+let configIdbDatabasesQueryPromise = null;
+
+async function queryExistingConfigIdbNames() {
+  if (typeof indexedDB === 'undefined' || typeof indexedDB.databases !== 'function') return null;
+  if (!configIdbDatabasesQueryPromise) {
+    configIdbDatabasesQueryPromise = Promise.resolve()
+      .then(() => indexedDB.databases())
+      .then((list) => {
+        if (!Array.isArray(list)) return null;
+        const names = new Set();
+        for (const item of list) {
+          if (item && item.name) names.add(item.name);
+        }
+        primaryConfigDbExistsCache = names.has(CONFIG_IDB_NAME);
+        legacyConfigDbExistsCache = names.has(LEGACY_CONFIG_IDB_NAME);
+        return names;
+      })
+      .catch(() => null)
+      .finally(() => {
+        configIdbDatabasesQueryPromise = null;
+      });
+  }
+  return configIdbDatabasesQueryPromise;
+}
+
 async function hasExistingPrimaryConfigIdb() {
-  if (configDbInstance) return true;
-  if (primaryConfigDbExistsCache === true) return true;
+  if (configDbInstance || primaryConfigDbExistsCache === true) return true;
+  if (primaryConfigDbExistsCache === false) return false;
   if (typeof indexedDB === 'undefined') return false;
   if (typeof indexedDB.databases === 'function') {
-    try {
-      const list = await indexedDB.databases();
-      if (Array.isArray(list)) {
-        const exists = list.some((d) => d && d.name === CONFIG_IDB_NAME);
-        if (exists) primaryConfigDbExistsCache = true;
-        return exists;
-      }
-    } catch {
-      return false;
+    const names = await queryExistingConfigIdbNames();
+    if (names) {
+      return Boolean(primaryConfigDbExistsCache);
     }
   }
   return false;
@@ -339,15 +358,12 @@ export async function hasExistingLegacyConfigIdb() {
     legacyConfigDbExistsCache = false;
     return false;
   }
-  try {
-    const list = await indexedDB.databases();
-    legacyConfigDbExistsCache =
-      Array.isArray(list) && list.some((d) => d && d.name === LEGACY_CONFIG_IDB_NAME);
-    return legacyConfigDbExistsCache;
-  } catch {
-    legacyConfigDbExistsCache = false;
-    return false;
+  const names = await queryExistingConfigIdbNames();
+  if (names) {
+    return Boolean(legacyConfigDbExistsCache);
   }
+  legacyConfigDbExistsCache = false;
+  return false;
 }
 
 async function openLegacyConfigImagesDB() {
@@ -2675,6 +2691,7 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
     let recoveredPreviews = 0;
     let cleanedIdbCount = 0;
     let cfgChanged = false;
+    let registryChanged = false;
     const assetMap = getSyncedAssetPathsMap(cfg);
     const registry = await loadServerManifest(CONFIG_REGISTRY_MANIFEST, {});
     // 双向对齐 assetPaths 与 config_registry（优先保留新目录 drawing_dreams_config 路径）
@@ -2719,6 +2736,7 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
             mimeType: canonicalEntry.mimeType || '',
             date: canonicalEntry.date || Date.now(),
           };
+          registryChanged = true;
         }
         // 清理可能残留的旧 /huimeng_config/ 副本文件
         for (const oldP of new Set([assetPath, regPath].filter(isLegacyHuimengConfigPath))) {
@@ -2733,6 +2751,7 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
         await saveConfigImage(dataUrl, id);
         migratedCount++;
         cfgChanged = true;
+        registryChanged = true;
         return true;
       } catch {
         return false;
@@ -2764,6 +2783,7 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
             mimeType: 'application/json',
             date: canonicalEntry.date || Date.now(),
           };
+          registryChanged = true;
         }
         for (const oldP of new Set([assetPath, regPath].filter(isLegacyHuimengConfigPath))) {
           await deleteServerFile(oldP);
@@ -2777,6 +2797,7 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
         await saveConfigText(txt, id);
         migratedCount++;
         cfgChanged = true;
+        registryChanged = true;
         return true;
       } catch {
         return false;
@@ -2877,8 +2898,10 @@ export function syncConfigAssetsToServer(cfg = getConfig(), { cleanBrowserCache 
       }
     }
 
-    // 4) 立即刷盘 config_registry
-    await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry, { immediate: true });
+    // 4) 仅在 config_registry 实际发生新增或迁移变动时才刷盘，彻底消除每次刷新酒馆的无意义重传
+    if (registryChanged || migratedCount > 0 || recoveredPreviews > 0) {
+      await saveServerManifest(CONFIG_REGISTRY_MANIFEST, registry, { immediate: true });
+    }
 
     // 5) 清理浏览器 IndexedDB 中已落盘到酒馆存储且未被旧版 st-chatu8 引用的残留缓存（按需检测，绝不创建空旧库）
     if (cleanBrowserCache && typeof indexedDB !== 'undefined') {

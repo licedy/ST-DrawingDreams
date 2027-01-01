@@ -9,6 +9,7 @@
 import { getConfig } from '../core/config.js';
 import { inpaintImageWithNovelAI } from '../core/novelai.js';
 import { rewritePromptWithAssistant } from '../core/assistant.js';
+import { ensureEntryGenParams } from '../core/storage.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { shieldOverlayElement } from './overlayShield.js';
 import { renderHelpBtn } from './helpTip.js';
@@ -425,6 +426,9 @@ export async function openInpaintModal({
     submitBtn.textContent = '正在重绘...';
 
     try {
+      if (entry && entry.hasExtParams) {
+        await ensureEntryGenParams(entry).catch(() => {});
+      }
       const cfg = getConfig();
       const originalPrompt = entry?.genParams?.editedTag || rawTag || '';
       const userWant = promptInput.value.trim();

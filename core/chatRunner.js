@@ -19,6 +19,7 @@ import {
   prewarmImageEntry,
   findCachedEntryBySrc,
   loadLegacyStegoStorage,
+  isLegacyStegoReady,
 } from './storage.js';
 import { generateImageWithNovelAI, isTagGenerating } from './novelai.js';
 import { findProtectedTagRanges, stripProtectedTagBlocks, getConfiguredStripTags } from './cleaner.js';
@@ -235,7 +236,7 @@ const SLOT_INLINE_CSS = `
   height: 34px;
   border-radius: 50%;
   border: 1px solid rgba(255,255,255,0.22);
-  background: rgba(16,18,26,0.56);
+  background: rgba(16,18,26,0.78);
   color: #ffffff;
   font-size: 18px;
   line-height: 1;
@@ -245,7 +246,7 @@ const SLOT_INLINE_CSS = `
   cursor: pointer;
   padding: 0;
 }
-.hm-img-kebab:hover { background: rgba(16,18,26,0.82); }
+.hm-img-kebab:hover { background: rgba(16,18,26,0.92); }
 .hm-img-page-badge {
   position: absolute;
   left: 8px;
@@ -254,7 +255,7 @@ const SLOT_INLINE_CSS = `
   padding: 2px 7px;
   border-radius: 7px;
   border: 1px solid rgba(255,255,255,0.18);
-  background: rgba(16,18,26,0.52);
+  background: rgba(16,18,26,0.76);
   color: #ffffff;
   font-size: 11px;
   line-height: 1.3;
@@ -329,11 +330,15 @@ const imgTapStateByImg = new WeakMap();
 const delegatedDocs = new WeakSet();
 let observedMesElements = new WeakSet();
 let scannedMesElements = new WeakSet();
+let scannedMesMeta = new WeakMap();
 const scanningMesElements = new WeakSet();
 let pendingLazyRehydrateMes = new WeakSet();
 const lazyScanQueue = [];
 let lazyScanQueuedSet = new WeakSet();
 let isDrainingLazyQueue = false;
+let lastAppliedPureMode = null;
+let streamThrottleTimer = null;
+let pendingStreamText = '';
 
 function isStreamingNow() {
   return Date.now() < streamingUntil;
@@ -400,14 +405,22 @@ function applyPureModeClassToDoc(doc, isPure) {
 export function syncPureModeDomState(cfg = getConfig()) {
   if (typeof document === 'undefined') return;
   const isPure = Boolean(cfg?.general?.enabled && cfg?.general?.pureMode);
-  applyPureModeClassToDoc(document, isPure);
-  if (isPure) {
-    closeActiveImageMenu();
+  const bodyHasPure =
+    typeof document.body?.classList?.contains === 'function'
+      ? Boolean(document.body.classList.contains('hm-pure-mode'))
+      : lastAppliedPureMode;
+  if (lastAppliedPureMode !== isPure || bodyHasPure !== isPure) {
+    lastAppliedPureMode = isPure;
+    applyPureModeClassToDoc(document, isPure);
+    if (isPure) {
+      closeActiveImageMenu();
+    }
   }
-  if (typeof document.querySelectorAll === 'function') {
-    document.querySelectorAll('iframe').forEach((iframe) => {
+  if (cfg?.general?.scanIframes && typeof document.getElementsByTagName === 'function') {
+    const iframes = document.getElementsByTagName('iframe');
+    for (let i = 0; i < iframes.length; i++) {
       try {
-        const doc = iframe.contentDocument;
+        const doc = iframes[i].contentDocument;
         if (doc) {
           injectSlotStyleToDoc(doc);
           applyPureModeClassToDoc(doc, isPure);
@@ -415,7 +428,7 @@ export function syncPureModeDomState(cfg = getConfig()) {
       } catch {
         // 跨域 iframe 静默跳过
       }
-    });
+    }
   }
 }
 
@@ -564,16 +577,18 @@ function getMessageContextText(wrapEl) {
 export function refreshAllRenderedSlotsDisplay() {
   const cfg = getConfig();
   document.querySelectorAll('.hm-slot-wrap').forEach((el) => applyDisplayPrefsToSlot(el, cfg));
-  document.querySelectorAll('iframe').forEach((iframe) => {
-    try {
-      const doc = iframe.contentDocument;
-      if (doc) {
-        doc.querySelectorAll('.hm-slot-wrap').forEach((el) => applyDisplayPrefsToSlot(el, cfg));
+  if (cfg.general?.scanIframes) {
+    document.querySelectorAll('iframe').forEach((iframe) => {
+      try {
+        const doc = iframe.contentDocument;
+        if (doc) {
+          doc.querySelectorAll('.hm-slot-wrap').forEach((el) => applyDisplayPrefsToSlot(el, cfg));
+        }
+      } catch {
+        // 忽略跨域 iframe
       }
-    } catch {
-      // 忽略跨域 iframe
-    }
-  });
+    });
+  }
 }
 
 export function closeActiveImageMenu() {
@@ -585,6 +600,9 @@ export function closeActiveImageMenu() {
     }
     activePopCleanup = null;
   }
+  const hadPop =
+    Boolean(activePopMenu || activePopBackdrop) ||
+    Boolean(typeof document !== 'undefined' && document.body?.classList?.contains?.('hm-pop-open'));
   if (activePopMenu && activePopMenu.parentNode) {
     activePopMenu.parentNode.removeChild(activePopMenu);
   }
@@ -595,7 +613,8 @@ export function closeActiveImageMenu() {
   activePopBackdrop = null;
   activePopAnchor = null;
   // 兜底清理任何孤立残留的遮罩或快捷栏，绝不让透明层长期拦截页面点击
-  if (typeof document !== 'undefined') {
+  if (hadPop && typeof document !== 'undefined') {
+    document.body?.classList?.remove('hm-pop-open');
     document.querySelectorAll('.hm-pop-menu, .hm-pop-backdrop').forEach((n) => {
       try {
         n.remove();
@@ -958,6 +977,7 @@ function openImageActionMenu(anchorBtn, { wrapEl, tag, md5Key, cached }) {
   });
 
   document.body.append(backdrop, bar);
+  document.body.classList.add('hm-pop-open');
   activePopBackdrop = backdrop;
   activePopMenu = bar;
   activePopAnchor = anchorBtn;
@@ -1566,14 +1586,16 @@ function collectSlotsByMd5(md5Key) {
   if (!md5Key || typeof document === 'undefined') return results;
   const sel = `.hm-slot-wrap[data-hm-md5="${safeAttrVal(md5Key)}"]`;
   document.querySelectorAll(sel).forEach((el) => results.push(el));
-  document.querySelectorAll('iframe').forEach((iframe) => {
-    try {
-      const doc = iframe.contentDocument;
-      if (doc) doc.querySelectorAll(sel).forEach((el) => results.push(el));
-    } catch {
-      // 忽略跨域 iframe
-    }
-  });
+  if (getConfig().general?.scanIframes) {
+    document.querySelectorAll('iframe').forEach((iframe) => {
+      try {
+        const doc = iframe.contentDocument;
+        if (doc) doc.querySelectorAll(sel).forEach((el) => results.push(el));
+      } catch {
+        // 忽略跨域 iframe
+      }
+    });
+  }
   return results;
 }
 
@@ -2001,9 +2023,11 @@ function getTagScanSpecs(cfg) {
     pushSpec('image###', '###', false);
   }
   pushSpec(start, end, false);
-  // 历史旧聊天兼容（仅当命中已有缓存图时才替换，绝不误触发新出图）
-  pushSpec('image###', '###', true);
-  pushSpec('<image>', '</image>', true);
+  // 历史跨格式旧聊天兼容（默认关闭免除额外正则扫描，开启后仅当命中已有缓存图时才替换，绝不误触发新出图）
+  if (cfg.general?.legacyCompatScan) {
+    pushSpec('image###', '###', true);
+    pushSpec('<image>', '</image>', true);
+  }
   return specs;
 }
 
@@ -2291,99 +2315,129 @@ export async function scanElementForImageTags(
 
   let replacedCount = 0;
 
+  // 快速子串预检：若当前 DOM 文本与原始消息均不可能包含任何起始标记，直接零 TreeWalker 退出（省去 95% 普通纯文字楼层遍历）
+  const quickText = rootElement.textContent || '';
+  const isMesTextRoot = Boolean(rootElement.classList?.contains('mes_text'));
+  const rawMes = isMesTextRoot ? extractRawMessageTextForElement(rootElement) : '';
+  const mayHaveHashHeading = Boolean(
+    rootElement.querySelector &&
+      specs.some((sp) => sp.startTag.includes('#')) &&
+      rootElement.querySelector('h1, h2, h3, h4, h5, h6')
+  );
+  const domMayContainTag = mayHaveHashHeading || specs.some((sp) => quickText.includes(sp.startTag));
+  const rawMayContainTag = Boolean(rawMes && specs.some((sp) => rawMes.includes(sp.startTag)));
+
+  if (!domMayContainTag && !rawMayContainTag) {
+    return 0;
+  }
+
   // 预先提取当前消息原文中的无损 Tag 表（用于在 Showdown 把 _ 吃成 <em> 时无损找回原始下划线）
-  const rawMes = rootElement.classList?.contains('mes_text')
-    ? extractRawMessageTextForElement(rootElement)
-    : '';
-  const safeRawForLookup = rawMes ? stripProtectedTagBlocks(rawMes, cfg) : '';
-  const ctx = rawMes ? getStContext() : null;
+  const safeRawForLookup = rawMayContainTag ? stripProtectedTagBlocks(rawMes, cfg) : '';
+  const ctx = rawMayContainTag ? getStContext() : null;
 
-  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（含独立行 ### -> <h2>#</h2> / <h3></h3> 原地还原）
-  for (const spec of specs) {
-    const { startTag, endTag, cacheOnly } = spec;
-    const { nodeInfos, logicalText } = buildDomTextMap(rootElement, doc, cfg);
-    if (!logicalText.includes(startTag)) continue;
+  // 路径 A：常规 DOM 内直接匹配 startTag ... endTag（惰性单次构建并复用 DOM 文本映射表，仅在实际插入槽位后失效重建）
+  if (domMayContainTag) {
+    let cachedTextMap = null;
+    let cachedProtectedRanges = null;
+    const getDomTextMap = () => {
+      if (!cachedTextMap) {
+        cachedTextMap = buildDomTextMap(rootElement, doc, cfg);
+        cachedProtectedRanges = null;
+      }
+      return cachedTextMap;
+    };
 
-    // 同层防误抓：跳过思考链与状态栏等受保护区块区间
-    const protectedRanges = findProtectedTagRanges(logicalText, cfg);
-    const matches = findSafeTagMatches(logicalText, startTag, endTag, protectedRanges);
-    if (matches.length === 0) continue;
+    for (const spec of specs) {
+      const { startTag, endTag, cacheOnly } = spec;
+      if (!mayHaveHashHeading && !quickText.includes(startTag)) continue;
+      const { nodeInfos, logicalText } = getDomTextMap();
+      if (!logicalText.includes(startTag)) continue;
 
-    // 若存在酒馆消息原文，将 DOM 文本（可能被 Markdown 剥去 _ / *）精确对齐回原文无损 Tag
-    let rawByNorm = null;
-    if (safeRawForLookup && safeRawForLookup.includes(startTag)) {
-      const rawBlocks = findSafeTagMatches(safeRawForLookup, startTag, endTag);
-      if (rawBlocks.length > 0) {
-        rawByNorm = new Map();
-        for (const rb of rawBlocks) {
-          const sub = ctx ? ctx.substituteParams(rb.content) : rb.content;
-          const nm = buildNormalizedIndexMap(sub).norm;
-          if (nm && !rawByNorm.has(nm)) {
-            rawByNorm.set(nm, rb.content);
+      // 同层防误抓：跳过思考链与状态栏等受保护区块区间
+      if (!cachedProtectedRanges) {
+        cachedProtectedRanges = findProtectedTagRanges(logicalText, cfg);
+      }
+      const matches = findSafeTagMatches(logicalText, startTag, endTag, cachedProtectedRanges);
+      if (matches.length === 0) continue;
+
+      // 若存在酒馆消息原文，将 DOM 文本（可能被 Markdown 剥去 _ / *）精确对齐回原文无损 Tag
+      let rawByNorm = null;
+      if (safeRawForLookup && safeRawForLookup.includes(startTag)) {
+        const rawBlocks = findSafeTagMatches(safeRawForLookup, startTag, endTag);
+        if (rawBlocks.length > 0) {
+          rawByNorm = new Map();
+          for (const rb of rawBlocks) {
+            const sub = ctx ? ctx.substituteParams(rb.content) : rb.content;
+            const nm = buildNormalizedIndexMap(sub).norm;
+            if (nm && !rawByNorm.has(nm)) {
+              rawByNorm.set(nm, rb.content);
+            }
           }
         }
       }
-    }
 
-    // 查询每个匹配项的缓存状态（支持旧版 MD5 变体与缓存指纹反查）
-    const resolvedMatches = [];
-    for (const info of matches) {
-      let effectiveRawContent = info.content;
-      if (rawByNorm) {
-        const domNorm = buildNormalizedIndexMap(info.content).norm;
-        if (domNorm && rawByNorm.has(domNorm)) {
-          effectiveRawContent = rawByNorm.get(domNorm);
+      // 查询每个匹配项的缓存状态（支持旧版 MD5 变体与缓存指纹反查）
+      const resolvedMatches = [];
+      for (const info of matches) {
+        let effectiveRawContent = info.content;
+        if (rawByNorm) {
+          const domNorm = buildNormalizedIndexMap(info.content).norm;
+          if (domNorm && rawByNorm.has(domNorm)) {
+            effectiveRawContent = rawByNorm.get(domNorm);
+          }
         }
-      }
-      const normalizedTag = normalizeTagForKey(effectiveRawContent);
-      if (!normalizedTag) continue;
-      const md5Key = computeTagMd5(normalizedTag);
-      const cached = await findCachedImageForTag(effectiveRawContent, normalizedTag);
-      resolvedMatches.push({ info, normalizedTag, md5Key: cached?.md5 || md5Key, cached });
-    }
-
-    for (let i = resolvedMatches.length - 1; i >= 0; i--) {
-      const { info, normalizedTag, md5Key, cached } = resolvedMatches[i];
-      const hasCachedImg = Boolean(cached && cached.src);
-
-      // 跨格式兼容项（cacheOnly=true）仅在命中已有缓存图时才替换，避免误伤无关 HTML 标签
-      if (!hasCachedImg && cacheOnly) {
-        continue;
+        const normalizedTag = normalizeTagForKey(effectiveRawContent);
+        if (!normalizedTag) continue;
+        const md5Key = computeTagMd5(normalizedTag);
+        const cached = await findCachedImageForTag(effectiveRawContent, normalizedTag);
+        resolvedMatches.push({ info, normalizedTag, md5Key: cached?.md5 || md5Key, cached });
       }
 
-      const shouldAutoGen =
-        !hasCachedImg &&
-        !cacheOnly &&
-        allowAutoGenerate &&
-        cfg.general.autoGenerate &&
-        !cfg.general.pureMode &&
-        !autoGenTriggeredMd5.has(md5Key) &&
-        !isTagGenerating(normalizedTag);
+      for (let i = resolvedMatches.length - 1; i >= 0; i--) {
+        const { info, normalizedTag, md5Key, cached } = resolvedMatches[i];
+        const hasCachedImg = Boolean(cached && cached.src);
 
-      if (
-        insertSlotAtLogicalRange(
-          doc,
-          rootElement,
-          nodeInfos,
-          info.startIndex,
-          info.endIndex,
-          normalizedTag,
-          md5Key,
-          hasCachedImg ? cached : null,
-          cfg,
-          { loading: !hasCachedImg && (shouldAutoGen || isTagGenerating(normalizedTag)) }
-        )
-      ) {
-        replacedCount++;
-        if (shouldAutoGen) {
-          triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement);
+        // 跨格式兼容项（cacheOnly=true）仅在命中已有缓存图时才替换，避免误伤无关 HTML 标签
+        if (!hasCachedImg && cacheOnly) {
+          continue;
+        }
+
+        const shouldAutoGen =
+          !hasCachedImg &&
+          !cacheOnly &&
+          allowAutoGenerate &&
+          cfg.general.autoGenerate &&
+          !cfg.general.pureMode &&
+          !autoGenTriggeredMd5.has(md5Key) &&
+          !isTagGenerating(normalizedTag);
+
+        if (
+          insertSlotAtLogicalRange(
+            doc,
+            rootElement,
+            nodeInfos,
+            info.startIndex,
+            info.endIndex,
+            normalizedTag,
+            md5Key,
+            hasCachedImg ? cached : null,
+            cfg,
+            { loading: !hasCachedImg && (shouldAutoGen || isTagGenerating(normalizedTag)) }
+          )
+        ) {
+          replacedCount++;
+          cachedTextMap = null;
+          cachedProtectedRanges = null;
+          if (shouldAutoGen) {
+            triggerBackgroundAutoGenerate(normalizedTag, md5Key, rootElement);
+          }
         }
       }
     }
   }
 
   // 路径 B：原文辅助兜底（解决极端 Markdown 过滤器改写开闭标签本身导致 DOM 直接匹配不到的问题）
-  if (rootElement.classList?.contains('mes_text')) {
+  if (isMesTextRoot && rawMayContainTag) {
     replacedCount += await recoverMarkdownMangledTagsFromRawMessage(rootElement, doc, cfg, {
       allowAutoGenerate,
     });
@@ -2632,12 +2686,43 @@ function isLatestStreamingMesEl(mesTextEl) {
   return all.length > 0 && all[all.length - 1] === mesTextEl;
 }
 
+function recordScannedMesFingerprint(el, cfg = getConfig()) {
+  if (!el) return;
+  scannedMesElements.add(el);
+  scannedMesMeta.set(el, {
+    childCount: el.childNodes.length,
+    insertMode: cfg.general?.insertMode || 'inline',
+    startTag: cfg.general?.startTag || '',
+    endTag: cfg.general?.endTag || '',
+    legacyCompatScan: Boolean(cfg.general?.legacyCompatScan),
+    rawMes: extractRawMessageTextForElement(el),
+  });
+}
+
+function canSkipUnchangedScannedMes(el, cfg = getConfig()) {
+  if (!el || !scannedMesElements.has(el)) return false;
+  const meta = scannedMesMeta.get(el);
+  if (!meta) return false;
+  if (el.childNodes.length !== meta.childCount) return false;
+  if ((cfg.general?.insertMode || 'inline') !== meta.insertMode) return false;
+  if ((cfg.general?.startTag || '') !== meta.startTag || (cfg.general?.endTag || '') !== meta.endTag) {
+    return false;
+  }
+  if (Boolean(cfg.general?.legacyCompatScan) !== meta.legacyCompatScan) return false;
+  if (extractRawMessageTextForElement(el) !== meta.rawMes) return false;
+  if (el.querySelector('.hm-slot-wrap:not([data-hm-hydrated="1"]), .hm-slot-status.is-loading')) {
+    return false;
+  }
+  return true;
+}
+
 async function scanSingleMessageElement(
   el,
   { forceRehydrate = false, allowAutoGenerate = false } = {}
 ) {
   if (!el || !el.isConnected) return;
-  if (!getConfig().general.enabled) return;
+  const cfg = getConfig();
+  if (!cfg.general.enabled) return;
   if (isLatestStreamingMesEl(el)) return;
   if (scanningMesElements.has(el)) return;
 
@@ -2647,7 +2732,7 @@ async function scanSingleMessageElement(
     await mountLegacyExtraImagesForMessage(el);
     mountExternalBarIfNeeded(el);
     enhanceStandaloneChatImages(el);
-    scannedMesElements.add(el);
+    recordScannedMesFingerprint(el, cfg);
   } catch (err) {
     console.warn('[绘梦] 扫描单条消息异常（已跳过继续）:', err);
   } finally {
@@ -2748,6 +2833,7 @@ function resetLazyMesObserver() {
   lazyScanQueue.length = 0;
   observedMesElements = new WeakSet();
   scannedMesElements = new WeakSet();
+  scannedMesMeta = new WeakMap();
   pendingLazyRehydrateMes = new WeakSet();
   lazyScanQueuedSet = new WeakSet();
 }
@@ -2825,11 +2911,14 @@ export async function scanAllMessages({
         ? autoGenTargetEl
         : null;
 
-    // 倒序处理：优先最新楼层与视口内楼层；非全量模式下其余屏幕外楼层注册到 IntersectionObserver 懒加载
+    // 倒序处理：已扫描且内容未变的楼层直接 O(1) 零重排跳过；其余优先最新楼层与视口内楼层，屏幕外楼层交由 IntersectionObserver 懒加载
     for (let i = limit - 1; i >= 0; i--) {
       const el = mesList[i];
-      const isLatestWindow = i >= limit - IMMEDIATE_LATEST_COUNT;
       const isTargetEl = effectiveAutoGenTarget === el;
+      if (!forceRehydrate && !scanAllLoaded && !isTargetEl && canSkipUnchangedScannedMes(el, cfg)) {
+        continue;
+      }
+      const isLatestWindow = i >= limit - IMMEDIATE_LATEST_COUNT;
       const shouldScanNow =
         scanAllLoaded || isLatestWindow || isTargetEl || isElementNearViewport(el, LAZY_VIEWPORT_BUFFER_PX);
 
@@ -2844,18 +2933,21 @@ export async function scanAllMessages({
       }
     }
 
-    const iframes = document.querySelectorAll('iframe');
-    for (const iframe of iframes) {
-      try {
-        const iframeDoc = iframe.contentDocument;
-        if (!iframeDoc || !iframeDoc.body) continue;
-        const rect = iframe.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) continue;
-        if (!scanAllLoaded && !isElementNearViewport(iframe, LAZY_VIEWPORT_BUFFER_PX)) continue;
-        await scanElementForImageTags(iframeDoc.body, { forceRehydrate, allowAutoGenerate: false });
-        enhanceStandaloneChatImages(iframeDoc.body);
-      } catch {
-        // 跨域 iframe 静默跳过
+    if (cfg.general?.scanIframes && typeof document.getElementsByTagName === 'function') {
+      const iframes = document.getElementsByTagName('iframe');
+      for (let i = 0; i < iframes.length; i++) {
+        const iframe = iframes[i];
+        try {
+          const iframeDoc = iframe.contentDocument;
+          if (!iframeDoc || !iframeDoc.body) continue;
+          const rect = iframe.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          if (!scanAllLoaded && !isElementNearViewport(iframe, LAZY_VIEWPORT_BUFFER_PX)) continue;
+          await scanElementForImageTags(iframeDoc.body, { forceRehydrate, allowAutoGenerate: false });
+          enhanceStandaloneChatImages(iframeDoc.body);
+        } catch {
+          // 跨域 iframe 静默跳过
+        }
       }
     }
   } finally {
@@ -2872,19 +2964,46 @@ export async function scanAllMessages({
   }
 }
 
+function clearStreamPregenThrottle() {
+  if (streamThrottleTimer) {
+    clearTimeout(streamThrottleTimer);
+    streamThrottleTimer = null;
+  }
+  pendingStreamText = '';
+}
+
+function scheduleStreamingTextCheck(streamText) {
+  if (typeof streamText !== 'string' || !streamText) return;
+  const cfg = getConfig();
+  if (!cfg.general.enabled || !cfg.general.pregenEnabled || cfg.general.pureMode) return;
+  const startTag = cfg.general.startTag;
+  const endTag = cfg.general.endTag;
+  if (!startTag || !endTag || !streamText.includes(startTag) || !streamText.includes(endTag)) return;
+
+  pendingStreamText = streamText;
+  if (streamThrottleTimer) return;
+  streamThrottleTimer = setTimeout(() => {
+    streamThrottleTimer = null;
+    const latest = pendingStreamText;
+    pendingStreamText = '';
+    if (latest) {
+      handleStreamingText(latest).catch(() => {});
+    }
+  }, 260);
+}
+
 /**
  * 流式预生成：仅在后台静默提前出图并写入缓存，绝不改动流式输出中的原文 DOM
  */
 async function handleStreamingText(streamText) {
   const cfg = getConfig();
   if (!cfg.general.enabled || !cfg.general.pregenEnabled || cfg.general.pureMode) return;
-  if (typeof streamText !== 'string' || !streamText.includes(cfg.general.startTag)) return;
-
-  const safeText = stripProtectedTagBlocks(streamText, cfg);
   const startTag = cfg.general.startTag;
   const endTag = cfg.general.endTag;
   if (!startTag || !endTag) return;
+  if (typeof streamText !== 'string' || !streamText.includes(startTag) || !streamText.includes(endTag)) return;
 
+  const safeText = stripProtectedTagBlocks(streamText, cfg);
   const streamMatches = findSafeTagMatches(safeText, startTag, endTag);
   for (const blk of streamMatches) {
     const tag = normalizeTagForKey(blk.content);
@@ -3012,7 +3131,10 @@ function ensureChatObserver() {
     for (const m of mutations) {
       const targetEl = m.target?.nodeType === 1 ? m.target : m.target?.parentElement;
       const mesText = targetEl?.closest?.('.mes_text');
-      if (mesText) scannedMesElements.delete(mesText);
+      if (mesText) {
+        scannedMesElements.delete(mesText);
+        scannedMesMeta.delete(mesText);
+      }
     }
     scheduleScanGlobal(220, { allowAutoGenerate: false });
   });
@@ -3029,6 +3151,7 @@ export function startChatRunner() {
   }
 
   const endStreamingForFreshAiReply = (preferredMesId = null) => {
+    clearStreamPregenThrottle();
     streamingUntil = 0;
     generationActiveForAutoGen = false;
     setTimeout(() => {
@@ -3044,12 +3167,14 @@ export function startChatRunner() {
   if (eventSource && typeof eventSource.on === 'function') {
     if (eventTypes.GENERATION_STARTED) {
       eventSource.on(eventTypes.GENERATION_STARTED, () => {
+        clearStreamPregenThrottle();
         streamingUntil = Date.now() + 8000;
         generationActiveForAutoGen = true;
       });
     }
     if (eventTypes.GENERATION_ENDED) {
       eventSource.on(eventTypes.GENERATION_ENDED, () => {
+        clearStreamPregenThrottle();
         if (generationActiveForAutoGen) {
           endStreamingForFreshAiReply(null);
         } else {
@@ -3060,6 +3185,7 @@ export function startChatRunner() {
     }
     if (eventTypes.GENERATION_STOPPED) {
       eventSource.on(eventTypes.GENERATION_STOPPED, () => {
+        clearStreamPregenThrottle();
         streamingUntil = 0;
         generationActiveForAutoGen = false;
         scheduleScanGlobal(160, { allowAutoGenerate: false });
@@ -3092,7 +3218,17 @@ export function startChatRunner() {
       streamingUntil = 0;
       scheduleSingleMessageScan(mesId, 140, { forceRehydrate: true });
     });
+    const triggerReloadScans = () => {
+      scheduleScanGlobal(180, { forceRehydrate: false, allowAutoGenerate: false });
+      // 长聊天记录在移动端 DOM 挂载较慢时，追加一次视口懒加载补扫（已扫描楼层 O(1) 跳过，绝不误触发自动生图）
+      setTimeout(() => {
+        if (!isStreamingNow()) {
+          scanAllMessages({ forceRehydrate: false, allowAutoGenerate: false }).catch(() => {});
+        }
+      }, 950);
+    };
     const onChatHistoryReload = () => {
+      clearStreamPregenThrottle();
       streamingUntil = 0;
       generationActiveForAutoGen = false;
       pregenTriggeredMd5.clear();
@@ -3100,17 +3236,13 @@ export function startChatRunner() {
       closeActiveImageMenu();
       resetLazyMesObserver();
       ensureChatObserver();
-      loadLegacyStegoStorage()
-        .then(() => {
-          scheduleScanGlobal(180, { forceRehydrate: true, allowAutoGenerate: false });
-          // 长聊天记录在移动端 DOM 挂载较慢时，追加一次视口懒加载补扫（绝不误触发自动生图）
-          setTimeout(() => {
-            if (!isStreamingNow()) {
-              scanAllMessages({ forceRehydrate: false, allowAutoGenerate: false }).catch(() => {});
-            }
-          }, 950);
-        })
-        .catch(() => scheduleScanGlobal(180, { forceRehydrate: true, allowAutoGenerate: false }));
+      if (!getConfig().general?.legacyCompatScan || isLegacyStegoReady()) {
+        triggerReloadScans();
+      } else {
+        loadLegacyStegoStorage()
+          .then(triggerReloadScans)
+          .catch(triggerReloadScans);
+      }
     };
     eventSource.on(eventTypes.CHAT_CHANGED, onChatHistoryReload);
     if (eventTypes.CHAT_LOADED) {
@@ -3127,7 +3259,7 @@ export function startChatRunner() {
         // 标记正在流式输出：期间绝不改动消息 DOM，彻底杜绝屏幕闪动/抖动
         streamingUntil = Date.now() + 2000;
         generationActiveForAutoGen = true;
-        handleStreamingText(typeof text === 'string' ? text : text?.text || '');
+        scheduleStreamingTextCheck(typeof text === 'string' ? text : text?.text || '');
       });
     }
   }
@@ -3137,6 +3269,7 @@ export function startChatRunner() {
       reason === 'pure-mode' ||
       reason === 'display' ||
       reason === 'toggle' ||
+      reason === 'compat' ||
       reason === 'import' ||
       reason === 'legacy-import'
     ) {
@@ -3145,12 +3278,26 @@ export function startChatRunner() {
     if (reason === 'display' || reason === 'import' || reason === 'legacy-import') {
       refreshAllRenderedSlotsDisplay();
     }
-    if (reason === 'tags' || reason === 'toggle' || reason === 'insert-mode' || reason === 'cleaner') {
-      scheduleScanGlobal(180, { allowAutoGenerate: false });
+    if (
+      reason === 'tags' ||
+      reason === 'toggle' ||
+      reason === 'insert-mode' ||
+      reason === 'cleaner' ||
+      reason === 'compat' ||
+      reason === 'legacy-import'
+    ) {
+      scannedMesElements = new WeakSet();
+      scannedMesMeta = new WeakMap();
+      if (nextCfg?.general?.legacyCompatScan && !isLegacyStegoReady()) {
+        loadLegacyStegoStorage()
+          .finally(() => scheduleScanGlobal(140, { forceRehydrate: true, allowAutoGenerate: false }));
+      } else {
+        scheduleScanGlobal(180, { forceRehydrate: reason === 'compat' || reason === 'legacy-import', allowAutoGenerate: false });
+      }
     }
   });
 
-  // 轻量兜底检查（5 秒且仅在页面可见且非流式期间运行，仅扫描视口内与最新 3 楼，绝不卡顿也绝不自动生图）
+  // 低频兜底检查（12 秒且仅在页面可见且非流式期间运行，已扫描且未变动的楼层 O(1) 零重排跳过）
   if (!scanIntervalId) {
     scanIntervalId = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -3158,7 +3305,7 @@ export function startChatRunner() {
       if (getConfig().general.enabled && !isScanningMessages) {
         scanAllMessages({ allowAutoGenerate: false }).catch(() => {});
       }
-    }, 5000);
+    }, 12000);
   }
 
   ensureChatObserver();

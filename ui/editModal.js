@@ -4,6 +4,7 @@
 
 import { generateImageWithNovelAI } from '../core/novelai.js';
 import { rewritePromptWithAssistant } from '../core/assistant.js';
+import { ensureEntryGenParams } from '../core/storage.js';
 import { syncHuimengTheme } from './themeSync.js';
 import { shieldOverlayElement } from './overlayShield.js';
 
@@ -26,6 +27,19 @@ export function openEditTagModal({
   closeEditTagModal();
 
   const initialPrompt = entry?.genParams?.editedTag || rawTag || '';
+
+  if (entry && entry.hasExtParams && !entry.genParams?.editedTag) {
+    ensureEntryGenParams(entry)
+      .then((gp) => {
+        if (gp?.editedTag && activeEditModal === backdrop) {
+          const inp = backdrop.querySelector('#hm-edit-prompt');
+          if (inp && inp.value === initialPrompt) {
+            inp.value = gp.editedTag;
+          }
+        }
+      })
+      .catch(() => {});
+  }
 
   const backdrop = document.createElement('div');
   backdrop.className = 'hm-modal-backdrop';

@@ -89,6 +89,8 @@ export function createDefaultConfig() {
       panelSyncMode: false, // 电脑端侧栏同步分屏模式（左侧/右侧常驻停靠，聊天区同步可操作）
       panelSyncSide: 'left', // 'left' | 'right'
       panelSyncWidth: 440, // 侧栏宽度 px（340~720）
+      scanIframes: false, // 扫描美化卡/状态栏 iframe 内生图标记（默认关闭以省去跨文档遍历开销，按需开启）
+      legacyCompatScan: false, // 兼容旧版 <image> 跨格式标记与 st-chatu8 缓存查询（默认关闭以加速启动与扫描，按需开启）
     },
     novelai: {
       apiKey: '',
@@ -412,60 +414,80 @@ function getOrInitSnapshot(cfg) {
 }
 
 function buildCommittedSerializableConfig(cfg) {
-  const out = {};
-  for (const key of Object.keys(cfg)) {
-    out[key] = deepCloneSafe(cfg[key]);
-  }
+  const out = { ...cfg };
   const snap = committedSnapshots.get(cfg);
   if (!snap) return out;
 
-  if (isPlainObject(out.novelai?.profiles) && isPlainObject(snap.profiles)) {
-    for (const id of Object.keys(out.novelai.profiles)) {
-      if (Object.prototype.hasOwnProperty.call(snap.profiles, id)) {
-        out.novelai.profiles[id] = deepCloneSafe(snap.profiles[id]);
-      }
-    }
-  }
-
-  if (isPlainObject(out.styles?.presets) && isPlainObject(snap.styles)) {
-    for (const id of Object.keys(out.styles.presets)) {
-      if (Object.prototype.hasOwnProperty.call(snap.styles, id)) {
-        out.styles.presets[id] = deepCloneSafe(snap.styles[id]);
-      }
-    }
-  }
-
-  if (isPlainObject(out.references?.vibeGroups) && isPlainObject(snap.vibeGroups)) {
-    for (const id of Object.keys(out.references.vibeGroups)) {
-      if (Object.prototype.hasOwnProperty.call(snap.vibeGroups, id)) {
-        out.references.vibeGroups[id] = deepCloneSafe(snap.vibeGroups[id]);
-      }
-    }
-  }
-
-  if (isPlainObject(out.references) && isPlainObject(snap.vibeSingle)) {
-    if (snap.vibeSingle.singleVibeStrength !== undefined) {
-      out.references.singleVibeStrength = snap.vibeSingle.singleVibeStrength;
-    }
-    if (Array.isArray(out.references.vibeLibrary)) {
-      for (const f of out.references.vibeLibrary) {
-        if (!f || !f.id) continue;
-        if (Object.prototype.hasOwnProperty.call(snap.vibeSingle.defaultStrengths, f.id)) {
-          f.defaultStrength = snap.vibeSingle.defaultStrengths[f.id];
-        }
-        if (Object.prototype.hasOwnProperty.call(snap.vibeSingle.allEnabledMap, f.id)) {
-          f.allEnabled = snap.vibeSingle.allEnabledMap[f.id];
+  if (isPlainObject(cfg.novelai)) {
+    const nextNovelai = { ...cfg.novelai };
+    if (isPlainObject(cfg.novelai.profiles) && isPlainObject(snap.profiles)) {
+      const nextProfiles = { ...cfg.novelai.profiles };
+      for (const id of Object.keys(nextProfiles)) {
+        if (Object.prototype.hasOwnProperty.call(snap.profiles, id)) {
+          nextProfiles[id] = snap.profiles[id];
         }
       }
+      nextNovelai.profiles = nextProfiles;
     }
+    out.novelai = nextNovelai;
   }
 
-  if (Array.isArray(out.characters?.items) && isPlainObject(snap.characters)) {
-    out.characters.items = out.characters.items.map((item) =>
-      item?.id && Object.prototype.hasOwnProperty.call(snap.characters, item.id)
-        ? deepCloneSafe(snap.characters[item.id])
-        : item
-    );
+  if (isPlainObject(cfg.styles)) {
+    const nextStyles = { ...cfg.styles };
+    if (isPlainObject(cfg.styles.presets) && isPlainObject(snap.styles)) {
+      const nextPresets = { ...cfg.styles.presets };
+      for (const id of Object.keys(nextPresets)) {
+        if (Object.prototype.hasOwnProperty.call(snap.styles, id)) {
+          nextPresets[id] = snap.styles[id];
+        }
+      }
+      nextStyles.presets = nextPresets;
+    }
+    out.styles = nextStyles;
+  }
+
+  if (isPlainObject(cfg.references)) {
+    const nextRef = { ...cfg.references };
+    if (isPlainObject(cfg.references.vibeGroups) && isPlainObject(snap.vibeGroups)) {
+      const nextGroups = { ...cfg.references.vibeGroups };
+      for (const id of Object.keys(nextGroups)) {
+        if (Object.prototype.hasOwnProperty.call(snap.vibeGroups, id)) {
+          nextGroups[id] = snap.vibeGroups[id];
+        }
+      }
+      nextRef.vibeGroups = nextGroups;
+    }
+    if (isPlainObject(snap.vibeSingle)) {
+      if (snap.vibeSingle.singleVibeStrength !== undefined) {
+        nextRef.singleVibeStrength = snap.vibeSingle.singleVibeStrength;
+      }
+      if (Array.isArray(cfg.references.vibeLibrary)) {
+        nextRef.vibeLibrary = cfg.references.vibeLibrary.map((f) => {
+          if (!f || !f.id) return f;
+          const hasDs = Object.prototype.hasOwnProperty.call(snap.vibeSingle.defaultStrengths, f.id);
+          const hasAe = Object.prototype.hasOwnProperty.call(snap.vibeSingle.allEnabledMap, f.id);
+          if (!hasDs && !hasAe) return f;
+          return {
+            ...f,
+            ...(hasDs ? { defaultStrength: snap.vibeSingle.defaultStrengths[f.id] } : {}),
+            ...(hasAe ? { allEnabled: snap.vibeSingle.allEnabledMap[f.id] } : {}),
+          };
+        });
+      }
+    }
+    out.references = nextRef;
+  }
+
+  if (isPlainObject(cfg.characters)) {
+    const nextChars = { ...cfg.characters };
+    if (Array.isArray(cfg.characters.items) && isPlainObject(snap.characters)) {
+      nextChars.items = cfg.characters.items.map((item) =>
+        item?.id && Object.prototype.hasOwnProperty.call(snap.characters, item.id)
+          ? snap.characters[item.id]
+          : item
+      );
+    }
+    out.characters = nextChars;
   }
 
   return out;
@@ -746,6 +768,8 @@ export function getConfig() {
 
     // 保留用户自选的聊天图片存储位置（存到浏览器 / 存到酒馆服务端）
     merged.storage.target = merged.storage.target === 'server' ? 'server' : 'browser';
+    merged.general.scanIframes = Boolean(merged.general.scanIframes);
+    merged.general.legacyCompatScan = Boolean(merged.general.legacyCompatScan);
     if (!isPlainObject(merged.storage.manifestPaths)) {
       merged.storage.manifestPaths = {};
     }
@@ -1536,6 +1560,7 @@ export function importFromLegacyChatu8() {
   cfg.general.autoGenerate = toBool(legacy.zidongdianji, cfg.general.autoGenerate);
   cfg.general.clickToPreview = toBool(legacy.clickToPreview, true);
   cfg.general.dblClickRegen = toBool(legacy.dbclike, true);
+  cfg.general.legacyCompatScan = true;
   summary.push('标记与显示习惯');
 
   // 6. 存储设置（继承旧版图片保存位置偏好，保留浏览器/酒馆服务端可选）

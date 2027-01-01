@@ -63,8 +63,6 @@ import {
   restoreDeletedImages,
   migrateBrowserGalleryToServer,
 } from '../core/storage.js';
-import { createZipBlob, base64ToUint8 } from '../core/zip.js';
-import { sanitizeImageToCleanPngBlob } from '../core/sanitizer.js';
 import {
   saveConfigImage,
   getConfigImage,
@@ -74,10 +72,11 @@ import {
 } from '../core/references.js';
 import { scanAllMessages } from '../core/chatRunner.js';
 import { syncHuimengTheme } from './themeSync.js';
-import { openImageViewerModal } from './imageViewerModal.js';
-import { openPresetAuditModal } from './presetAuditModal.js';
 import { shieldOverlayElement } from './overlayShield.js';
 import { renderHelpBtn } from './helpTip.js';
+import { showToast } from './toast.js';
+
+export { showToast };
 import { bindCollapsibleSections } from './collapsible.js';
 import {
   closeActiveDropdown,
@@ -107,311 +106,14 @@ const SYNC_MAX_DOCK_WIDTH = 720;
 const SYNC_DEFAULT_DOCK_WIDTH = 440;
 const SYNC_MIN_CHAT_WIDTH = 360;
 
-let toastStack = null;
-let undoSeq = 0;
-const undoSession = {
-  el: null,
-  entries: [],
-  timerId: null,
-  busy: false,
-  ttlMs: 8000,
-};
-
-function ensureToastStack() {
-  if (!toastStack || !toastStack.isConnected) {
-    toastStack = document.createElement('div');
-    toastStack.className = 'hm-toast-stack';
-    const viewerStage = document.querySelector('#huimeng-image-viewer #hm-v-stage');
-    if (viewerStage) {
-      toastStack.classList.add('is-in-viewer-stage');
-      viewerStage.appendChild(toastStack);
-    } else {
-      document.body.appendChild(toastStack);
-    }
-  }
-  return toastStack;
+async function launchPresetAuditModal(opts) {
+  const { openPresetAuditModal } = await import('./presetAuditModal.js');
+  return openPresetAuditModal(opts);
 }
 
-function createPreviewUrlFromBytes(bytes) {
-  if (!bytes || !(bytes instanceof Uint8Array) || bytes.length < 8) return '';
-  let mime = 'image/png';
-  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
-    mime = 'image/jpeg';
-  } else if (bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46) {
-    mime = 'image/webp';
-  }
-  try {
-    return URL.createObjectURL(new Blob([bytes], { type: mime }));
-  } catch {
-    return '';
-  }
-}
-
-function revokeUndoEntryUrl(entry) {
-  if (entry?.previewUrl) {
-    try {
-      URL.revokeObjectURL(entry.previewUrl);
-    } catch {
-      // ignore
-    }
-    entry.previewUrl = '';
-  }
-}
-
-function clearUndoSession() {
-  if (undoSession.timerId) {
-    clearTimeout(undoSession.timerId);
-    undoSession.timerId = null;
-  }
-  for (const entry of undoSession.entries) {
-    revokeUndoEntryUrl(entry);
-  }
-  undoSession.entries = [];
-  undoSession.busy = false;
-  if (undoSession.el) {
-    undoSession.el.remove();
-    undoSession.el = null;
-  }
-}
-
-function armUndoSessionTimer(ms = undoSession.ttlMs) {
-  if (undoSession.timerId) {
-    clearTimeout(undoSession.timerId);
-    undoSession.timerId = null;
-  }
-  if (undoSession.entries.length === 0 || undoSession.busy) return;
-  undoSession.timerId = setTimeout(() => {
-    clearUndoSession();
-  }, ms);
-}
-
-function renderUndoCapsule() {
-  if (undoSession.entries.length === 0) {
-    clearUndoSession();
-    return;
-  }
-  const stack = ensureToastStack();
-  if (!undoSession.el || !undoSession.el.isConnected) {
-    const cap = document.createElement('div');
-    cap.className = 'hm-undo-capsule';
-    stack.prepend(cap);
-    undoSession.el = cap;
-  }
-
-  const entries = undoSession.entries;
-  const totalCount = entries.reduce((sum, item) => sum + (item.count || 1), 0);
-  const maxThumbs = 4;
-  const hiddenCount = Math.max(0, entries.length - maxThumbs);
-  const visibleEntries = entries.slice(-maxThumbs);
-  const disabledAttr = undoSession.busy ? ' disabled' : '';
-
-  const thumbsHtml = visibleEntries
-    .map((entry, idx) => {
-      const isLatest = idx === visibleEntries.length - 1;
-      const tipParts = ['点击单独恢复此图'];
-      if (entry.badge) tipParts.push(`(${entry.badge})`);
-      if (entry.hint) tipParts.push(`：${entry.hint}`);
-      return `
-        <button
-          type="button"
-          class="hm-undo-thumb-btn${isLatest ? ' is-latest' : ''}"
-          data-undo-id="${escapeHtml(entry.id)}"
-          title="${escapeHtml(tipParts.join(''))}"
-          aria-label="${escapeHtml(tipParts.join(''))}"${disabledAttr}
-        >
-          ${
-            entry.previewUrl
-              ? `<img src="${escapeHtml(entry.previewUrl)}" alt="" />`
-              : `<span class="hm-undo-thumb-fallback">图</span>`
-          }
-          <span class="hm-undo-thumb-undo-ico" aria-hidden="true">↩</span>
-          ${entry.badge ? `<span class="hm-undo-thumb-tag">${escapeHtml(entry.badge)}</span>` : ''}
-        </button>
-      `;
-    })
-    .join('');
-
-  undoSession.el.innerHTML = `
-    <div class="hm-undo-thumbs">
-      ${hiddenCount > 0 ? `<span class="hm-undo-more" title="更早删除的 ${hiddenCount} 项">+${hiddenCount}</span>` : ''}
-      ${thumbsHtml}
-    </div>
-    ${
-      entries.length === 1
-        ? `
-          <span class="hm-undo-text">${escapeHtml(entries[0].shortText || '已删')}</span>
-          <button type="button" class="hm-undo-btn is-primary" data-undo-act="latest"${disabledAttr}>${
-            undoSession.busy ? '恢复中' : '撤销'
-          }</button>
-        `
-        : `
-          <button type="button" class="hm-undo-btn" data-undo-act="latest" title="恢复刚删的上一张（最右侧缩略图）"${disabledAttr}>${
-            undoSession.busy ? '恢复中' : '撤上张'
-          }</button>
-          <button type="button" class="hm-undo-btn is-primary" data-undo-act="all" title="一次性恢复全部已删图片"${disabledAttr}>全撤(${totalCount})</button>
-        `
-    }
-    <button type="button" class="hm-undo-close" data-undo-act="close" title="关闭提示" aria-label="关闭"${disabledAttr}>×</button>
-  `;
-
-  undoSession.el.querySelectorAll('[data-undo-id]').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      restoreUndoById(btn.dataset.undoId);
-    });
-  });
-
-  undoSession.el.querySelector('[data-undo-act="latest"]')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const last = undoSession.entries[undoSession.entries.length - 1];
-    if (last) restoreUndoById(last.id);
-  });
-
-  undoSession.el.querySelector('[data-undo-act="all"]')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    restoreAllUndoEntries();
-  });
-
-  undoSession.el.querySelector('[data-undo-act="close"]')?.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    clearUndoSession();
-  });
-}
-
-async function restoreUndoById(targetId) {
-  if (undoSession.busy || !targetId) return;
-  const idx = undoSession.entries.findIndex((x) => x.id === targetId);
-  if (idx === -1) return;
-  const entry = undoSession.entries[idx];
-  undoSession.busy = true;
-  if (undoSession.timerId) {
-    clearTimeout(undoSession.timerId);
-    undoSession.timerId = null;
-  }
-  renderUndoCapsule();
-  try {
-    const isLastRemaining = undoSession.entries.length === 1;
-    await entry.onAction({ silent: !isLastRemaining });
-  } finally {
-    const removeIdx = undoSession.entries.findIndex((x) => x.id === targetId);
-    if (removeIdx !== -1) {
-      const [removed] = undoSession.entries.splice(removeIdx, 1);
-      revokeUndoEntryUrl(removed);
-    }
-    undoSession.busy = false;
-    if (undoSession.entries.length === 0) {
-      clearUndoSession();
-    } else {
-      renderUndoCapsule();
-      armUndoSessionTimer();
-    }
-  }
-}
-
-async function restoreAllUndoEntries() {
-  if (undoSession.busy || undoSession.entries.length === 0) return;
-  undoSession.busy = true;
-  if (undoSession.timerId) {
-    clearTimeout(undoSession.timerId);
-    undoSession.timerId = null;
-  }
-  renderUndoCapsule();
-  const toRestore = [...undoSession.entries].reverse();
-  let restoredTotal = 0;
-  try {
-    for (const entry of toRestore) {
-      try {
-        await entry.onAction({ silent: true });
-        restoredTotal += entry.count || 1;
-      } catch {
-        // 单项失败不阻塞其余恢复
-      }
-    }
-  } finally {
-    clearUndoSession();
-    if (restoredTotal > 0) {
-      showToast(`已恢复 ${restoredTotal} 张图片`, 'success', { durationMs: 1700 });
-    }
-  }
-}
-
-export function showToast(message, type = 'info', options = {}) {
-  const stack = ensureToastStack();
-  const {
-    actionLabel = '',
-    onAction = null,
-    durationMs = 0,
-    undoMeta = null,
-  } = options && typeof options === 'object' ? options : {};
-
-  if (undoMeta && typeof onAction === 'function') {
-    const badge = String(undoMeta.badge || '').trim();
-    const rawHint = String(undoMeta.hint || '')
-      .replace(/^image###|###$/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-    undoSession.entries.push({
-      id: `undo_${Date.now()}_${++undoSeq}`,
-      previewUrl: createPreviewUrlFromBytes(undoMeta.previewBytes),
-      badge,
-      hint: rawHint.slice(0, 42),
-      shortText: badge ? `已删 ${badge}` : '已删',
-      count: Math.max(1, Number(undoMeta.count) || 1),
-      onAction,
-    });
-    if (undoSession.entries.length > 16) {
-      const dropped = undoSession.entries.shift();
-      revokeUndoEntryUrl(dropped);
-    }
-    undoSession.ttlMs = durationMs > 0 ? durationMs : 7500;
-    renderUndoCapsule();
-    armUndoSessionTimer(undoSession.ttlMs);
-    return;
-  }
-
-  const el = document.createElement('div');
-  el.className = `hm-toast ${type === 'success' ? 'is-success' : type === 'error' ? 'is-error' : ''}${actionLabel ? ' has-action' : ''}`;
-
-  const msgSpan = document.createElement('span');
-  msgSpan.className = 'hm-toast-msg';
-  msgSpan.textContent = message;
-  el.appendChild(msgSpan);
-
-  let timerId = null;
-  const dismiss = () => {
-    if (timerId) {
-      clearTimeout(timerId);
-      timerId = null;
-    }
-    el.remove();
-  };
-
-  if (actionLabel && typeof onAction === 'function') {
-    const actionBtn = document.createElement('button');
-    actionBtn.type = 'button';
-    actionBtn.className = 'hm-toast-action';
-    actionBtn.textContent = actionLabel;
-    actionBtn.addEventListener('click', async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      actionBtn.disabled = true;
-      actionBtn.textContent = '恢复中...';
-      try {
-        await onAction();
-      } finally {
-        dismiss();
-      }
-    });
-    el.appendChild(actionBtn);
-  }
-
-  stack.appendChild(el);
-  const ttl = durationMs > 0 ? durationMs : actionLabel ? 7500 : 2600;
-  timerId = setTimeout(dismiss, ttl);
+async function launchImageViewerModal(opts) {
+  const { openImageViewerModal } = await import('./imageViewerModal.js');
+  return openImageViewerModal(opts);
 }
 
 function escapeHtml(s) {
@@ -611,7 +313,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
   }
 
   function openLightbox(payload = {}) {
-    openImageViewerModal({
+    launchImageViewerModal({
       ...payload,
       quickDelete: payload.quickDelete ?? Boolean(getConfig().storage?.quickDelete),
       showToast,
@@ -1620,7 +1322,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       let auditDirtied = studioNeedsRefresh;
       studioNeedsRefresh = false;
       closeOrganizerModal({ flushStudio: false });
-      openPresetAuditModal({
+      launchPresetAuditModal({
         focusStyleName: cfg.styles.activePresetId,
         initialTab,
         showToast,
@@ -1966,6 +1668,30 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         </div>
         <div class="hm-hint" style="margin-top:5px;">用于手动刷新已加载楼层与修复槽位，不会自动扣点生图。</div>
       </section>
+
+      <section class="hm-section" data-sec-id="general_perf" data-sec-summary="${!g.scanIframes && !g.legacyCompatScan ? '极速默认' : [g.scanIframes ? '扫iframe' : '', g.legacyCompatScan ? '旧版兼容' : ''].filter(Boolean).join(' · ')}">
+        <div class="hm-section-head">
+          <h3 class="hm-section-title">
+            性能与兼容扫描
+            ${renderHelpBtn(
+              '默认关闭两项低频兼容扫描，最大化降低 TT 酒馆 / 手机端加载耗时与多状态栏卡片下的滚动开销；遇到特殊 iframe 内嵌生图卡或翻看旧版 st-chatu8 历史聊天时可随时一键开启。',
+              '性能与兼容扫描说明'
+            )}
+          </h3>
+        </div>
+        ${renderToggleHtml({
+          id: 'hm-g-scanIframes',
+          title: '扫描美化卡 iframe 内标记',
+          desc: '默认关闭以省去多状态栏 / HTML 美化卡 iframe 的跨文档遍历与样式注入；仅当你的生图标记嵌在 iframe 网页卡片内部时开启',
+          checked: Boolean(g.scanIframes),
+        })}
+        ${renderToggleHtml({
+          id: 'hm-g-legacyCompat',
+          title: '兼容旧版 <image> 与 st-chatu8 缓存',
+          desc: '默认关闭以省去启动拉取旧版隐写清单、跨格式双扫与旧库查询；翻看旧版 st-chatu8 历史聊天时一键开启即可无缝显示老图',
+          checked: Boolean(g.legacyCompatScan),
+        })}
+      </section>
     `;
 
     // 绑定事件
@@ -2136,6 +1862,28 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         scanAllLoaded: true,
       });
       showToast('已重扫当前页面全部已加载楼层（未触发自动生图）', 'success');
+    });
+
+    contentEl.querySelector('#hm-g-scanIframes')?.addEventListener('change', (e) => {
+      cfg.general.scanIframes = Boolean(e.target.checked);
+      saveConfig('compat', true);
+      renderGeneralPage();
+      showToast(
+        cfg.general.scanIframes
+          ? '已开启 iframe 内标记扫描'
+          : '已关闭 iframe 扫描（多状态栏卡片下更流畅）'
+      );
+    });
+
+    contentEl.querySelector('#hm-g-legacyCompat')?.addEventListener('change', (e) => {
+      cfg.general.legacyCompatScan = Boolean(e.target.checked);
+      saveConfig('compat', true);
+      renderGeneralPage();
+      showToast(
+        cfg.general.legacyCompatScan
+          ? '已开启旧版 <image> 与 st-chatu8 缓存兼容扫描'
+          : '已切换回极速单格式扫描模式'
+      );
     });
 
     bindCollapsibleSections(contentEl);
@@ -3162,7 +2910,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
 
     const openStyleAuditTab = (initialTab) => {
       let studioAuditDirty = false;
-      openPresetAuditModal({
+      launchPresetAuditModal({
         focusStyleName: styleId,
         initialTab,
         showToast,
@@ -3686,6 +3434,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
     let bytes = null;
     let ext = 'png';
     if (cleanMetadata) {
+      const { sanitizeImageToCleanPngBlob } = await import('../core/sanitizer.js');
       const cleanBlob = await sanitizeImageToCleanPngBlob(src);
       bytes = new Uint8Array(await cleanBlob.arrayBuffer());
       ext = 'png';
@@ -3697,6 +3446,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
       if (header.includes('jpeg') || header.includes('jpg')) ext = 'jpg';
       else if (header.includes('webp')) ext = 'webp';
       else if (header.includes('gif')) ext = 'gif';
+      const { base64ToUint8 } = await import('../core/zip.js');
       bytes = base64ToUint8(body);
     } else {
       const resp = await fetch(src);
@@ -3741,6 +3491,7 @@ export function createHuimengPanel({ mountTarget = null, embedded = false, onFab
         return;
       }
       if (btnEl) btnEl.textContent = '生成 ZIP...';
+      const { createZipBlob } = await import('../core/zip.js');
       const zipBlob = createZipBlob(zipEntries);
       const url = URL.createObjectURL(zipBlob);
       const a = document.createElement('a');

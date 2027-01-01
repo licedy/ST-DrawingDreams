@@ -23,6 +23,7 @@ const BUBBLE_SHIELD_EVENTS = [
 ];
 
 const shieldedElements = new WeakSet();
+const trackedOverlayElements = new Set();
 let globalShieldInstalled = false;
 let activeViewerKeyHandler = null;
 
@@ -38,6 +39,7 @@ export function setActiveViewerKeyHandler(fn) {
  */
 export function shieldOverlayElement(el, { autoFocus = true } = {}) {
   if (!el || typeof el.addEventListener !== 'function') return;
+  trackedOverlayElements.add(el);
   if (!shieldedElements.has(el)) {
     shieldedElements.add(el);
     const stopAtBoundary = (e) => {
@@ -68,11 +70,46 @@ export function shieldOverlayElement(el, { autoFocus = true } = {}) {
   }
 }
 
+function hasAnyPossibleOpenOverlay() {
+  const body = document.body;
+  if (body) {
+    const cls = body.classList;
+    if (
+      cls?.contains?.('hm-panel-open') ||
+      cls?.contains?.('hm-viewer-open') ||
+      cls?.contains?.('hm-pop-open')
+    ) {
+      return true;
+    }
+  }
+  if (trackedOverlayElements.size === 0) return false;
+  for (const el of trackedOverlayElements) {
+    if (!el || !el.isConnected) {
+      trackedOverlayElements.delete(el);
+      continue;
+    }
+    if (el.id === 'huimeng-root') {
+      if (
+        el.classList.contains('is-open') &&
+        !el.classList.contains('is-embedded') &&
+        !el.classList.contains('is-sync-docked')
+      ) {
+        return true;
+      }
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * 按视觉层级（z-index 从高到低）获取当前最顶层打开的绘梦浮层
+ * - 无任何绘梦浮层打开时 O(1) 零 DOM 查询直接返回，彻底消除酒馆打字按键捕获开销
  */
 export function getTopOpenHuimengOverlay() {
   if (typeof document === 'undefined') return null;
+  if (!hasAnyPossibleOpenOverlay()) return null;
 
   // 0. 自定义记忆滚动下拉菜单 (.hm-dd-portal, z-index: 100010)
   const ddEl = document.querySelector('.hm-dd-portal');
